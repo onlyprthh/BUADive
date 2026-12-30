@@ -35,6 +35,11 @@ pub(super) fn cursor_pos() -> Option<(i32, i32)> {
     unsafe { GetCursorPos(&mut saved).ok().map(|()| (saved.x, saved.y)) }
 }
 
+/// GetCursorPos is already a direct, allocation-free OS read.
+pub(super) fn cursor_pos_fast() -> Option<(i32, i32)> {
+    cursor_pos()
+}
+
 pub(super) fn set_cursor_pos(x: i32, y: i32) {
     unsafe {
         let _ = SetCursorPos(x, y);
@@ -230,21 +235,34 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
         InjectTouchInput(&[contact]).map_err(|e| anyhow!("Touch down failed: {e}"))?;
         std::thread::sleep(Duration::from_millis(10));
         contact.pointerInfo.pointerFlags = POINTER_FLAG_UP;
-        let up = InjectTouchInput(&[contact]);
+        // A failed up strands the contact down; one retry is the
+        // recovery, and only a second failure is reported.
+        let up = InjectTouchInput(&[contact]).or_else(|_| {
+            std::thread::sleep(Duration::from_millis(4));
+            InjectTouchInput(&[contact])
+        });
         // Promotion happens asynchronously on the desktop input thread. Do not
         // overwrite a user movement to any point other than the injected tap.
+        // Restore is best-effort: a cursor read/restore failure here
+        // must not mask the tap's own result — reporting a landed
+        // tap as failed invites a retry that taps twice.
         let until = std::time::Instant::now() + Duration::from_millis(120);
         loop {
             let mut after = POINT::default();
-            GetCursorPos(&mut after)?;
-            if (after.x as i64 - x as i64).abs() <= 2 && (after.y as i64 - y as i64).abs() <= 2 {
-                SetCursorPos(before.x, before.y)?;
-                break;
+            let current = GetCursorPos(&mut after).ok().map(|()| (after.x, after.y));
+            match tap_restore_decision(
+                current,
+                (before.x, before.y),
+                (x, y),
+                std::time::Instant::now() >= until,
+            ) {
+                TapRestore::Restore => {
+                    let _ = SetCursorPos(before.x, before.y);
+                    break;
+                }
+                TapRestore::Wait => std::thread::sleep(Duration::from_millis(4)),
+                TapRestore::Leave => break,
             }
-            if after != before || std::time::Instant::now() >= until {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(4));
         }
         up.map_err(|e| anyhow!("Touch up failed: {e}"))?;
     }

@@ -31,6 +31,12 @@ pub(super) fn cursor_pos() -> Option<(i32, i32)> {
     Some((at.x.round() as i32, at.y.round() as i32))
 }
 
+/// Direct CGEvent location read, no IPC: cheap enough for the few
+/// polls inside one capped (<=55ms) glide window.
+pub(super) fn cursor_pos_fast() -> Option<(i32, i32)> {
+    cursor_pos()
+}
+
 pub(super) fn set_cursor_pos(x: i32, y: i32) {
     CGWarpMouseCursorPosition(point(x, y));
 }
@@ -112,19 +118,23 @@ impl Drop for HeldKeys {
 struct Held {
     button: MouseButton,
     at: (i32, i32),
+    /// Click-state stamp shared by this press's down and up: macOS
+    /// reads double-click from it, so the second press of a double
+    /// must carry 2 on both events, not 1.
+    clicks: i64,
     token: Option<u64>,
     keys: HeldKeys,
 }
 
 impl Held {
-    fn press(button: MouseButton, x: i32, y: i32, keys: Vec<u16>) -> Result<Self> {
-        let mut held = Self { button, at: (x, y), token: None, keys: HeldKeys::press(keys)? };
+    fn press(button: MouseButton, x: i32, y: i32, keys: Vec<u16>, clicks: i64) -> Result<Self> {
+        let mut held = Self { button, at: (x, y), clicks, token: None, keys: HeldKeys::press(keys)? };
         if !held.keys.keys.is_empty() {
             pause(16);
         }
         let (cg, down, ..) = button.events();
         held.token = Some(track_button_down(button));
-        mouse(down, cg, x, y, 1, held.keys.flags)?;
+        mouse(down, cg, x, y, clicks, held.keys.flags)?;
         Ok(held)
     }
 
@@ -163,7 +173,7 @@ impl Drop for Held {
         if let Some(token) = self.token.take() {
             if untrack_button(token) {
                 let (cg, _, up, _) = self.button.events();
-                let _ = mouse(up, cg, self.at.0, self.at.1, 1, self.keys.flags);
+                let _ = mouse(up, cg, self.at.0, self.at.1, self.clicks, self.keys.flags);
             }
         }
     }
@@ -247,6 +257,9 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     // leaves the pointer at the target), a tap must put the user's
     // pointer back — but only while it is still at the tap point, so a
     // user who grabbed their mouse mid-tap is never yanked.
+    // Guard spans the restore teleport too: restoring outside it read
+    // as a >40px human mouse move to the override detector.
+    let _guard = SyntheticPointerGuard::enter();
     let saved = cursor_pos();
     let result = mouse_click(window, x, y, false, false);
     note_synthetic_end(x, y);
@@ -290,6 +303,7 @@ pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> 
                 x,
                 y,
                 Vec::new(),
+                click_state(i),
             )?;
             pause(CLICK_PRESS_MS);
             drop(held);
@@ -350,7 +364,7 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     pause(18);
     watch.check("drag")?;
     check_target(window, fx, fy)?;
-    let mut held = Held::press(button, fx, fy, keys)?;
+    let mut held = Held::press(button, fx, fy, keys, click_state(0))?;
     pause(hold_ms);
     let (mut x, mut y) = (fx, fy);
     for (dx, dy) in compute_eased_relative_steps(coord_delta(tx, fx), coord_delta(ty, fy), steps, opts.easing) {
@@ -431,7 +445,7 @@ pub fn mouse_drag_drop_tracked(
     glide_to(fx, fy)?;
     pause(18);
     check_target(src_hwnd, fx, fy)?;
-    let mut held = Held::press(MouseButton::Left, fx, fy, Vec::new())?;
+    let mut held = Held::press(MouseButton::Left, fx, fy, Vec::new(), click_state(0))?;
     pause(120);
 
     let mut glide = |(ax, ay): (i32, i32), (bx, by): (i32, i32), steps: i32, ms: u64| -> Result<()> {
@@ -489,6 +503,10 @@ pub fn mouse_multi_drag_drop_tracked(
     check_target(src_hwnd, first_x, first_y)?;
     focus_if_given(src_hwnd);
     let cmd_keys = parse_keys("cmd")?;
+    // Selection glides are synthetic travel: guard them so the
+    // override detector re-baselines instead of cancelling on our
+    // own pointer (mouse_click's guard drops between items).
+    let _guard = SyntheticPointerGuard::enter();
     mouse_click(src_hwnd, first_x, first_y, false, false)?;
     pause(40);
     for &(px, py) in &points[1..] {
@@ -496,7 +514,7 @@ pub fn mouse_multi_drag_drop_tracked(
         glide_to(px, py)?;
         pause(10);
         check_target(src_hwnd, px, py)?;
-        let held = Held::press(MouseButton::Left, px, py, cmd_keys.clone())?;
+        let held = Held::press(MouseButton::Left, px, py, cmd_keys.clone(), click_state(0))?;
         pause(20);
         drop(held);
         pause(35);
@@ -550,7 +568,7 @@ pub fn draw_paced(
         pause(8);
         check_target(window, first.0, first.1)
             .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
-        let mut held = Held::press(MouseButton::Left, first.0, first.1, Vec::new())
+        let mut held = Held::press(MouseButton::Left, first.0, first.1, Vec::new(), click_state(0))
             .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
         pause(8);
         for &(x, y) in rest {

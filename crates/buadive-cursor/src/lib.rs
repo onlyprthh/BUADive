@@ -17,7 +17,7 @@ pub mod screenshot;
 pub mod som;
 pub mod typography;
 
-pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotationItem};
+pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotateAck, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
 #[cfg(unix)]
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
@@ -32,7 +32,8 @@ pub use cv_watch::{
 };
 pub use input::{
     catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
-    confirm_dialog_hwnd, cursor_pos, emergency_release_all_inputs, ensure_foreground_pointer_allowed,
+    confirm_dialog_hwnd, cursor_pos, cursor_pos_fast, emergency_release_all_inputs,
+    ensure_foreground_pointer_allowed,
     ensure_not_confirm_dialog, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
     generate_ellipse_points, generate_star_points, held_inputs_count, hold_key, hover_point,
     is_confirm_dialog_protected, is_synthetic_escape_active, manage_window_hwnd, mouse_click,

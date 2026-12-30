@@ -20,6 +20,14 @@ fn parse_keys(combo: &str) -> Result<Vec<u16>> {
 pub(super) fn cursor_pos() -> Option<(i32, i32)> {
     DESKTOP.call(json!(["position"])).ok().flatten()
 }
+
+/// Inert on Linux: the only pointer read is a desktop-helper IPC
+/// round-trip, far too costly to poll per glide frame. Returning
+/// `None` keeps the human-override detector from ever firing here
+/// rather than taxing every glide (or guessing from stale data).
+pub(super) fn cursor_pos_fast() -> Option<(i32, i32)> {
+    None
+}
 pub(super) fn set_cursor_pos(x: i32, y: i32) {
     let _ = move_to(x, y);
 }
@@ -361,6 +369,9 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     // leaves the pointer at the target), a tap must put the user's
     // pointer back — but only while it is still at the tap point, so a
     // user who grabbed their mouse mid-tap is never yanked.
+    // Guard spans the restore teleport too: restoring outside it read
+    // as a >40px human mouse move to the override detector.
+    let _guard = SyntheticPointerGuard::enter();
     let saved = cursor_pos();
     let result = mouse_click(window, x, y, false, false);
     note_synthetic_end(x, y);
@@ -583,6 +594,10 @@ pub fn mouse_multi_drag_drop_tracked(
     check_target(src_hwnd, first_x, first_y)?;
     focus_if_given(src_hwnd)?;
     let ctrl_keys = parse_keys("ctrl")?;
+    // Selection glides are synthetic travel: guard them so the
+    // override detector re-baselines instead of cancelling on our
+    // own pointer (mouse_click's guard drops between items).
+    let _guard = SyntheticPointerGuard::enter();
     mouse_click(src_hwnd, first_x, first_y, false, false)?;
     pause(40);
     for &(px, py) in &points[1..] {

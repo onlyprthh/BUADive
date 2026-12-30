@@ -26,6 +26,14 @@ pub use platform::{
 /// clear the flag for each other (an inner guard dropping used to expose
 /// the outer gesture's moves to the human-override detector).
 static SYNTHETIC_POINTER_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Bumped on every synthetic-guard enter AND exit. The human-override
+/// detector samples it with its baseline: any change means a synthetic
+/// gesture started or ended (click travel, cursor restore) after the
+/// baseline, so the pointer's jump to the synthetic end must
+/// re-baseline the detector even when no poll observed the guard
+/// active — the poll cadence alone left a race where the restore
+/// jump read as a >=40px human veto.
+static SYNTHETIC_POINTER_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Bumped by emergency Stop. A batch entered before the stop must never
 /// restore the cursor afterwards: the user has taken their mouse back.
 static STOP_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -238,6 +246,22 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     platform::cursor_pos()
 }
 
+/// Pointer position cheap enough to poll per overlay frame during a
+/// glide (human-override detection). Windows/macOS read it directly
+/// from the OS; Linux has no cheap read (the desktop helper is an IPC
+/// round-trip), so this is inert there and the detector never fires —
+/// polling the helper per frame would tax every glide for a toggle
+/// that is off by default.
+pub fn cursor_pos_fast() -> Option<(i32, i32)> {
+    platform::cursor_pos_fast()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn cursor_pos_fast_is_inert_on_linux() {
+    assert_eq!(cursor_pos_fast(), None);
+}
+
 fn hold_synthetic_escape(ms: u64) {
     SYNTHETIC_ESCAPE_UNTIL_MS.store(now_epoch_ms().saturating_add(ms), Ordering::Release);
 }
@@ -252,6 +276,41 @@ pub fn is_synthetic_escape_active() -> bool {
 /// human-override detector never misinterprets our own synthetic click as user mouse motion.
 pub fn is_synthetic_pointer_active() -> bool {
     SYNTHETIC_POINTER_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Synthetic-gesture generation for the human-override detector's
+/// baseline (see `SYNTHETIC_POINTER_GENERATION`).
+pub(crate) fn synthetic_pointer_generation() -> u64 {
+    SYNTHETIC_POINTER_GENERATION.load(Ordering::Acquire)
+}
+
+/// Consistent `(position, synthetic_active, generation)` snapshot
+/// for the human-override detector. Reading the position and the
+/// generation as separate calls left an ordering hole: a whole
+/// synthetic gesture completing between the position read and the
+/// generation read paired the stale pre-gesture position with the
+/// post-gesture generation, the detector re-baselined to the
+/// stale point, and the synthetic end point on the next poll
+/// read as a >=40px human override. Bracketing the position read
+/// with generation reads and discarding the position when the
+/// generation moved makes that pairing impossible: the detector
+/// clears its baseline and adopts the next clean position.
+pub(crate) fn pointer_snapshot() -> (Option<(i32, i32)>, bool, u64) {
+    pointer_snapshot_with(cursor_pos_fast)
+}
+
+fn pointer_snapshot_with(
+    read: impl FnOnce() -> Option<(i32, i32)>,
+) -> (Option<(i32, i32)>, bool, u64) {
+    let before = synthetic_pointer_generation();
+    let pos = read();
+    let active = is_synthetic_pointer_active();
+    let after = synthetic_pointer_generation();
+    if after != before {
+        (None, true, after)
+    } else {
+        (pos, active, after)
+    }
 }
 
 /// Click pacing shared by every platform. A zero-dwell teleport click
@@ -272,6 +331,43 @@ pub(crate) const DOUBLE_CLICK_GAP_MS: u64 = 60;
 /// far under the glide the check already survives.
 pub(crate) fn double_click_gap_remaining_ms(revalidation_elapsed_ms: u64) -> u64 {
     DOUBLE_CLICK_GAP_MS.saturating_sub(revalidation_elapsed_ms)
+}
+
+/// Click-state stamp for press `index` of a multi-click. macOS
+/// derives double-click from this field, not from timing: stamping
+/// every press 1 delivered two singles where a double was asked.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn click_state(index: usize) -> i64 {
+    index as i64 + 1
+}
+
+/// What the Windows touch tap may do with the physical cursor after
+/// the contact lifts. Promotion of the touch to a cursor update is
+/// asynchronous: only a cursor sitting at the tap point is ours to
+/// restore; one still at the pre-tap point may yet be promoted
+/// (wait, bounded); one anywhere else — or unreadable — is the
+/// user's, and a restore-read failure must never turn a landed tap
+/// into an error the caller retries as a second tap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum TapRestore {
+    Restore,
+    Wait,
+    Leave,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn tap_restore_decision(
+    current: Option<(i32, i32)>,
+    before: (i32, i32),
+    target: (i32, i32),
+    deadline_passed: bool,
+) -> TapRestore {
+    match current {
+        Some(cur) if at_synthetic_end(cur, target) => TapRestore::Restore,
+        Some(cur) if cur == before && !deadline_passed => TapRestore::Wait,
+        _ => TapRestore::Leave,
+    }
 }
 /// One visible-glide frame. The physical pointer travels in these
 /// steps instead of teleporting, bounded so a click never waits on
@@ -453,6 +549,7 @@ struct SyntheticPointerGuard;
 
 impl SyntheticPointerGuard {
     fn enter() -> Self {
+        SYNTHETIC_POINTER_GENERATION.fetch_add(1, Ordering::AcqRel);
         SYNTHETIC_POINTER_COUNT.fetch_add(1, Ordering::AcqRel);
         Self
     }
@@ -467,6 +564,10 @@ impl Drop for SyntheticPointerGuard {
             Ordering::Acquire,
             |n| Some(n.saturating_sub(1)),
         );
+        // After the count drops: a poll racing the exit either still
+        // sees the guard active (and re-baselines) or sees the new
+        // generation (and re-baselines). Never neither.
+        SYNTHETIC_POINTER_GENERATION.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -985,6 +1086,26 @@ mod tests {
     }
 
     #[test]
+    fn click_state_counts_up_for_double_click_and_tap_restore_never_masks_the_tap() {
+        // macOS derives double-click from the event clickState field,
+        // not timing: a second press stamped 1 is a second single.
+        assert_eq!(click_state(0), 1);
+        assert_eq!(click_state(1), 2);
+        // Windows touch tap: promotion moved the cursor to the tap
+        // point -> restore the user's point; cursor still at the
+        // pre-tap point -> promotion may still land, keep waiting
+        // until the deadline; user moved it elsewhere, or the read
+        // failed -> leave it, and never turn a landed tap into an
+        // error the caller retries as a second tap.
+        let (before, target) = ((10, 10), (500, 300));
+        assert_eq!(tap_restore_decision(Some((501, 299)), before, target, false), TapRestore::Restore);
+        assert_eq!(tap_restore_decision(Some(before), before, target, false), TapRestore::Wait);
+        assert_eq!(tap_restore_decision(Some(before), before, target, true), TapRestore::Leave);
+        assert_eq!(tap_restore_decision(Some((900, 900)), before, target, false), TapRestore::Leave);
+        assert_eq!(tap_restore_decision(None, before, target, false), TapRestore::Leave);
+    }
+
+    #[test]
     fn glide_pacing_sleeps_between_frames_not_after_arrival() {
         // The caller's hover dwell covers arrival; sleeping after the
         // final glide frame only delays every click.
@@ -1031,6 +1152,41 @@ mod tests {
         assert_eq!(sub.last().copied(), Some((i32::MAX, 0)));
         let spline = catmull_rom_resample(&[(i32::MIN, i32::MIN), (0, 0), (i32::MAX, i32::MAX)], 8.0);
         assert_eq!(spline.last().copied(), Some((i32::MAX, i32::MAX)));
+    }
+
+        #[test]
+    fn synthetic_pointer_generation_bumps_on_enter_and_exit() {
+        // The override detector's synthetic-end re-baseline keys off
+        // this: a gesture that starts or ends after its baseline
+        // sample must change the generation, nested or not.
+        let before = synthetic_pointer_generation();
+        let outer = SyntheticPointerGuard::enter();
+        let entered = synthetic_pointer_generation();
+        assert!(entered > before, "enter bumps");
+        {
+            let _inner = SyntheticPointerGuard::enter();
+            assert!(synthetic_pointer_generation() > entered, "nested enter bumps");
+        }
+        let inner_exit = synthetic_pointer_generation();
+        drop(outer);
+        assert!(synthetic_pointer_generation() > inner_exit, "exit bumps");
+    }
+
+    #[test]
+    fn pointer_snapshot_discards_position_raced_by_synthetic_gesture() {
+        // Sampling-order hole: the overlay read the pointer
+        // position first and the synthetic generation second, so a
+        // whole synthetic gesture (enter, travel, exit) completing
+        // between the two reads paired the stale pre-gesture
+        // position with the post-gesture generation. The detector
+        // re-baselined to the stale point, then read the synthetic
+        // end point on the next poll as a >=40px human override.
+        // A raced snapshot must discard the position instead.
+        let (pos, _active, _generation) = pointer_snapshot_with(|| {
+            drop(SyntheticPointerGuard::enter());
+            Some((100, 100)) // stale pre-gesture position
+        });
+        assert_eq!(pos, None, "raced position must not pair with the new generation");
     }
 
     #[test]

@@ -22,6 +22,181 @@ pub fn capped_glide_ms(duration_ms: u64) -> u64 {
     duration_ms.min(MAX_GLIDE_MS)
 }
 
+/// Human mouse movement (px, Euclidean, cumulative from the glide
+/// baseline) that vetoes a glide: below this is jitter / a hand
+/// resting on the mouse; at or above it inside one capped glide
+/// window the user is deliberately taking the pointer back.
+pub const HUMAN_OVERRIDE_MIN_PX: i64 = 40;
+/// Poll cadence while a glide window is armed. The overlay already
+/// presents at ~72Hz during motion; this only caps the recv timeout
+/// so a settled ghost (short hop, motion done in 16ms of a 55ms
+/// window) still polls until the window closes.
+const HUMAN_OVERRIDE_POLL: Duration = Duration::from_millis(8);
+
+/// "Mouse override" detector: armed ONLY by a GlideTo command, for
+/// exactly that glide's capped window. Follow (submitted gesture
+/// samples), Trace (annotation ink), Hide, idle and every other
+/// state are disarmed — the physical pointer is legitimately
+/// travelling or the user's own during those, and cancelling there
+/// would fight the user instead of yielding to them.
+///
+/// Synthetic travel never triggers: while our own input guard is
+/// active each poll re-baselines to the synthetic position, so the
+/// point our glide/click/restore leaves the pointer at is the new
+/// origin, not a 40px+ "human" jump measured after the guard drops.
+/// An unreadable pointer likewise clears the baseline rather than
+/// tripping on the first readable point afterwards.
+pub(crate) struct HumanOverrideDetector {
+    enabled: bool,
+    baseline: Option<(i32, i32)>,
+    deadline: Option<Instant>,
+    /// Synthetic-gesture generation at the baseline sample. A change
+    /// means our own click/restore moved the pointer after the
+    /// baseline — re-baseline, never veto on the synthetic end jump.
+    generation: u64,
+    /// At least one poll ran inside the window. Without one (the
+    /// GlideTo sat in the queue past its deadline), the first poll
+    /// after the deadline still owes the veto check; with one, the
+    /// window closed cleanly and later movement is the user's own.
+    polled_in_window: bool,
+}
+
+impl HumanOverrideDetector {
+    pub(crate) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            baseline: None,
+            deadline: None,
+            generation: 0,
+            polled_in_window: false,
+        }
+    }
+
+    /// Arm for one glide. Zero duration has no window to veto in
+    /// (the click follows immediately), so it disarms.
+    pub(crate) fn arm(
+        &mut self,
+        now: Instant,
+        duration_ms: u64,
+        pos: Option<(i32, i32)>,
+        generation: u64,
+    ) {
+        let duration_ms = capped_glide_ms(duration_ms);
+        if !self.enabled || duration_ms == 0 {
+            self.disarm();
+            return;
+        }
+        self.baseline = pos;
+        self.deadline = Some(now + Duration::from_millis(duration_ms));
+        self.generation = generation;
+        self.polled_in_window = false;
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.baseline = None;
+        self.deadline = None;
+        self.polled_in_window = false;
+    }
+
+    /// How long the loop may sleep before the next poll, if armed.
+    pub(crate) fn poll_timeout(&self, now: Instant) -> Option<Duration> {
+        let deadline = self.deadline?;
+        if now > deadline {
+            return None;
+        }
+        Some(deadline.saturating_duration_since(now).min(HUMAN_OVERRIDE_POLL))
+    }
+
+    /// The loop owes this detector a poll now: inside the window, or
+    /// past it without ever having polled (queue delay).
+    pub(crate) fn needs_poll(&self, now: Instant) -> bool {
+        self.deadline
+            .is_some_and(|deadline| now <= deadline || !self.polled_in_window)
+    }
+
+    /// Poll with a consistent pointer snapshot, if one is owed.
+    /// The position/active/generation triple must come from
+    /// `pointer_snapshot` as one bracketed read: sampling them as
+    /// separate calls let a synthetic gesture completing between
+    /// the position and generation reads pair a stale position
+    /// with the new generation and false-trip on the synthetic
+    /// end point at the next poll.
+    pub(crate) fn poll_now(&mut self, now: Instant) -> bool {
+        if !self.needs_poll(now) {
+            return false;
+        }
+        let (pos, synthetic_active, generation) = crate::input::pointer_snapshot();
+        self.poll(now, pos, synthetic_active, generation)
+    }
+
+    /// One poll. Returns `true` exactly once, when the pointer has
+    /// moved >= [`HUMAN_OVERRIDE_MIN_PX`] from the baseline inside
+    /// the glide window (or by the first poll after a queue-delayed
+    /// window) with no synthetic gesture intervening.
+    pub(crate) fn poll(
+        &mut self,
+        now: Instant,
+        pos: Option<(i32, i32)>,
+        synthetic_active: bool,
+        generation: u64,
+    ) -> bool {
+        let Some(deadline) = self.deadline else { return false };
+        let expired = now > deadline;
+        if expired && self.polled_in_window {
+            self.disarm();
+            return false;
+        }
+        if !expired {
+            self.polled_in_window = true;
+        }
+        let Some(pos) = pos else {
+            // Unreadable (or inert platform): never trigger, and do
+            // not keep a stale baseline the next readable point —
+            // wherever the pointer legitimately is by then — trips.
+            self.baseline = None;
+            if expired {
+                self.disarm();
+            }
+            return false;
+        };
+        if synthetic_active || generation != self.generation {
+            // Our own gesture is travelling, or started/ended since
+            // the baseline (click travel, cursor restore landing
+            // between polls): the synthetic end is the new origin.
+            self.baseline = Some(pos);
+            self.generation = generation;
+            if expired {
+                self.disarm();
+            }
+            return false;
+        }
+        let Some(base) = self.baseline else {
+            self.baseline = Some(pos);
+            if expired {
+                self.disarm();
+            }
+            return false;
+        };
+        // i64 deltas, but squaring a near-2^32 delta still overflows
+        // i64: a single axis at/over the threshold is already a
+        // trigger (Euclidean distance >= either axis), and below it
+        // both squares are tiny.
+        let dx = pos.0 as i64 - base.0 as i64;
+        let dy = pos.1 as i64 - base.1 as i64;
+        if dx.abs() >= HUMAN_OVERRIDE_MIN_PX
+            || dy.abs() >= HUMAN_OVERRIDE_MIN_PX
+            || dx * dx + dy * dy >= HUMAN_OVERRIDE_MIN_PX * HUMAN_OVERRIDE_MIN_PX
+        {
+            self.disarm();
+            return true;
+        }
+        if expired {
+            self.disarm();
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CursorState {
     pub x: i32,
@@ -38,6 +213,11 @@ enum CursorCmd {
         y: i32,
         duration_ms: u64,
         ripple: bool,
+        /// Human-override baseline sampled at the glide_to call, not
+        /// when the loop drains the queue: movement between call and
+        /// drain is exactly the veto this exists to catch. `None`
+        /// when the toggle is off (zero cost on the glide path).
+        override_baseline: Option<(Instant, Option<(i32, i32)>, u64)>,
     },
     Follow(i32, i32),
     Trace(Vec<Ink>),
@@ -50,6 +230,7 @@ enum CursorCmd {
 pub struct CursorAnimator {
     tx: mpsc::Sender<CursorCmd>,
     hub: SteeringHub,
+    human_override: bool,
 }
 
 impl CursorAnimator {
@@ -71,7 +252,7 @@ impl CursorAnimator {
                 }
             })?;
 
-        Ok(Self { tx, hub })
+        Ok(Self { tx, hub, human_override })
     }
 
     /// Presentation runs independently. Never put animation on the input path.
@@ -80,20 +261,51 @@ impl CursorAnimator {
         x: i32,
         y: i32,
         duration_ms: u64,
+        label: impl Into<String>,
+        ripple: bool,
+    ) -> bool {
+        self.glide_to_mode(x, y, duration_ms, label, ripple, false)
+    }
+
+    /// Glide with the pointer mode named. Pointer-independent mode
+    /// promises the user's mouse stays free, so a cue glide there
+    /// must never arm human override: the user's own movement during
+    /// the cue is the mode working, not a veto, and cancelling on it
+    /// punished exactly the freedom the toggle grants. Only a
+    /// visible-pointer glide (executor waits, then moves the real
+    /// pointer) arms the detector.
+    pub fn glide_to_mode(
+        &self,
+        x: i32,
+        y: i32,
+        duration_ms: u64,
         _label: impl Into<String>,
         ripple: bool,
+        pointer_independent: bool,
     ) -> bool {
         if self.hub.is_cancelled() || is_escape_pressed() {
             self.hub.request_cancel();
             return false;
         }
-        let _ = self.tx.send(CursorCmd::GlideTo {
-            x,
-            y,
-            duration_ms: capped_glide_ms(duration_ms),
-            ripple,
+        let override_baseline = (self.human_override && !pointer_independent).then(|| {
+            // Bracketed snapshot: a synthetic gesture completing
+            // during the position read must not pair the stale
+            // position with the post-gesture generation.
+            let (pos, _active, generation) = crate::input::pointer_snapshot();
+            (Instant::now(), pos, generation)
         });
-        true
+        // A dead loop (panel creation failed, thread ended) must not
+        // report a glide that will never present or poll for human
+        // override: the caller waits on this answer before clicking.
+        self.tx
+            .send(CursorCmd::GlideTo {
+                x,
+                y,
+                duration_ms: capped_glide_ms(duration_ms),
+                ripple,
+                override_baseline,
+            })
+            .is_ok()
     }
 
     /// Track submitted gesture samples. The renderer coalesces them at frame rate.
@@ -428,7 +640,11 @@ impl PointerMotion {
             return false; // ink pen-lift fade terminates the motion itself
         }
         let arrival_ms = now.saturating_duration_since(m.start).as_secs_f32() * 1000. - m.duration;
-        arrival_ms >= if m.ripple { 310. } else { 0. }
+        // Fade-in (65ms) outlasts a capped glide (<=55ms, short hops
+        // ~16ms): settling at arrival froze the held frame at partial
+        // alpha for the whole task. The held frame is final only
+        // once alpha is too.
+        arrival_ms >= if m.ripple { 310. } else { 0. } && m.sample(now).alpha >= 1.
     }
 
     pub fn frame(&mut self, now: Instant) -> Option<(i32, i32, Pixmap, f32)> {
@@ -461,17 +677,22 @@ impl PointerMotion {
 fn run_overlay_loop(
     rx: mpsc::Receiver<CursorCmd>,
     hub: SteeringHub,
-    _human_override: bool,
+    human_override: bool,
 ) -> Result<()> {
     let panel = Panel::new("BUADiveCursorOverlayClass", "BUADive Cursor")?;
     OVERLAY_RUNNING.store(true, Ordering::Release);
-    let result = overlay_loop(&rx, &hub, &panel);
+    let result = overlay_loop(&rx, &hub, &panel, human_override);
     OVERLAY_RUNNING.store(false, Ordering::Release);
     suspend_ack(); // never leave a capture waiting on a dead overlay
     result
 }
 
-fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel) -> Result<()> {
+fn overlay_loop(
+    rx: &mpsc::Receiver<CursorCmd>,
+    hub: &SteeringHub,
+    panel: &Panel,
+    human_override: bool,
+) -> Result<()> {
     let mut pointer = PointerMotion::default();
     let mut visible = false;
     let mut next_frame = Instant::now();
@@ -483,10 +704,18 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
     let mut holding = false;
     // Hidden for a capture; resume re-presents the held frame.
     let mut suspended = false;
+    // Inert on Linux: no cheap pointer read exists there, so the
+    // detector is disabled outright instead of polling a None.
+    let mut override_detector =
+        HumanOverrideDetector::new(human_override && !cfg!(target_os = "linux"));
     'worker: loop {
         pump_messages();
         let now = Instant::now();
-        let timeout = if suspended {
+        let timeout = if let Some(poll) = override_detector.poll_timeout(now) {
+            // Armed glide window: wake to poll even if the ghost has
+            // settled or a capture suspended presentation.
+            poll
+        } else if suspended {
             // Poll for resume; captures are short and this bounds the
             // pointer's reappearance latency after one.
             Duration::from_millis(4)
@@ -504,11 +733,24 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(CursorCmd::Shutdown) => break,
             Ok(first) => {
                 let mut raise_pending = false;
+                let mut override_tripped = false;
                 for cmd in std::iter::once(first).chain(rx.try_iter().take(256)) {
+                    // A queued GlideTo followed in the same drain by a
+                    // disarming/re-arming command must get its owed
+                    // poll before the supersede erases it: queue delay
+                    // otherwise silently dropped the veto (or, with a
+                    // synthetic gesture intervening, the generation
+                    // check re-baselines instead of false-tripping).
+                    if !matches!(cmd, CursorCmd::Wake | CursorCmd::Shutdown)
+                        && override_detector.poll_now(Instant::now())
+                    {
+                        override_tripped = true;
+                    }
                     match cmd {
                         CursorCmd::Shutdown => break 'worker,
                         CursorCmd::Wake => {}
                         CursorCmd::Hide => {
+                            override_detector.disarm();
                             pointer.hide();
                             pending = None;
                             holding = false;
@@ -518,7 +760,15 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
                             y,
                             duration_ms,
                             ripple,
+                            override_baseline,
                         } => {
+                            // GlideTo is the only arming command, with
+                            // the baseline/window from the call site.
+                            match override_baseline {
+                                Some((armed_at, baseline, generation)) => override_detector
+                                    .arm(armed_at, duration_ms, baseline, generation),
+                                None => override_detector.disarm(),
+                            }
                             pointer.target(Instant::now(), x, y, duration_ms, ripple);
                             raise_pending = true;
                             pending = None;
@@ -526,6 +776,7 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
                             last_activity = Instant::now();
                         }
                         CursorCmd::Trace(ink) => {
+                            override_detector.disarm();
                             pointer.trace(ink);
                             raise_pending = true;
                             pending = None;
@@ -533,11 +784,22 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
                             last_activity = Instant::now();
                         }
                         CursorCmd::Follow(x, y) => {
+                            // Submitted gesture samples: the pointer
+                            // is ours, travelling. Never veto here.
+                            override_detector.disarm();
                             pending = Some((x as f32, y as f32));
                             holding = false;
                             last_activity = Instant::now();
                         }
                     }
+                }
+                if override_tripped {
+                    tracing::info!("Human mouse override: cancelling during cursor glide");
+                    hub.request_cancel();
+                    pointer.hide();
+                    pending = None;
+                    holding = false;
+                    raise_pending = false;
                 }
                 if raise_pending && visible {
                     // Already visible: another topmost surface
@@ -556,6 +818,19 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
         let now = Instant::now();
         if hub.is_cancelled() {
             pointer = PointerMotion::default();
+            pending = None;
+            holding = false;
+            override_detector.disarm();
+        }
+        // Human override: polled before capture suspension so a
+        // capture during the glide cannot mask the veto, and before
+        // presenting so the ghost stops instead of gliding on to a
+        // target the user just vetoed. The executor is waiting out
+        // the glide on hub.cancelled(), so the click never fires.
+        if override_detector.poll_now(now) {
+            tracing::info!("Human mouse override: cancelling during cursor glide");
+            hub.request_cancel();
+            pointer.hide();
             pending = None;
             holding = false;
         }
@@ -829,6 +1104,37 @@ fn capture_suspend_is_refcounted_and_resumes_on_drop() {
 }
 
 #[test]
+fn settled_waits_for_fade_in_so_the_held_frame_is_not_dim() {
+    // First glide from hidden: fade-in runs 65ms but a short hop
+    // arrives in ~16ms. Settling at arrival stopped presenting with
+    // alpha ~0.25, so the held pointer stayed quarter-opacity for
+    // the whole task (the dim/flicker class).
+    let start = Instant::now();
+    let mut p = PointerMotion::default();
+    p.target(start, 120, 90, 55, false);
+    let arrival = start + Duration::from_millis(30);
+    let (_, _, _, alpha) = p.frame(arrival).unwrap();
+    assert!(alpha < 1., "still fading in at arrival: {alpha}");
+    assert!(!p.settled(arrival), "must keep presenting until fade-in completes");
+    let faded = start + Duration::from_millis(80);
+    let (_, _, _, alpha) = p.frame(faded).unwrap();
+    assert_eq!(alpha, 1.);
+    assert!(p.settled(faded));
+}
+
+#[test]
+fn glide_to_a_dead_overlay_reports_failure_not_a_phantom_glide() {
+    // Loop died (panel creation failed / thread ended): the send
+    // fails, and glide_to must say so. Returning true made the
+    // executor wait out a glide that never presented, then click
+    // with no visible pointer and no human-override polling.
+    let (tx, rx) = mpsc::channel::<CursorCmd>();
+    drop(rx);
+    let animator = CursorAnimator { tx, hub: SteeringHub::new(), human_override: true };
+    assert!(!animator.glide_to(100, 100, 55, "target", true));
+}
+
+#[test]
 fn settled_only_after_arrival_and_ripple() {
     let start = Instant::now();
     let mut p = PointerMotion::default();
@@ -838,6 +1144,72 @@ fn settled_only_after_arrival_and_ripple() {
     assert!(p.settled(start + Duration::from_secs(2)));
     p.hide();
     assert!(!p.settled(start + Duration::from_secs(2)));
+}
+
+#[test]
+fn human_override_triggers_at_40px_inside_the_glide_window_only() {
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let mut d = HumanOverrideDetector::new(true);
+    // Not armed (no GlideTo yet): any movement is ignored.
+    assert!(!d.poll(at(0), Some((500, 500)), false, 0));
+    d.arm(t0, 55, Some((100, 100)), 0);
+    // Cumulative drift counts, not per-poll delta: 39px total is safe…
+    assert!(!d.poll(at(10), Some((124, 130)), false, 0)); // 24-30-39.7px
+    assert!(!d.poll(at(20), Some((139, 100)), false, 0)); // 39px
+    // …exactly 40px (24-32-40) inside the window triggers, once.
+    assert!(d.poll(at(30), Some((124, 132)), false, 0));
+    assert!(!d.poll(at(31), Some((900, 900)), false, 0), "trigger is one-shot");
+    // After a window that was polled clean, the same movement is
+    // the user's own mouse. (A never-polled expired window is the
+    // queue-delay case, covered separately.)
+    d.arm(t0, 55, Some((100, 100)), 0);
+    assert!(!d.poll(at(20), Some((110, 100)), false, 0));
+    assert!(!d.poll(at(56), Some((500, 100)), false, 0));
+    assert!(!d.poll(at(10), Some((500, 100)), false, 0), "expired window stays disarmed");
+    // Disabled, zero-duration, and disarmed (Follow/Trace/Hide) never trigger.
+    let mut off = HumanOverrideDetector::new(false);
+    off.arm(t0, 55, Some((0, 0)), 0);
+    assert!(!off.poll(at(10), Some((500, 0)), false, 0));
+    d.arm(t0, 0, Some((0, 0)), 0);
+    assert!(!d.poll(at(0), Some((500, 0)), false, 0));
+    d.arm(t0, 55, Some((0, 0)), 0);
+    d.disarm();
+    assert!(!d.poll(at(10), Some((500, 0)), false, 0));
+}
+
+#[test]
+fn human_override_rebaselines_on_synthetic_motion_and_unreadable_pointer() {
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let mut d = HumanOverrideDetector::new(true);
+    d.arm(t0, 55, Some((100, 100)), 0);
+    // Our own synthetic glide travels 500px: never a human override, and
+    // it re-baselines so the synthetic end point is not counted after.
+    assert!(!d.poll(at(10), Some((600, 100)), true, 0));
+    assert!(!d.poll(at(20), Some((639, 100)), false, 0), "39px from synthetic end");
+    assert!(d.poll(at(30), Some((640, 100)), false, 0), "40px from synthetic end");
+    // Unreadable pointer: no trigger and no stale baseline to trip on.
+    d.arm(t0, 55, Some((100, 100)), 0);
+    assert!(!d.poll(at(10), None, false, 0));
+    assert!(!d.poll(at(20), Some((900, 100)), false, 0), "first readable point re-baselines");
+    assert!(d.poll(at(30), Some((940, 100)), false, 0));
+    // No baseline at arm time: first poll baselines instead of triggering.
+    d.arm(t0, 55, None, 0);
+    assert!(!d.poll(at(10), Some((900, 100)), false, 0));
+    assert!(d.poll(at(20), Some((860, 100)), false, 0));
+    // Extreme coordinates cannot overflow the distance check.
+    d.arm(t0, 55, Some((i32::MIN, i32::MIN)), 0);
+    assert!(d.poll(at(10), Some((i32::MAX, i32::MAX)), false, 0));
+    // Re-arming (a new GlideTo) resets baseline and window.
+    d.arm(at(1000), 55, Some((0, 0)), 0);
+    assert!(!d.poll(at(1010), Some((39, 0)), false, 0));
+    assert!(d.poll(at(1055), Some((40, 0)), false, 0), "deadline instant is in-window");
+    // Poll cadence is capped while armed so a settled ghost still polls.
+    d.arm(t0, 55, Some((0, 0)), 0);
+    assert_eq!(d.poll_timeout(t0), Some(Duration::from_millis(8)));
+    assert_eq!(d.poll_timeout(at(54)), Some(Duration::from_millis(1)));
+    assert_eq!(d.poll_timeout(at(56)), None);
 }
 
 #[test]
@@ -860,4 +1232,60 @@ fn concurrent_capture_waits_for_the_same_suspend_ack() {
     // A wedged overlay is paid for once per generation, not per capture.
     gate.note_timeout(next.unwrap());
     assert!(gate.acquire().is_none(), "nested capture does not re-wait a timed-out generation");
+}
+
+#[test]
+fn pointer_independent_glide_never_arms_human_override() {
+    // Pointer-independent mode promises the user's mouse stays free:
+    // their own >=40px movement during a cue glide must not cancel
+    // the task. Only a visible-pointer glide (the executor waits,
+    // then moves the real pointer) may arm the detector.
+    let (tx, rx) = mpsc::channel::<CursorCmd>();
+    let animator = CursorAnimator { tx, hub: SteeringHub::new(), human_override: true };
+    assert!(animator.glide_to_mode(100, 100, 55, "cue", true, true));
+    match rx.try_recv() {
+        Ok(CursorCmd::GlideTo { override_baseline, .. }) => {
+            assert!(override_baseline.is_none(), "independent cue armed the detector");
+        }
+        _ => panic!("expected GlideTo"),
+    }
+    assert!(animator.glide_to_mode(100, 100, 55, "target", true, false));
+    match rx.try_recv() {
+        Ok(CursorCmd::GlideTo { override_baseline, .. }) => {
+            assert!(override_baseline.is_some(), "visible glide must arm the detector");
+        }
+        _ => panic!("expected GlideTo"),
+    }
+}
+
+#[test]
+fn human_override_queue_delay_and_synthetic_end() {
+    let t0 = Instant::now();
+    let at = |ms| t0 + Duration::from_millis(ms);
+    let mut d = HumanOverrideDetector::new(true);
+    // Queue delay: the loop drains the GlideTo after the window and
+    // polls for the first time past the deadline. Movement measured
+    // then is the veto that happened during the window; silently
+    // disarming lost it and the task ran on.
+    d.arm(t0, 55, Some((100, 100)), 7);
+    assert!(d.needs_poll(at(80)), "expired but never polled: still owes one poll");
+    assert!(d.poll(at(80), Some((200, 100)), false, 7));
+    // A window that was polled clean in-window stays closed: later
+    // movement is the user's own mouse again.
+    d.arm(t0, 55, Some((100, 100)), 7);
+    assert!(!d.poll(at(20), Some((110, 100)), false, 7));
+    assert!(!d.poll(at(80), Some((500, 100)), false, 7));
+    // Synthetic end between polls: our click/restore moved the
+    // pointer while no poll observed the guard active. The jump to
+    // the synthetic end is ours, not a human veto; movement after
+    // it is measured from there.
+    d.arm(t0, 55, Some((100, 100)), 7);
+    assert!(!d.poll(at(20), Some((600, 100)), false, 8), "synthetic end re-baselines");
+    assert!(!d.poll(at(30), Some((639, 100)), false, 8));
+    assert!(d.poll(at(40), Some((640, 100)), false, 8));
+    // Queue delay spanning a synthetic gesture: expired first poll
+    // after our own click/restore must not false-trigger on it.
+    d.arm(t0, 55, Some((100, 100)), 7);
+    assert!(!d.poll(at(80), Some((600, 100)), false, 8));
+    assert!(!d.needs_poll(at(90)), "settled after the owed poll");
 }
