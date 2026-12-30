@@ -345,6 +345,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "buadive-core",
+ "bytes",
  "parking_lot",
  "reqwest",
  "serde",

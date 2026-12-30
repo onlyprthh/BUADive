@@ -2,8 +2,93 @@
 use buadive_core::SteerEvent;
 use buadive_uia::WindowInfo;
 
+/// Done-claim evidence owned by ONE task: what actually executed
+/// for it and how many premature `done` claims were already
+/// rejected. Run-scoped counters killed the 0-action guard after
+/// the first task in a run (task 2 inherited task 1's actions and
+/// could claim done having done nothing), and a paused task
+/// resumed with the detour's counters. Evidence therefore rides
+/// in `Paused`, is taken on pause, restored on resume, and a
+/// fresh/replaced task starts from `default()`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DoneEvidence {
+    pub model_actions: usize,
+    pub non_nav_actions: usize,
+    pub local_actions: usize,
+    pub annotation_succeeded: bool,
+    pub unexecuted_rejects: usize,
+    /// Nav-only done rejects only. Strip and missing-highlight
+    /// rejects have their own budgets below: sharing one counter
+    /// let a stripped inline done burn the nav-only budget, so the
+    /// next bare done claim passed having only navigated.
+    pub premature_rejects: usize,
+    pub highlight_rejects: usize,
+    pub strip_rejects: usize,
+    pub missing_visual_checks: usize,
+    pub reminded_annotate: bool,
+}
+
+/// Tools whose execution is evidence toward a desktop goal. An
+/// allowlist, not the mutating denylist: `memory_save`,
+/// `show_numbers`, `relative_move` and `clear_annotations` are
+/// "mutating" yet prove nothing about the goal, and counting them
+/// immunized a 0-action done claim. Observation and overlay tools
+/// are absent for the same reason.
+fn is_desktop_effect_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "open_url" | "switch_tab" | "open_app" | "open_path" | "window_control"
+            | "focus_window" | "click" | "click_number" | "type_text" | "toggle"
+            | "select" | "expand" | "hotkey" | "press" | "key" | "press_key"
+            | "keypress" | "hold_key" | "escape" | "scroll" | "drag" | "drag_drop"
+            | "clipboard_write" | "clipboard_copy_files" | "draw_strokes"
+            | "annotate_screen" | "highlight" | "app_control" | "snippet"
+    )
+}
+
+impl DoneEvidence {
+    /// A planner/streamed/reflex step really executed.
+    pub fn note_model_tool(&mut self, tool: &str) {
+        if is_desktop_effect_tool(tool) {
+            self.model_actions += 1;
+        }
+        if crate::harness::is_non_nav_interaction_tool(tool) {
+            self.non_nav_actions += 1;
+        }
+        if matches!(tool, "annotate_screen" | "highlight") {
+            self.annotation_succeeded = true;
+        }
+    }
+
+    /// Counted local interaction (game keys, taps, tic-tac-toe
+    /// clicks): every caller dispatched real post-navigation input,
+    /// so it is non-nav evidence exactly like a local click —
+    /// counting it as bare actions falsely rejected finished games
+    /// as nav-only.
+    pub fn note_local(&mut self, n: usize) {
+        self.local_actions += n;
+        self.non_nav_actions += n;
+    }
+
+    /// One deterministic local step really executed, classified the
+    /// same way as a model step: a local click is post-nav evidence,
+    /// a local navigation is not, and neither is a badge overlay.
+    pub fn note_local_tool(&mut self, tool: &str) {
+        if is_desktop_effect_tool(tool) {
+            self.local_actions += 1;
+        }
+        if crate::harness::is_non_nav_interaction_tool(tool) {
+            self.non_nav_actions += 1;
+        }
+        if matches!(tool, "annotate_screen" | "highlight") {
+            self.annotation_succeeded = true;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Paused {
+    pub evidence: DoneEvidence,
     pub input: SteerEvent,
     pub prefix: String,
     pub actions: Vec<String>,

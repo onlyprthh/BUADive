@@ -662,6 +662,15 @@ fn node_close_label(node: &UiNode, snap: Option<&UiSnapshot>) -> Option<String> 
     )
 }
 
+/// Labels consent minted for closing a tab/window/app. The gate
+/// marks these dispatches so a second close in the same plan
+/// holds, however spelled (click-X then ctrl+w). Close stays out
+/// of zero-retry below: closing another window after a re-plan
+/// from fresh state is legitimate.
+pub(crate) fn is_close_label(label: &str) -> bool {
+    matches!(label, "close tab" | "close window" | "quit app")
+}
+
 /// Labels whose dispatch must never auto-retry: a second identical
 /// dispatch would send/post/delete/execute again. Close/quit,
 /// unlabeled, launch and read labels are excluded — repeating those
