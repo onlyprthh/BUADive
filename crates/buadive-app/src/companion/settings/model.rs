@@ -56,10 +56,13 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                         .child(text("BUA Dive").font(inter_style(16., 560.)).color(text_primary()))
                         .child(pill_badge(concat!("Version ", env!("CARGO_PKG_VERSION")), text_muted())))
                     .child(field_label(if s.checking { "Checking GitHub…" } else { &s.update_status }))
-                    .child(field_label(if ready && busy { "Finish your task and turn off the microphone to restart." }
-                        else { "BUA Dive checks every six hours and installs updates when you quit." }))
+                    .child(field_label(crate::updates::card_note(
+                        ready, busy, crate::updates::enabled(), crate::updates::installable())))
                     .child(row().child(Button::new(if ready { "Install and restart" } else { "Check now" })
-                        .disabled(s.checking || (ready && busy)).variant(ButtonVariant::Contrast)
+                        .disabled(crate::updates::card_action_disabled(
+                            s.checking, ready, busy,
+                            crate::updates::enabled(), crate::updates::installable()))
+                        .variant(ButtonVariant::Contrast)
                         .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
                         .build(k).key("check-updates"))))
             }

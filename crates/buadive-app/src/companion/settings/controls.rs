@@ -1,5 +1,34 @@
 use super::super::*;
 
+/// Close-to-tray copy for the tray state actually in force:
+/// with no tray icon, closing quits — the toggle must not
+/// promise a hide that cannot happen.
+fn close_to_tray_subtitle(tray: crate::notch::TrayState) -> String {
+    use crate::notch::TrayState;
+    match tray {
+        TrayState::Failed => format!(
+            "No {TRAY} icon is available right now, so closing the window quits BUA Dive."
+        ),
+        _ => format!(
+            "Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."
+        ),
+    }
+}
+
+/// Hide-notch copy: the tray icon is only a way back when it
+/// actually exists.
+fn hide_notch_subtitle(tray: crate::notch::TrayState) -> String {
+    use crate::notch::TrayState;
+    match tray {
+        TrayState::Failed => {
+            "Keep the top notch off screen. Shortcuts and Esc to stop still work.".into()
+        }
+        _ => format!(
+            "Keep the top notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."
+        ),
+    }
+}
+
 pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
     let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
@@ -59,7 +88,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ))
             .child(toggle_row(
                 "Hide notch",
-                &format!("Keep the top notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
+                &hide_notch_subtitle(crate::notch::tray_state()),
                 s.cfg_snapshot.hide_notch,
                 "sw-hide-notch",
                 |s: &mut CompanionState| {
@@ -82,7 +111,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             )))
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
-                &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
+                &close_to_tray_subtitle(crate::notch::tray_state()),
                 s.cfg_snapshot.close_to_tray,
                 "sw-close-tray",
                 |s: &mut CompanionState| {
@@ -123,7 +152,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ))),
     );
     let tasks = section_card("Task execution", col().w_full().gap(10.)
-            .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
+            .child(toggle_row("Live typing", "Start after three words while typing. Applies to this session only.", s.live_word_steer,
                 "sw-3word", |s| s.live_word_steer = !s.live_word_steer, k))
             .child(toggle_row(
                 "Show agent cursor",
@@ -369,4 +398,20 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ),
     );
     col().w_full().gap(16.).child(appearance).child(tasks).child(safety).child(other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notch::TrayState;
+
+    #[test]
+    fn tray_copy_never_promises_a_missing_tray_icon() {
+        assert!(close_to_tray_subtitle(TrayState::Failed).contains("quits"));
+        assert!(close_to_tray_subtitle(TrayState::Ready).contains("hides it"));
+        assert!(close_to_tray_subtitle(TrayState::Pending).contains("hides it"),
+            "pending defers the close, so the hide promise still holds");
+        assert!(!hide_notch_subtitle(TrayState::Failed).contains("icon"));
+        assert!(hide_notch_subtitle(TrayState::Ready).contains("icon"));
+    }
 }

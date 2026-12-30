@@ -230,6 +230,16 @@ impl AppDeps {
 pub struct CompanionState {
     deps: Option<Arc<AppDeps>>,
     app_handle: Option<AppHandle<CompanionState>>,
+    /// A hide is pending on the tray settling (background
+    /// launch, or a close deferred until the tray attempt
+    /// lands). Any manual interaction with the visible window
+    /// clears it: the user is using the window now, so the
+    /// tray-ready hide must not yank it away. Shared with the
+    /// tray callback and the pulse loop.
+    background_hide: Arc<AtomicBool>,
+    /// Last observed window focus (0 unknown, 1 focused,
+    /// 2 unfocused) for spotting a user focus gain in `view`.
+    window_focus: Arc<std::sync::atomic::AtomicU8>,
 
     tab: ActiveTab,
     menu_open: bool,
@@ -316,6 +326,45 @@ pub struct CompanionState {
     test_running: bool,
 }
 
+/// One externally-owned field, resolved across snapshot,
+/// baseline, in-process live and disk. Exactly one source can
+/// be ahead of the baseline in a way that matters, and it
+/// wins: an uncommitted edit here, an external disk change,
+/// or an in-process live change (Bypass-all, notch toggle,
+/// voice hide) whose save was contended or landed after the
+/// disk load. Returns whether live memory must move to the
+/// disk value — only when disk actually changed externally;
+/// disk == baseline carries no new information and writing it
+/// over live silently reverted the in-process change.
+fn adopt_disk_field<T: Copy + PartialEq>(
+    snapshot: &mut T,
+    baseline: &mut T,
+    live: T,
+    disk: T,
+) -> bool {
+    if *snapshot != *baseline {
+        // Uncommitted edit here wins. If disk independently
+        // reached the same value, the edit is already persisted
+        // and live must follow disk or the commit merge would
+        // revert the snapshot to stale live.
+        if *snapshot == disk && disk != *baseline {
+            *baseline = *snapshot;
+            return true;
+        }
+        return false;
+    }
+    if disk != *baseline {
+        *snapshot = disk;
+        *baseline = disk;
+        return true;
+    }
+    if live != *baseline {
+        *snapshot = live;
+        *baseline = live;
+    }
+    false
+}
+
 /// One live-owned setting, reconciled between the companion
 /// snapshot and the live config. Unchanged since the last sync
 /// (`snapshot == baseline`): live wins. Changed here: the edit
@@ -337,6 +386,15 @@ fn reconcile_live<T: Copy + PartialEq>(
     if commit || *snapshot == live {
         *baseline = *snapshot;
     }
+}
+
+/// Consume a pending background-launch hide when the tray add
+/// settles: always clears the flag (a failed add must not leave
+/// the pulse loop sampling engagement forever), and reports
+/// whether to hide — only a ready tray with the hide still
+/// pending (not cancelled by manual use) hides.
+fn consume_background_hide(pending: &AtomicBool, tray_ready: bool) -> bool {
+    pending.swap(false, Ordering::SeqCst) && tray_ready
 }
 
 impl CompanionState {
@@ -392,7 +450,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: crate::updates::status_label().into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -429,6 +487,8 @@ impl CompanionState {
             cfg_hide_notch_baseline,
             deps: Some(deps),
             app_handle: handle,
+            background_hide: Arc::new(AtomicBool::new(false)),
+            window_focus: Arc::new(std::sync::atomic::AtomicU8::new(0)),
         }
     }
 
@@ -509,6 +569,8 @@ impl CompanionState {
         Self {
             deps: None,
             app_handle: None,
+            background_hide: Arc::new(AtomicBool::new(false)),
+            window_focus: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             tab: ActiveTab::Timeline,
             menu_open: false,
             fresh_session: false,
@@ -546,7 +608,7 @@ impl CompanionState {
             model_picker: SelectState::new(),
             microphone_picker: SelectState::new(),
             legacy_speech_picker: SelectState::new(),
-            update_status: "Automatic updates enabled".into(),
+            update_status: crate::updates::status_label().into(),
             checking: false,
             connecting: None,
             signout_confirm: None,
@@ -731,33 +793,74 @@ impl CompanionState {
         if self.deps.is_some() {
             self.cfg_snapshot.launch_at_startup =
                 crate::startup::is_launch_at_startup_enabled();
-            self.adopt_disk_confirm();
+            self.adopt_disk_owned();
         }
     }
 
-    /// Bypass-all granted from another process (MCP/CLI card)
-    /// persists to disk only; this window's live config never
-    /// hears about it, so the safety toggle kept showing "ask"
-    /// and the next settings commit silently re-enabled
-    /// confirmations on disk. Adopt the disk value passively
-    /// (an uncommitted edit here still wins), on page open and
-    /// before every commit — never by polling the file.
-    fn adopt_disk_confirm(&mut self) {
-        let disk = AppConfig::load().confirm_dialog_enabled;
-        reconcile_live(
+    /// Values changed by another process (MCP/CLI Bypass-all
+    /// card, voice hide-notch, a second copy's notch toggle)
+    /// persist to disk only; this window's live config never
+    /// hears about it, so the toggles kept showing the stale
+    /// value and the next settings commit silently reverted
+    /// disk. Adopt the disk values passively (an uncommitted
+    /// edit here still wins), on page open and before every
+    /// commit — never by polling the file. All three externally
+    /// owned fields go through the one guard; adopting only
+    /// confirm left notch mode/hide to be clobbered.
+    fn adopt_disk_owned(&mut self) {
+        let disk = AppConfig::load();
+        self.adopt_disk_values(
+            disk.confirm_dialog_enabled,
+            disk.notch_mode,
+            disk.hide_notch,
+        );
+    }
+
+    fn adopt_disk_values(&mut self, confirm: bool, mode: NotchMode, hide: bool) {
+        // Without live deps (preview) live is the baseline, so
+        // only the disk/external branches can fire.
+        let (live_confirm, live_mode, live_hide) = match &self.deps {
+            Some(deps) => {
+                let live = deps.config.read();
+                (live.confirm_dialog_enabled, live.notch_mode, live.hide_notch)
+            }
+            None => (
+                self.cfg_confirm_baseline,
+                self.cfg_notch_mode_baseline,
+                self.cfg_hide_notch_baseline,
+            ),
+        };
+        let move_confirm = adopt_disk_field(
             &mut self.cfg_snapshot.confirm_dialog_enabled,
             &mut self.cfg_confirm_baseline,
-            disk,
-            false,
+            live_confirm,
+            confirm,
         );
-        // Keep live memory in step too, or the pulse adopt would
-        // flip the snapshot back to the stale in-memory value.
+        let move_mode = adopt_disk_field(
+            &mut self.cfg_snapshot.notch_mode,
+            &mut self.cfg_notch_mode_baseline,
+            live_mode,
+            mode,
+        );
+        let move_hide = adopt_disk_field(
+            &mut self.cfg_snapshot.hide_notch,
+            &mut self.cfg_hide_notch_baseline,
+            live_hide,
+            hide,
+        );
+        // Keep live memory in step with an externally adopted
+        // change, or the pulse adopt would flip the snapshot
+        // back to the stale in-memory value.
         if let Some(deps) = &self.deps {
             let mut live = deps.config.write();
-            if live.confirm_dialog_enabled != disk
-                && self.cfg_snapshot.confirm_dialog_enabled == disk
-            {
-                live.confirm_dialog_enabled = disk;
+            if move_confirm {
+                live.confirm_dialog_enabled = confirm;
+            }
+            if move_mode {
+                live.notch_mode = mode;
+            }
+            if move_hide {
+                live.hide_notch = hide;
             }
         }
     }
@@ -810,6 +913,7 @@ impl CompanionState {
     }
 
     fn submit_goal(&mut self) {
+        self.note_manual_interaction();
         let raw = self.goal_edit.text.trim();
         if raw.is_empty() { return; }
         if let Some(commands) = buadive_core::app_command::parse(raw).filter(|_| !self.text_steerer.has_started()) {
@@ -830,6 +934,7 @@ impl CompanionState {
     }
 
     fn finish_setup(&mut self, settings: bool) {
+        self.note_manual_interaction();
         let path = welcome_marker();
         if let Err(err) = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(path, "1")) {
             self.toast = Some(format!("Could not remember setup: {err}"));
@@ -891,6 +996,17 @@ impl CompanionState {
     }
 
     fn check_updates(&mut self) {
+        if !crate::updates::enabled() {
+            // No signed channel in this build: answer honestly
+            // in place instead of spawning a network check that
+            // could only ever point at upstream.
+            self.update_status = crate::updates::DISABLED_STATUS.into();
+            return;
+        }
+        if !crate::updates::installable() {
+            self.update_status = crate::updates::UNINSTALLABLE_STATUS.into();
+            return;
+        }
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
         if self.checking { return; }
         self.checking = true;
@@ -898,19 +1014,30 @@ impl CompanionState {
             let result = crate::updates::check().await;
             handle.update(move |s, _| {
                 s.checking = false;
-                s.update_status = result.unwrap_or_else(|e| format!("Check failed · {e}"));
+                s.update_status = result.unwrap_or_else(|e| format!("Check failed · {e:#}"));
             });
         });
     }
 
     fn restart_for_update(&mut self) {
+        if !crate::updates::ready() { return; }
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
-            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() {
+            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() || self.onejev_installing.is_some() || self.reflex_installing.is_some() || self.ultra_fast_installing.is_some() {
+                // Same busy set the settings card disables on,
+                // and say so in place instead of silently
+                // swallowing the click.
                 tracing::info!("restart_for_update skipped: busy");
+                self.update_status =
+                    "Update ready — finish your task and turn off the microphone to restart."
+                        .into();
                 return;
             }
             tracing::info!("restart_for_update: requesting orderly quit to apply staged update");
             self.update_status = "Installing update and restarting…".into();
+            crate::instance::mark_quitting(
+                &AppConfig::config_path(),
+                crate::instance::QuitKind::Update,
+            );
             crate::updates::restart();
             app.quit();
         }
@@ -918,6 +1045,7 @@ impl CompanionState {
 
     /// Switch the recognition language. A model that is not on disk yet only offers its download.
     fn choose_speech_model(&mut self, model: SpeechModel) {
+        self.note_manual_interaction();
         if self.installing.is_some() || model == self.speech_model { return; }
         self.speech_model = model;
         self.setup_error = None;
@@ -990,6 +1118,7 @@ impl CompanionState {
     }
 
     fn toggle_ultra_fast(&mut self) {
+        self.note_manual_interaction();
         let next = !self.cfg_snapshot.ultra_fast_mode;
         self.cfg_snapshot.set_ultra_fast_mode(next);
         self.commit_config(true);
@@ -1196,6 +1325,7 @@ impl CompanionState {
     }
 
     fn toggle_voice(&mut self) {
+        self.note_manual_interaction();
         if !self.voice_ui.ready {
             self.tab = ActiveTab::Models;
             self.settings_page = 1;
@@ -1212,6 +1342,7 @@ impl CompanionState {
     }
 
     fn select_microphone(&mut self, device: Option<String>) {
+        self.note_manual_interaction();
         self.cfg_snapshot.voice.input_device = device.clone();
         if let Some(ref deps) = self.deps {
             deps.voice.set_input_device(device.clone());
@@ -1231,6 +1362,7 @@ impl CompanionState {
     }
 
     fn stop_active(&mut self) {
+        self.note_manual_interaction();
         if let Some(ref deps) = self.deps {
             // Cancel before releasing (see notch Stop / tray Quit).
             deps.hub.request_cancel();
@@ -1310,6 +1442,92 @@ impl CompanionState {
         true
     }
 
+    /// The user is using the visible window: cancel any hide
+    /// still pending on the tray settling, so a tray-ready
+    /// landing seconds later cannot yank the window away
+    /// mid-use. Explicit opens already cancelled it; direct
+    /// interaction (typing, clicking, focusing) did not.
+    fn note_manual_interaction(&self) {
+        self.background_hide.store(false, Ordering::SeqCst);
+    }
+
+    /// Observable engagement with the companion window, sampled
+    /// by the pulse loop while a tray hide is pending. Covers
+    /// the interactions with no single handler choke point
+    /// (typing in the composer, switching tabs/pages, opening
+    /// the menu); discrete actions note the
+    /// interaction at their own entry points.
+    fn user_engaged(&self) -> bool {
+        self.tab != ActiveTab::Timeline
+            || self.menu_open
+            || self.recording_hotkey
+            || self.setup_page.is_some_and(|page| page != 0)
+            || !self.goal_edit.text.is_empty()
+        // Field focus is deliberately not engagement: a
+        // composer that autofocuses on load would cancel
+        // every background hide. Typing notes the interaction
+        // at key capture and leaves text here.
+    }
+
+    /// What a close click means right now. While the first
+    /// tray add is still outstanding, Close-to-tray defers:
+    /// sampling "not ready yet" as "no tray" quit the app
+    /// outright when the user closed the window in the first
+    /// moments after launch.
+    fn close_decision(&self) -> CloseDecision {
+        close_decision(
+            self.cfg_snapshot.close_to_tray && self.app_handle.is_some(),
+            crate::notch::tray_state(),
+        )
+    }
+
+    /// Handles a close click / system close request. Returns
+    /// whether the window should close (quit) now; hiding and
+    /// deferring both keep the app running.
+    fn request_close(&mut self) -> bool {
+        match self.close_decision() {
+            CloseDecision::Hide => {
+                self.hide_to_tray(true);
+                false
+            }
+            CloseDecision::Defer => {
+                // Queue the hide on the tray settling, under
+                // the same cancellation flag as a background
+                // launch: an explicit open or manual use
+                // before then cancels it, and a failed tray
+                // add finishes the quit the user asked for
+                // instead of leaving a window they closed.
+                self.background_hide.store(true, Ordering::SeqCst);
+                if let Some(app) = self.app_handle.clone() {
+                    let pending = Arc::clone(&self.background_hide);
+                    crate::notch::on_tray_settled(move |ready| {
+                        if pending.swap(false, Ordering::SeqCst) {
+                            if ready {
+                                app.hide();
+                            } else {
+                                crate::instance::mark_quitting(
+                                    &AppConfig::config_path(),
+                                    crate::instance::QuitKind::Ordinary,
+                                );
+                                app.quit();
+                            }
+                        }
+                    });
+                }
+                false
+            }
+            CloseDecision::Close => {
+                if self.deps.is_some() {
+                    crate::instance::mark_quitting(
+                        &AppConfig::config_path(),
+                        crate::instance::QuitKind::Ordinary,
+                    );
+                }
+                true
+            }
+        }
+    }
+
     /// Fields owned outside the companion must survive a commit: the
     /// snapshot is taken when the window opens, so writing it back
     /// wholesale used to revert a notch dragged (or a confirmation
@@ -1386,7 +1604,7 @@ api.nvidia_base_url = self.nvidia_url_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
         if self.deps.is_some() && save_to_disk {
-            self.adopt_disk_confirm();
+            self.adopt_disk_owned();
         }
         if let Some(deps) = self.deps.clone() {
             let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
@@ -1597,6 +1815,16 @@ fn welcome_marker() -> std::path::PathBuf {
 }
 
 pub fn view(s: &CompanionState, cx: &mut Cx<CompanionState>) -> El {
+    // A focus gain after the window sat unfocused is the user
+    // clicking or alt-tabbing into it: cancel a tray hide
+    // still pending from the background launch. The first
+    // observation only records the baseline — a background
+    // window that starts focused was not manually opened.
+    let focused = cx.window_focused();
+    let previous = s.window_focus.swap(if focused { 1 } else { 2 }, Ordering::SeqCst);
+    if focused && previous == 2 {
+        s.note_manual_interaction();
+    }
     let k = companion_kit();
 
     let layout = layout::Layout::new(cx.window_size());
@@ -1683,7 +1911,12 @@ fn toggle_row(
             .child(text(subtitle.to_owned()).w_full().wrap()
                 .font(inter_style(12.5, 420.).lh(18.)).color(text_dim())))
         .child(Switch::new(checked).key(key).label(title).hide_label()
-            .track_on_color(track_on_color()).on_toggle(on_toggle).build(k))
+            .track_on_color(track_on_color())
+            .on_toggle(move |s: &mut CompanionState| {
+                s.note_manual_interaction();
+                on_toggle(s);
+            })
+            .build(k))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1700,6 +1933,7 @@ fn short_model(m: &str) -> String {
 
 /// Captures a live key chord when interactive shortcut recording is active.
 fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    s.note_manual_interaction();
     if !s.recording_hotkey {
         return false;
     }
@@ -1762,12 +1996,30 @@ fn handle_key_capture(s: &mut CompanionState, ev: &KeyEvent, _tx: &mut Tx) -> bo
 /// Where the app lives while its window is closed.
 const TRAY: &str = if cfg!(target_os = "macos") { "menu bar" } else { "tray" };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CloseDecision {
+    Hide,
+    Defer,
+    Close,
+}
+
+fn close_decision(close_to_tray: bool, tray: crate::notch::TrayState) -> CloseDecision {
+    use crate::notch::TrayState;
+    match (close_to_tray, tray) {
+        (true, TrayState::Ready) => CloseDecision::Hide,
+        (true, TrayState::Pending) => CloseDecision::Defer,
+        // No tray to return from, or the setting is off:
+        // closing quits, as the settings copy promises.
+        _ => CloseDecision::Close,
+    }
+}
+
 /// Handles closes that come from the system, such as Alt+F4, Cmd+W or the taskbar's Close window.
 fn handle_close_request(s: &mut CompanionState, _tx: &mut Tx) -> CloseResponse {
-    if s.hide_to_tray(crate::notch::tray_ready()) {
-        CloseResponse::Defer
-    } else {
+    if s.request_close() {
         CloseResponse::Close
+    } else {
+        CloseResponse::Defer
     }
 }
 
@@ -1847,13 +2099,51 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
     let init_handle = handle.clone();
     let init_deps = Arc::clone(&deps);
     let ready_deps = Arc::clone(&deps);
+    // One pending-hide flag shared by the state (manual
+    // interaction cancels it), the tray callback (consumes it)
+    // and the pulse loop (explicit open cancels it).
+    let background_hide_pending =
+        Arc::new(AtomicBool::new(deps.start_in_background));
+    let init_hide_pending = Arc::clone(&background_hide_pending);
+    let ready_hide_pending = Arc::clone(&background_hide_pending);
 
-    app.init(move || CompanionState::from_deps(Arc::clone(&init_deps), Some(init_handle.clone())))
+    app.init(move || {
+        let mut state =
+            CompanionState::from_deps(Arc::clone(&init_deps), Some(init_handle.clone()));
+        state.background_hide = Arc::clone(&init_hide_pending);
+        state
+    })
         .on_ready(move |_| {
             #[cfg(windows)]
             apply_window_icon_from_exe();
-            if ready_deps.start_in_background && crate::notch::tray_ready() {
-                ready_handle.hide();
+            // A background launch hides once the tray is up, but
+            // an explicit open — or any manual use of the
+            // visible window — before then cancels the pending
+            // hide: the user asked for the window, a late
+            // tray-ready must not yank it.
+            let background_hide_pending = Arc::clone(&ready_hide_pending);
+            if ready_deps.start_in_background {
+                // The notch thread adds the tray icon
+                // asynchronously; sampling the tray state once here
+                // raced it and left a background launch visible
+                // whenever the icon landed second. Hide on the
+                // tray-ready event instead (immediately if the
+                // icon is already up, never if it failed — a
+                // window with no tray to return from stays put).
+                let hide_handle = ready_handle.clone();
+                let hide_pending = Arc::clone(&background_hide_pending);
+                // Settled, not ready-only: on_tray_ready drops
+                // its callback when the add fails, which left
+                // the pending flag set forever and the pulse
+                // loop sampling engagement (a UI update) every
+                // 120 ms for the life of the process. Settling
+                // consumes the flag either way; only a ready
+                // tray hides (no tray to return from, stay put).
+                crate::notch::on_tray_settled(move |ready| {
+                    if consume_background_hide(&hide_pending, ready) {
+                        hide_handle.hide();
+                    }
+                });
             }
             #[cfg(unix)]
             crate::notch::attach(ready_handle.clone());
@@ -1869,13 +2159,18 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     }
                 });
             }
-            let updates = ready_handle.clone();
-            ready_deps.runtime.spawn(async move {
-                loop {
-                    updates.update(|s, _| s.check_updates());
-                    tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
-                }
-            });
+            // No signed channel, no periodic check task at all:
+            // a six-hour timer waking to report "off" is pure
+            // waste, and the check it ran used to stage upstream.
+            if crate::updates::enabled() && crate::updates::installable() {
+                let updates = ready_handle.clone();
+                ready_deps.runtime.spawn(async move {
+                    loop {
+                        updates.update(|s, _| s.check_updates());
+                        tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+                    }
+                });
+            }
             // Reconcile external CLI sign-ins as well as browser callbacks after the login terminal exits.
             let auth_handle = ready_handle.clone();
             let auth_deps = Arc::clone(&ready_deps);
@@ -1943,6 +2238,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
             // 3. Lightweight heartbeat ONLY while voice/agent is active or Notch requested Companion focus
             let pulse_handle = ready_handle.clone();
+            let pulse_hide_pending = Arc::clone(&background_hide_pending);
             let pulse_deps = Arc::clone(&ready_deps);
             let pulse_rt = pulse_deps.runtime.clone();
             pulse_rt.spawn(async move {
@@ -1959,8 +2255,23 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
+                        crate::instance::mark_quitting(
+                            &AppConfig::config_path(),
+                            crate::instance::QuitKind::Ordinary,
+                        );
                         pulse_handle.quit();
                         break;
+                    }
+                    // While a tray hide is pending, sample
+                    // engagement: typing or clicking in the
+                    // visible window cancels the hide even
+                    // where no handler noted the interaction.
+                    if pulse_hide_pending.load(Ordering::SeqCst) {
+                        pulse_handle.update(|s, _| {
+                            if s.user_engaged() {
+                                s.note_manual_interaction();
+                            }
+                        });
                     }
                     let running = pulse_deps.harness.status().running;
                     let listening = pulse_deps.voice.is_listening();
@@ -1969,7 +2280,10 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                         .swap(false, Ordering::SeqCst)
                         | pulse_deps.instance.open_requested();
 
-                    if open_req { pulse_handle.open(); }
+                    if open_req {
+                        pulse_hide_pending.store(false, Ordering::SeqCst);
+                        pulse_handle.open();
+                    }
                     if (running || listening) && !was_active { crate::notch::wake(); }
                     pulse_deps.companion_voice_into(&mut pulse_voice);
                     let voice_changed = voice_state.as_ref().is_none_or(|(ready, listening, err)| {
@@ -2346,6 +2660,55 @@ mod tests {
     }
 
     #[test]
+    fn disk_adopt_covers_notch_mode_and_hide_notch() {
+        // Another process (MCP/CLI voice hide, notch toggle in a
+        // second copy) persists these to disk only, exactly like
+        // Bypass-all confirm. Adopting only confirm left the
+        // toggles lying and the next commit reverting disk.
+        let mut state = CompanionState::preview_demo();
+        assert_eq!(state.cfg_snapshot.notch_mode, NotchMode::Compact);
+        assert!(!state.cfg_snapshot.hide_notch);
+        state.adopt_disk_values(true, NotchMode::Detailed, true);
+        assert_eq!(state.cfg_snapshot.notch_mode, NotchMode::Detailed);
+        assert!(state.cfg_snapshot.hide_notch);
+        // An uncommitted edit here still wins over disk.
+        state.cfg_snapshot.notch_mode = NotchMode::Compact;
+        state.cfg_snapshot.hide_notch = false;
+        state.adopt_disk_values(true, NotchMode::Detailed, true);
+        assert_eq!(state.cfg_snapshot.notch_mode, NotchMode::Compact,
+            "uncommitted mode edit survives disk adopt");
+        assert!(!state.cfg_snapshot.hide_notch,
+            "uncommitted hide edit survives disk adopt");
+    }
+
+    #[test]
+    fn disk_adopt_never_moves_live_without_an_external_change() {
+        // (snapshot, baseline, live, disk) -> (snapshot, baseline, move_live)
+        let resolve = |snap: bool, base: bool, live: bool, disk: bool| {
+            let (mut snap, mut base) = (snap, base);
+            let mv = adopt_disk_field(&mut snap, &mut base, live, disk);
+            (snap, base, mv)
+        };
+        // In-process live ahead (Bypass-all whose save was
+        // contended), disk unchanged: live wins, never reverted
+        // to disk. The wave9 adopt wrote disk over live here.
+        assert_eq!(resolve(true, true, false, true), (false, false, false));
+        // External disk change: snapshot adopts, live follows.
+        assert_eq!(resolve(true, true, true, false), (false, false, true));
+        // Both reached the same value independently.
+        assert_eq!(resolve(true, true, false, false), (false, false, true));
+        // Uncommitted edit here, disk unchanged: edit wins,
+        // live untouched until commit.
+        assert_eq!(resolve(false, true, true, true), (false, true, false));
+        // Uncommitted edit that disk independently reached:
+        // already persisted, live follows disk so the commit
+        // merge cannot revert it to stale live.
+        assert_eq!(resolve(false, true, true, false), (false, false, true));
+        // Nothing changed anywhere.
+        assert_eq!(resolve(true, true, true, true), (true, true, false));
+    }
+
+    #[test]
     fn deepinfra_and_opencode_go_are_openai_compatible_presets() {
         for (label, host, path) in [
             ("DeepInfra", "api.deepinfra.com", "/v1/openai"),
@@ -2689,12 +3052,61 @@ mod tests {
     }
 
     #[test]
-    fn system_close_request_quits_when_the_tray_icon_is_missing() {
-        // No notch thread runs in tests, so there is no tray icon.
+    fn close_before_the_tray_settles_defers_instead_of_quitting() {
+        use crate::notch::TrayState;
+        // The decision table: only a settled tray (ready or
+        // failed) decides hide-vs-quit; pending defers.
+        assert_eq!(close_decision(true, TrayState::Ready), CloseDecision::Hide);
+        assert_eq!(close_decision(true, TrayState::Pending), CloseDecision::Defer);
+        assert_eq!(close_decision(true, TrayState::Failed), CloseDecision::Close,
+            "no tray to return from: closing quits");
+        assert_eq!(close_decision(false, TrayState::Ready), CloseDecision::Close);
+        assert_eq!(close_decision(false, TrayState::Pending), CloseDecision::Close);
+        // No notch thread runs in tests, so the tray attempt is
+        // still outstanding: a system close defers (and queues
+        // the hide) rather than quitting despite Close-to-tray.
         let mut rt = runtime(true);
-        let mut response = CloseResponse::Defer;
+        let mut response = CloseResponse::Close;
         rt.update(|s, tx| response = handle_close_request(s, tx));
-        assert_eq!(response, CloseResponse::Close);
+        assert_eq!(response, CloseResponse::Defer);
+        assert!(rt.state.background_hide.load(Ordering::SeqCst),
+            "the deferred hide is queued on the tray settling");
+    }
+
+    #[test]
+    fn failed_tray_add_clears_the_pending_background_hide() {
+        // on_tray_ready drops its callback when the add fails, so
+        // the pending flag stayed set forever and the pulse loop
+        // sampled engagement (a UI update) every 120 ms for the
+        // life of the process. Settling must consume the flag
+        // either way; only a ready tray hides.
+        let pending = AtomicBool::new(true);
+        assert!(!consume_background_hide(&pending, false), "failed tray never hides");
+        assert!(!pending.load(Ordering::SeqCst), "pending flag cleared on failure");
+        let pending = AtomicBool::new(true);
+        assert!(consume_background_hide(&pending, true));
+        assert!(!pending.load(Ordering::SeqCst));
+        let pending = AtomicBool::new(false);
+        assert!(!consume_background_hide(&pending, true), "cancelled hide stays cancelled");
+    }
+
+    #[test]
+    fn manual_interaction_cancels_a_pending_tray_hide() {
+        let mut state = CompanionState::preview_demo();
+        state.background_hide.store(true, Ordering::SeqCst);
+        assert!(!state.user_engaged(), "idle background window is not engaged");
+        state.goal_edit = TextEdit::new("open calculator");
+        assert!(state.user_engaged(), "typing in the composer is engagement");
+        state.note_manual_interaction();
+        assert!(!state.background_hide.load(Ordering::SeqCst),
+            "manual use cancels the pending hide");
+        // Tab/page/menu engagement counts too.
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        assert!(state.user_engaged());
+        let mut state = CompanionState::preview_demo();
+        state.setup_page = Some(1);
+        assert!(state.user_engaged(), "advancing setup is engagement");
     }
 
     #[test]

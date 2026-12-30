@@ -44,7 +44,7 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
             .hover(warning_color().alpha(0.22))
             .role("button")
             .label("Stop execution and mic")
-            .on_press(|s: &mut CompanionState| s.stop_active())
+            .on_press(|s: &mut CompanionState| { s.note_manual_interaction(); s.stop_active(); })
             .child(icon(&ICON_STOP, 11.).color(warning_color()))
             .child(
                 text("Stop")
@@ -92,7 +92,9 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
             win_btn("win-close", &ICON_WIN_CLOSE, danger_color(), "Close")
                 .on_press(|s: &mut CompanionState, tx: &mut Tx| {
                     // `close_window` skips the close-request hook, so check here as well.
-                    if !s.hide_to_tray(crate::notch::tray_ready()) {
+                    // While the tray add is still outstanding this
+                    // defers instead of quitting (see request_close).
+                    if s.request_close() {
                         tx.close_window();
                     }
                 }),
@@ -117,6 +119,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
     let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
         .items_center().radius(10.).hover(bg_hover()).role("button").label("Change model")
         .on_press(|s: &mut CompanionState| {
+            s.note_manual_interaction();
             s.menu_open = false;
             s.tab = ActiveTab::Models;
             s.settings_page = 0;
@@ -136,6 +139,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
             .fill(if active { text_primary().alpha(0.08) } else { Color::TRANSPARENT })
             .hover(text_primary().alpha(0.11))
             .on_press(move |s: &mut CompanionState| {
+                s.note_manual_interaction();
                 { s.menu_open = false; }
                 if tab == ActiveTab::Timeline { s.fresh_session = false; }
                 s.tab = tab;
@@ -152,6 +156,7 @@ pub(super) fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool, has_titl
         .w_full().h(38.).px(12.).gap(10.).radius(10.).items_center()
         .fill(accent().alpha(0.045)).border(1., border_strong()).hover(accent().alpha(0.11))
         .on_press(|s: &mut CompanionState| {
+            s.note_manual_interaction();
             s.menu_open = false;
             s.tab = ActiveTab::Timeline;
             if let Some(d) = &s.deps {
@@ -292,7 +297,7 @@ pub(super) fn ultra_fast_switch(s: &CompanionState, k: &Kit, key: &'static str) 
         .label("Ultra-fast mode")
         .hide_label()
         .track_on_color(track_on_color())
-        .on_toggle(CompanionState::toggle_ultra_fast)
+        .on_toggle(|s: &mut CompanionState| s.toggle_ultra_fast())
         .build(k)
 }
 
