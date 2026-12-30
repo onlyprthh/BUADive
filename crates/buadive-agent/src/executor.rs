@@ -504,7 +504,7 @@ impl ToolExecutor {
                     c.hide();
                     return Ok(());
                 };
-                anyhow::ensure!(c.glide_to(x, y, cfg.cursor_glide_ms, label, ripple), "Cancelled by user");
+                anyhow::ensure!(c.glide_to_mode(x, y, cfg.cursor_glide_ms, label, ripple, independent), "Cancelled by user");
             }
             Ok(())
         };
@@ -4244,7 +4244,7 @@ async fn glide_and_await(
     let Some(animator) = cursor else {
         return Ok(true);
     };
-    if !animator.glide_to(cx, cy, glide_ms, label, true) {
+    if !animator.glide_to_mode(cx, cy, glide_ms, label, true, independent) {
         return Ok(false);
     }
     if independent || glide_ms == 0 {
