@@ -32,8 +32,14 @@ pub(crate) fn foreground_hwnd() -> Option<isize> {
 pub(crate) fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     let mut r = RECT::default();
     unsafe { GetWindowRect(as_hwnd(hwnd), &mut r) }.ok()?;
-    (r.right - r.left > 40 && r.bottom - r.top > 40)
-        .then_some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+    (r.right as i64 - r.left as i64 > 40 && r.bottom as i64 - r.top as i64 > 40).then_some((
+        r.left,
+        r.top,
+        // Clamp like screen_of: an extreme rect must not wrap the
+        // i64 span into a plausible small i32 size.
+        (r.right as i64 - r.left as i64).clamp(0, i32::MAX as i64) as i32,
+        (r.bottom as i64 - r.top as i64).clamp(0, i32::MAX as i64) as i32,
+    ))
 }
 
 pub(crate) fn primary_screen() -> (i32, i32, i32, i32) {
@@ -49,7 +55,7 @@ pub(super) fn screen_of(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
         .as_bool()
         .then(|| {
             let r = mi.rcMonitor;
-            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+            (r.left, r.top, (r.right as i64 - r.left as i64).clamp(0, i32::MAX as i64) as i32, (r.bottom as i64 - r.top as i64).clamp(0, i32::MAX as i64) as i32)
         })
 }
 
@@ -177,8 +183,14 @@ pub(crate) fn capture_scaled_bgra(
         let _ = DeleteDC(dst_dc);
         ReleaseDC(None, screen_dc);
 
-        if !captured || lines == 0 {
-            return Err(anyhow!("StretchBlt / PrintWindow / GetDIBits capture failed"));
+        // Partial scanlines are a partial capture: the rows
+        // GetDIBits did not fill are still zeroed black, and
+        // returning them as a successful screenshot shows the
+        // model a black band it reads as real screen content.
+        if !captured || lines < out_h {
+            return Err(anyhow!(
+                "StretchBlt / PrintWindow / GetDIBits capture failed ({lines} of {out_h} scanlines)"
+            ));
         }
         Ok(pixels)
     }

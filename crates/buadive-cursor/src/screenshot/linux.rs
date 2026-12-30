@@ -20,7 +20,7 @@ pub(crate) fn primary_screen() -> Bounds {
 }
 pub(super) fn screen_of(hwnd: isize) -> Option<Bounds> {
     let (x, y, w, h) = window_rect(hwnd)?;
-    display_at(x + w / 2, y + h / 2)
+    display_at(x.saturating_add(w / 2), y.saturating_add(h / 2))
 }
 pub(crate) fn capture_scaled_bgra(
     _hwnd: Option<isize>,

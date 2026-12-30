@@ -41,14 +41,14 @@ fn displays() -> Vec<(u32, Bounds)> {
         .map(|&id| {
             let r = CGDisplayBounds(id);
             let (l, t) = (r.origin.x as i32, r.origin.y as i32);
-            (id, (l, t, l + r.size.width as i32, t + r.size.height as i32))
+            (id, (l, t, l.saturating_add(r.size.width as i32), t.saturating_add(r.size.height as i32)))
         })
         .collect()
 }
 
 fn distance(b: Bounds, x: i32, y: i32) -> i64 {
-    let dx = (b.0 - x).max(x - (b.2 - 1)).max(0) as i64;
-    let dy = (b.1 - y).max(y - (b.3 - 1)).max(0) as i64;
+    let dx = (b.0 as i64 - x as i64).max(x as i64 - (b.2 as i64 - 1)).max(0);
+    let dy = (b.1 as i64 - y as i64).max(y as i64 - (b.3 as i64 - 1)).max(0);
     dx * dx + dy * dy
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn usable_screen_at(x: i32, y: i32) -> Bounds {
             let v = screen.visibleFrame();
             let top = (main_height - v.origin.y - v.size.height) as i32;
             let left = v.origin.x as i32;
-            return (left, top, left + v.size.width as i32, top + v.size.height as i32);
+            return (left, top, left.saturating_add(v.size.width as i32), top.saturating_add(v.size.height as i32));
         }
     }
     full
@@ -98,8 +98,8 @@ pub(crate) fn primary_screen() -> Bounds {
 
 pub(super) fn screen_of(hwnd: isize) -> Option<Bounds> {
     let (l, t, w, h) = window_rect(hwnd)?;
-    let (left, top, right, bottom) = display_at(l + w / 2, t + h / 2)?;
-    Some((left, top, right - left, bottom - top))
+    let (left, top, right, bottom) = display_at(l.saturating_add(w / 2), t.saturating_add(h / 2))?;
+    Some((left, top, (right as i64 - left as i64).clamp(0, i32::MAX as i64) as i32, (bottom as i64 - top as i64).clamp(0, i32::MAX as i64) as i32))
 }
 
 /// Capture objects are immutable once built, so other threads may use them.
@@ -159,14 +159,14 @@ fn describe(error: *mut NSError) -> String {
 fn visible_part(region: Bounds, display: Bounds, out: (i32, i32)) -> Option<(Bounds, Bounds)> {
     let (left, top, width, height) = region;
     let (l, t) = (left.max(display.0), top.max(display.1));
-    let (r, b) = ((left + width).min(display.2), (top + height).min(display.3));
+    let (r, b) = (left.saturating_add(width).min(display.2), top.saturating_add(height).min(display.3));
     if r <= l || b <= t {
         return None;
     }
     let scale = |v: i32, from: i32, to: i32| (v as f64 * to as f64 / from as f64).round() as i32;
-    let (x, y) = (scale(l - left, width, out.0), scale(t - top, height, out.1));
-    let (w, h) = (scale(r - left, width, out.0) - x, scale(b - top, height, out.1) - y);
-    Some(((l - display.0, t - display.1, r - l, b - t), (x, y, w.max(1), h.max(1))))
+    let (x, y) = (scale((l as i64 - left as i64) as i32, width, out.0), scale((t as i64 - top as i64) as i32, height, out.1));
+    let (w, h) = (scale((r as i64 - left as i64) as i32, width, out.0).saturating_sub(x), scale((b as i64 - top as i64) as i32, height, out.1).saturating_sub(y));
+    Some((((l as i64 - display.0 as i64) as i32, (t as i64 - display.1 as i64) as i32, (r as i64 - l as i64) as i32, (b as i64 - t as i64) as i32), (x, y, w.max(1), h.max(1))))
 }
 
 /// Returns tightly packed top-down BGRA. Anything outside the display stays black.
