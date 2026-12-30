@@ -678,21 +678,47 @@ pub(crate) fn overlap_token_eq(a: &str, b: &str) -> bool {
     if !a.chars().any(kept) || !b.chars().any(kept) {
         return a == b;
     }
+    // Same word, variant spelling: Devanagari/fullwidth digits fold
+    // to ASCII, the nukta is optional in ASR output ("ज़रा"/"जरा"),
+    // and anusvara/chandrabindu flip freely ("हैं"/"हैँ").
+    fn canonical(c: char) -> Option<char> {
+        match c {
+            '\u{093C}' => None,
+            // Precomposed nukta letters are the base letter plus the
+            // optional nukta above.
+            '\u{0958}' => Some('\u{0915}'),
+            '\u{0959}' => Some('\u{0916}'),
+            '\u{095A}' => Some('\u{0917}'),
+            '\u{095B}' => Some('\u{091C}'),
+            '\u{095C}' => Some('\u{0921}'),
+            '\u{095D}' => Some('\u{0922}'),
+            '\u{095E}' => Some('\u{092B}'),
+            '\u{095F}' => Some('\u{092F}'),
+            '\u{0901}' => Some('\u{0902}'),
+            '०'..='९' => Some(char::from(b'0' + (c as u32 - '०' as u32) as u8)),
+            '０'..='９' => Some(char::from(b'0' + (c as u32 - '０' as u32) as u8)),
+            'Ａ'..='Ｚ' => Some(char::from(b'a' + (c as u32 - 'Ａ' as u32) as u8)),
+            'ａ'..='ｚ' => Some(char::from(b'a' + (c as u32 - 'ａ' as u32) as u8)),
+            _ if kept(c) => c.to_lowercase().next(),
+            _ => None,
+        }
+    }
     a.chars()
-        .filter(|c| kept(*c))
-        .flat_map(char::to_lowercase)
-        .eq(b.chars().filter(|c| kept(*c)).flat_map(char::to_lowercase))
+        .filter_map(canonical)
+        .eq(b.chars().filter_map(canonical))
 }
 
 /// Join an overlap decode onto committed text, dropping the words it
 /// repeats from the committed suffix (the seeded second re-hears the
 /// previous word). Only a true suffix/prefix match is dropped, at most
-/// four words — the overlap cannot repeat more than that. Only the
-/// last four committed words are examined, however long the clause.
+/// six words — one second of fast Hindi is more than four short
+/// words, and a four-word cap duplicated the whole repeated clause.
+/// Only the last six committed words are examined, however long the
+/// clause.
 pub(crate) fn join_overlap(left: &str, right: &str) -> String {
-    let mut suffix: Vec<&str> = left.split_whitespace().rev().take(4).collect();
+    let mut suffix: Vec<&str> = left.split_whitespace().rev().take(6).collect();
     suffix.reverse();
-    let prefix: Vec<&str> = right.split_whitespace().take(4).collect();
+    let prefix: Vec<&str> = right.split_whitespace().take(6).collect();
     if suffix.is_empty() || prefix.is_empty() {
         return join_clauses(left, right);
     }
@@ -1439,6 +1465,35 @@ mod tests {
         assert!(overlap_token_eq("...", "..."));
         assert!(overlap_token_eq("Cats,", "cats"));
         assert_eq!(join_overlap("search for cats !", "... videos"), "search for cats ! ... videos");
+    }
+
+    #[test]
+    fn fast_hindi_overlap_repeats_dedupe_beyond_four_words() {
+        // One second of fast Hindi is more than four short words:
+        // capping the overlap dedupe at four duplicated the whole
+        // repeated clause after a hard-cap commit.
+        assert_eq!(
+            join_overlap(
+                "abhi turant chrome kholo aur search",
+                "abhi turant chrome kholo aur search karo"
+            ),
+            "abhi turant chrome kholo aur search karo"
+        );
+        // Script/diacritic variants of the same word are one word:
+        // Devanagari digits, nukta spellings and anusvara forms
+        // flip between decodes of the same audio.
+        assert!(overlap_token_eq("२", "2"));
+        assert!(overlap_token_eq("ज़रा", "जरा"));
+        assert!(overlap_token_eq("हैं", "हैँ"));
+        // Precomposed nukta letters and format controls are the
+        // same word too; without this the overlap repeat survived
+        // as a duplicated clause.
+        assert!(overlap_token_eq("\u{095b}रा", "जरा"));
+        assert!(overlap_token_eq("रु\u{200c}को", "रुको"));
+        assert_eq!(
+            join_overlap("workspace २ kholo", "workspace 2 kholo aur search karo"),
+            "workspace २ kholo aur search karo"
+        );
     }
 
     #[test]

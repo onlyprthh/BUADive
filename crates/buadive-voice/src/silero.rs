@@ -190,6 +190,24 @@ fn voiced_decision(prob: f32, in_speech: bool, threshold: f32, weak_frames: usiz
             && prob >= threshold - 0.18)
 }
 
+/// Consecutive weak-frame budget: only a weak voiced frame spends
+/// it. A strong frame or a silence frame resets it -- counting
+/// weak frames cumulatively across an utterance let early flutter
+/// exhaust the budget and clip a later soft tail.
+fn next_weak_frames(prob: f32, threshold: f32, voiced: bool, weak_frames: usize) -> usize {
+    if voiced && prob < threshold {
+        weak_frames + 1
+    } else {
+        0
+    }
+}
+
+/// A speech probability outside [0, 1] is a broken model output,
+/// in the same class as a non-finite one.
+fn prob_is_valid(prob: f32) -> bool {
+    prob.is_finite() && (0.0..=1.0).contains(&prob)
+}
+
 /// Clamp a frame for inference: a NaN/Inf sample fed raw poisons the
 /// recurrent state and degrades the session to RMS VAD, when the frame
 /// itself was the only fault.
@@ -314,6 +332,11 @@ impl SileroVad {
             }
             Err(e) => {
                 if self.degrade.error() {
+                    // The fallback inherits the utterance the neural
+                    // model had opened, or trailing silence never
+                    // endpoints it (fallback starts not-in-speech).
+                    self.fallback
+                        .seed_speech_state(self.in_speech, self.silence_frames);
                     tracing::warn!(
                         "Silero VAD inference failing repeatedly ({e:#});                          degrading to adaptive RMS VAD for this session"
                     );
@@ -358,7 +381,7 @@ impl SileroVad {
         // A non-finite probability/state poisons every later frame; treat
         // it as an inference error (counted toward degradation) and clear
         // the recurrent state so a retry starts clean.
-        if !prob.is_finite() || next_state.iter().any(|v| !v.is_finite()) {
+        if !prob_is_valid(prob) || next_state.iter().any(|v| !v.is_finite()) {
             self.state.fill(0.0);
             self.context.fill(0.0);
             return Err(anyhow!("Silero VAD produced non-finite output"));
@@ -377,12 +400,9 @@ impl SileroVad {
             self.threshold,
             self.weak_voiced_frames,
         );
+        self.weak_voiced_frames =
+            next_weak_frames(prob, self.threshold, voiced, self.weak_voiced_frames);
         if voiced {
-            if prob >= self.threshold {
-                self.weak_voiced_frames = 0;
-            } else {
-                self.weak_voiced_frames += 1;
-            }
             self.in_speech = true;
             self.silence_frames = 0;
             Ok((true, rms, prob, false))
@@ -500,6 +520,22 @@ mod tests {
         assert!(voiced_decision(0.45, true, 0.53, 0));
         assert!(voiced_decision(0.35, true, 0.53, 0));
         assert!(!voiced_decision(0.30, true, 0.53, 0));
+    }
+
+    #[test]
+    fn weak_frame_budget_is_consecutive_and_probability_is_bounded() {
+        // The weak budget counts CONSECUTIVE weak frames: a silence
+        // frame between soft syllables must not spend the budget a
+        // later soft tail needs, or Hindi tails clip after any
+        // earlier flutter in the same utterance.
+        assert_eq!(next_weak_frames(0.45, 0.53, true, 3), 4);
+        assert_eq!(next_weak_frames(0.60, 0.53, true, 3), 0, "strong resets");
+        assert_eq!(next_weak_frames(0.10, 0.53, false, 3), 0, "silence resets");
+        // A probability outside [0, 1] is a broken model output,
+        // not speech: it must degrade like a non-finite one.
+        assert!(prob_is_valid(0.0) && prob_is_valid(1.0) && prob_is_valid(0.53));
+        assert!(!prob_is_valid(1.5) && !prob_is_valid(-0.2));
+        assert!(!prob_is_valid(f32::NAN) && !prob_is_valid(f32::INFINITY));
     }
 
     #[test]

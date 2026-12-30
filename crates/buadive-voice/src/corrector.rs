@@ -198,11 +198,11 @@ impl ContextSpeechCorrector {
 
         // Never touch anything containing credential markers.
         let low_full = original.to_ascii_lowercase();
-        if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code", "kata sandi", "kode verifikasi"]
+        if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code", "kata sandi", "kode verifikasi", "gupt code", "gupt password"]
             .iter()
             .any(|kw| contains_word_phrase(&low_full, kw))
             || (original.chars().any(|c| !c.is_ascii())
-                && ["пароль", "пин-код", "код подтверждения", "секретный код", "पासवर्ड", "गुप्त कोड"]
+                && ["пароль", "пин-код", "код подтверждения", "секретный код", "पासवर्ड", "गुप्त कोड", "ओटीपी", "पिन कोड"]
                     .iter()
                     .any(|kw| original.to_lowercase().contains(kw)))
             || (original.chars().any(|c| matches!(c, '\u{0600}'..='\u{06FF}'))
@@ -210,6 +210,19 @@ impl ContextSpeechCorrector {
                     .iter()
                     .any(|kw| buadive_core::arabic::normalize(&original).contains(kw)))
         {
+            return CorrectionOutcome {
+                raw_transcript: original.clone(),
+                corrected: original,
+                applied_replacements: Vec::new(),
+            };
+        }
+
+        // Hindi is verb-final: dictation payload precedes its verb
+        // ("get hub likho" = "type get hub"), so a trailing Hindi
+        // dictation verb protects the whole utterance -- the payload
+        // cannot be separated from a command prefix by a single
+        // split point, and verbatim is the safe side.
+        if ends_with_hindi_dictation_verb(&low_full) {
             return CorrectionOutcome {
                 raw_transcript: original.clone(),
                 corrected: original,
@@ -325,6 +338,25 @@ impl ContextSpeechCorrector {
             applied_replacements: applied,
         }
     }
+}
+
+/// True when the utterance ends with a Hindi/Hinglish dictation
+/// verb (either script), so its payload sits before the verb.
+fn ends_with_hindi_dictation_verb(low: &str) -> bool {
+    let text = low.trim_end_matches(['.', '!', '?', ',', ';', ':', '।', '॥', '…', '"', '”']);
+    [
+        "likho", "likh do", "likhiye", "bolo", "bol do", "boliye", "kaho", "keh do",
+        "bhejo", "bhej do", "bhejiye", "type karo", "type kar do", "comment karo",
+        "message karo", "लिखो", "लिख दो", "लिखिए", "बोलो", "बोल दो", "कहो", "भेजो",
+        "भेज दो", "टाइप करो", "मैसेज करो", "कमेंट करो",
+    ]
+    .iter()
+    .any(|verb| {
+        text == *verb
+            || text
+                .strip_suffix(verb)
+                .is_some_and(|before| before.ends_with(char::is_whitespace))
+    })
 }
 
 fn has_quote_before(s: &str, idx: usize) -> bool {
@@ -882,5 +914,33 @@ mod tests {
         // The real markers still protect the whole transcript.
         let out = corr.correct("my otp is you tube");
         assert_eq!(out.corrected, "my otp is you tube");
+    }
+
+    #[test]
+    fn hindi_verb_final_dictation_payload_stays_verbatim() {
+        // Hindi puts the dictation verb last, so the payload is
+        // BEFORE it: "get hub likho" is "type get hub" with the
+        // words reordered, and must stay verbatim exactly like it.
+        let corr = ContextSpeechCorrector::new();
+        for text in [
+            "get hub likho",
+            "get hub code x likh do",
+            "mr beast bolo",
+            "you tube bhejo",
+            "get hub type karo",
+            "गेट हब लिखो",
+            "get hub लिखो",
+            // Roman/Devanagari credential markers protect too.
+            "mera gupt code get hub hai",
+            "मेरा ओटीपी get hub है",
+        ] {
+            assert_eq!(corr.correct(text).corrected, text, "{text}");
+        }
+        // A command verb that is not dictation still corrects.
+        assert_eq!(corr.correct("get hub kholo").corrected, "GitHub kholo");
+        assert_eq!(
+            corr.correct("whats app par likho get hub").corrected,
+            "WhatsApp par likho get hub"
+        );
     }
 }

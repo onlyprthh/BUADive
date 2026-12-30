@@ -22,9 +22,8 @@ struct FeedbackState {
 pub struct SpeechFeedbackGuard {
     state: Arc<Mutex<FeedbackState>>,
     /// Lock-free mirror of `state.speaking` so the capture loop can
-    /// check for barge-in on every voiced frame (including frames
-    /// inside an already-active utterance, where the onset-only
-    /// cancel never re-fires) for one relaxed atomic load.
+    /// check for barge-in on every partial/final transcript for one
+    /// relaxed atomic load when nothing is speaking.
     speaking_fast: Arc<AtomicBool>,
 }
 
@@ -118,6 +117,17 @@ impl SpeechFeedbackGuard {
         self.state.lock().speaking
     }
 
+    /// Barge-in evidence from a transcript: voiced energy alone
+    /// cannot tell the user from our own speakers, and cancelling
+    /// on it cut spoken feedback off at its first syllable wherever
+    /// no AEC removed it from the mic (Windows raw mic, Linux). A
+    /// transcript that is not our own echo -- or a stop, always --
+    /// is the user interrupting.
+    pub fn should_cancel_for_transcript(&self, heard: &str, is_stop_command: bool) -> bool {
+        self.speaking_fast.load(Ordering::Relaxed)
+            && (is_stop_command || !self.is_likely_self_echo(heard, false))
+    }
+
     /// Returns true if a heard transcript is likely echo of our own just-spoken output
     /// (never suppresses Stop / Cancel commands!).
     pub fn is_likely_self_echo(&self, heard: &str, is_stop_command: bool) -> bool {
@@ -138,17 +148,92 @@ impl SpeechFeedbackGuard {
         // come from the spoken text -- a lone fragment counts, a
         // command merely sharing a word does not. Runs per partial
         // (~2/s), never per frame.
-        fn tokens(text: &str) -> Vec<String> {
-            text.split(|c: char| !c.is_alphanumeric())
+        fn tokens(text: &str, stem: bool) -> Vec<String> {
+            // Keep the Devanagari block whole (vowel signs are not
+            // alphanumeric; splitting on them shreds Hindi words),
+            // then canonicalise: the recognizer may return spoken
+            // feedback in the other script ("khol diya" heard as
+            // "खोल दिया") or another tense ("opened" heard as
+            // "open"), and that is still our own voice coming back.
+            let canonical = |token: &str| -> String {
+                let mapped = match token {
+                    "यूट्यूब" => "youtube",
+                    "खोल" => "khol",
+                    "खोलो" => "kholo",
+                    "खोला" => "khola",
+                    "दिया" => "diya",
+                    "है" => "hai",
+                    "बंद" => "band",
+                    "कर" => "kar",
+                    "करो" => "karo",
+                    "किया" => "kiya",
+                    "टैब" => "tab",
+                    "क्रोम" => "chrome",
+                    "गिटहब" => "github",
+                    "हो" => "ho",
+                    "गया" => "gaya",
+                    "तैयार" => "taiyaar",
+                    other => other,
+                };
+                let lower = mapped.to_ascii_lowercase();
+                if !stem {
+                    return lower;
+                }
+                let stem = if lower.len() > 5 && lower.ends_with("ing") {
+                    &lower[..lower.len() - 3]
+                } else if lower.len() > 4 && lower.ends_with("ed") {
+                    &lower[..lower.len() - 2]
+                } else {
+                    &lower
+                };
+                stem.strip_suffix('e')
+                    .filter(|s| s.len() > 3)
+                    .unwrap_or(stem)
+                    .to_string()
+            };
+            // Format controls carry no word boundary (a ZWNJ inside
+            // "खोल" must not shred the echo token into fragments
+            // that match nothing) and fullwidth IME forms fold to
+            // ASCII, exactly as hindi::normalize defines word
+            // identity for the command tables.
+            let cleaned: String = text
+                .chars()
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        '\u{00ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}'
+                            | '\u{fe0e}' | '\u{fe0f}' | '\u{feff}'
+                            | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+                })
+                .map(|c| match c {
+                    '\u{ff01}'..='\u{ff5e}' => {
+                        char::from_u32(c as u32 - 0xfee0).unwrap_or(c)
+                    }
+                    other => other,
+                })
+                .collect();
+            cleaned
+                .split(|c: char| {
+                    !c.is_alphanumeric()
+                        && !(matches!(c, '\u{0900}'..='\u{097F}')
+                            && !matches!(c, '\u{0964}' | '\u{0965}'))
+                })
                 .filter(|t| !t.is_empty())
-                .map(|t| t.to_ascii_lowercase())
+                .map(canonical)
                 .collect()
         }
-        let heard_tokens = tokens(heard);
-        if heard_tokens.is_empty() {
+        // A lone fragment must match exactly (script-mapped): with
+        // stemming, bare "open" would match spoken "opened" and a
+        // one-word command would be eaten as echo. Tense variants
+        // only count inside a multi-word transcript.
+        let heard_probe = tokens(heard, false);
+        if heard_probe.is_empty() {
             return false;
         }
-        let spoken_tokens = tokens(&g.last_spoken_text);
+        let stem = heard_probe.len() > 1;
+        let heard_tokens = if stem { tokens(heard, true) } else { heard_probe };
+        let spoken_tokens = tokens(&g.last_spoken_text, stem);
         let matched = heard_tokens
             .iter()
             .filter(|t| spoken_tokens.contains(t))
@@ -204,5 +289,45 @@ mod tests {
         assert!(!guard.is_likely_self_echo("open", false));
         assert!(!guard.is_likely_self_echo("youtube kholo", false));
         assert!(!guard.is_likely_self_echo("search for popular cats", false));
+    }
+
+    #[test]
+    fn echo_matches_across_script_and_tense_variants() {
+        // The recognizer may return the spoken feedback in the
+        // other script or another tense: that is still our own
+        // voice coming back, not a fresh command.
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Brief);
+        guard.begin_utterance("YouTube khol diya hai", 800);
+        assert!(guard.is_likely_self_echo("यूट्यूब खोल दिया है", false));
+        assert!(!guard.is_likely_self_echo("chrome kholo", false));
+
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Brief);
+        guard.begin_utterance("Opened YouTube", 800);
+        assert!(guard.is_likely_self_echo("open youtube", false));
+        assert!(!guard.is_likely_self_echo("close youtube", false));
+        assert!(!guard.is_likely_self_echo("open", false));
+    }
+
+    #[test]
+    fn echo_tokens_survive_format_controls_and_barge_in_needs_a_user_transcript() {
+        // A ZWNJ inside a Devanagari word split the echo token into
+        // fragments that matched nothing, so our own feedback came
+        // back as a fresh command.
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Brief);
+        guard.begin_utterance("YouTube khol diya hai", 800);
+        assert!(guard.is_likely_self_echo("यूट्यूब खो\u{200c}ल दिया है", false));
+        // Frame-level voiced energy cannot tell the user from our own
+        // speakers: cancelling on it cut the feedback off at its
+        // first syllable wherever no AEC removed it (Windows raw mic,
+        // Linux). Only a transcript that is not our own echo -- or a
+        // stop, always -- is barge-in evidence.
+        assert!(!guard.should_cancel_for_transcript("यूट्यूब खो\u{200c}ल दिया है", false));
+        assert!(guard.should_cancel_for_transcript("chrome kholo", false));
+        assert!(guard.should_cancel_for_transcript("youtube khol diya hai", true));
+        guard.cancel_on_barge_in();
+        assert!(
+            !guard.should_cancel_for_transcript("chrome kholo", false),
+            "nothing speaking: nothing to cancel"
+        );
     }
 }

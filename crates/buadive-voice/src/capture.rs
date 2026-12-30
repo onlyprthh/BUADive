@@ -351,11 +351,11 @@ fn split_cap_text(text: &str, quiet_frames: usize) -> (String, String) {
 }
 
 /// Continuation segment text with the words the overlap audio
-/// repeats from the sealed suffix removed (at most four, the most
-/// a ~1 s overlap can repeat).
+/// repeats from the sealed suffix removed (at most six: one second
+/// of fast Hindi is more than four short words).
 fn continuation_segment_text(sealed_suffix: &str, segment: &str) -> String {
     let suffix: Vec<&str> = sealed_suffix.split_whitespace().collect();
-    let prefix: Vec<&str> = segment.split_whitespace().take(4).collect();
+    let prefix: Vec<&str> = segment.split_whitespace().take(6).collect();
     let max = suffix.len().min(prefix.len());
     let overlap = (1..=max)
         .rev()
@@ -1482,7 +1482,7 @@ fn run_continuous_listening(
     let mut acc_pos = 0usize;
     // Ephemeral timestamped ring buffer (~1.5s) replays only unconsumed frames across barge-in boundaries
     let mut ring = AudioRingBuffer::new(48);
-    let mut utterance_pcm: Vec<f32> = Vec::with_capacity(16_000);
+    let mut utterance_pcm = SpeakerPcm::new();
     let session_clock = Instant::now();
     let session = crate::steerer::next_session();
     let mut utterance = session;
@@ -1497,11 +1497,9 @@ fn run_continuous_listening(
     let mut last_stt_error_log: Option<Instant> = None;
     let mut begin_retry_after: Option<Instant> = None;
     let mut last_partial = String::new();
-    // Decode revision at the last processed partial, and whether an
-    // agreement repeat (same text, newer decode) was already delivered
-    // for it. See TranscribeEngine::decode_revision.
-    let mut last_partial_revision = stt.decode_revision();
-    let mut agreement_sent = false;
+    // Agreement repeats (same text, newer decode) are consumed only
+    // on delivery. See AgreementGate / TranscribeEngine::decode_revision.
+    let mut agreement = AgreementGate::new(stt.decode_revision());
     // One cancellation per utterance, however many partial/final forms
     // of "stop" the decoder emits for it.
     let mut stop_dispatched = false;
@@ -1512,8 +1510,9 @@ fn run_continuous_listening(
     // of voiced PCM unblocks partials; anything else keeps them
     // blocked and the final still verifies the whole utterance, so
     // early verification can only remove latency, never add a
-    // rejection. Retries are spaced by 0.5 s of new voiced PCM
-    // (utterance PCM caps at 48k, so at most 6 extracts/utterance).
+    // rejection. Retries are spaced by 0.5 s of new voiced PCM;
+    // spacing counts voiced samples seen, not reservoir length, so
+    // a long utterance keeps retrying as its reservoir re-strides.
     let mut speaker_partial_ok = false;
     let mut speaker_try_at_len = 0usize;
     let mut speech_frames = 0usize;
@@ -1636,8 +1635,12 @@ fn run_continuous_listening(
                 // continues: the onset lead replays it from the ring.
                 ring.push_slice(now_ms, rms, voiced, frame);
                 if voiced {
-                    // Cancel any active spoken feedback immediately on user barge-in!
-                    speech_guard.cancel_on_barge_in();
+                    // No frame-level barge-in cancel: voiced energy
+                    // cannot tell the user from our own speakers, and
+                    // cancelling here cut spoken feedback off at its
+                    // first syllable wherever no AEC removed it from
+                    // the mic. The partial/final transcript decides
+                    // (should_cancel_for_transcript).
                     if begin_retry_after.is_some_and(|t| Instant::now() < t) {
                         continue;
                     }
@@ -1655,12 +1658,10 @@ fn run_continuous_listening(
                     utterance = crate::steerer::next_session();
                     last_voiced_ms = Some(now_ms);
                     utterance_pcm.clear();
-                    partials.prepared = false;
                     steerer.reset();
                     last_partial.clear();
                     steerable_partial.clear();
-                    last_partial_revision = stt.decode_revision();
-                    agreement_sent = false;
+                    agreement.reset(stt.decode_revision());
                     // A cap continuation inherits the original speech
                     // act's stamps; a fresh onset is stamped now,
                     // with its audio onset estimated from the sample
@@ -1680,6 +1681,10 @@ fn run_continuous_listening(
                             speaker_try_at_len = 0;
                         }
                         None => {
+                            // Fresh speech act: ack re-arms. A cap
+                            // continuation keeps `prepared` -- the ack
+                            // is once per utterance, not per segment.
+                            partials.prepared = false;
                             utterance_onset_ms = Some(now_ms);
                             speech_epoch = hub.cancel_epoch();
                             active_at_onset = hub_task_active(hub);
@@ -1745,10 +1750,8 @@ fn run_continuous_listening(
                     for (lead_voiced, lead_frame) in &lead {
                         cap_tail.push(*lead_voiced, lead_frame);
                     }
-                    if utterance_pcm.len() < 48_000 {
-                        for (_, frame) in &lead {
-                            utterance_pcm.extend_from_slice(frame);
-                        }
+                    for (lead_voiced, frame) in &lead {
+                        utterance_pcm.push_frame(frame, *lead_voiced);
                     }
                     if let Err(e) = stt.feed_onset_replay(&lead) {
                         tracing::warn!("STT onset replay failed; continuing: {e:#}");
@@ -1781,17 +1784,11 @@ fn run_continuous_listening(
             cap_tail.push(voiced, frame);
             if voiced {
                 quiet_frames = 0;
-                // Barge-in while already in an utterance (feedback
-                // started over the user): the onset-only cancel
-                // never fired again until the next pause. The
-                // guard's atomic fast path makes this one relaxed
-                // load per voiced frame when nothing is speaking.
-                speech_guard.cancel_on_barge_in();
             } else {
                 quiet_frames += 1;
             }
-            if voiced && utterance_pcm.len() < 48_000 {
-                utterance_pcm.extend_from_slice(frame);
+            if voiced {
+                utterance_pcm.push_frame(frame, true);
             }
 
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
@@ -1831,12 +1828,12 @@ fn run_continuous_listening(
                 // silence. Same text from the decode cache (no revision
                 // change) is not evidence and stays deduplicated.
                 let text_changed = trimmed != last_partial;
-                let agreement_repeat = !text_changed
-                    && !agreement_sent
-                    && stt.decode_revision() != last_partial_revision;
-                if !trimmed.is_empty() && (text_changed || agreement_repeat) {
-                    agreement_sent = !text_changed;
-                    last_partial_revision = stt.decode_revision();
+                let decode_revision = stt.decode_revision();
+                if !trimmed.is_empty() && agreement.attempt(text_changed, decode_revision) {
+                    // Not recorded yet: an agreement repeat is consumed
+                    // only once delivery below is known, so a blocked
+                    // attempt (speaker/echo/confirm/audience) redelivers
+                    // on the next decode instead of being lost.
                     let previous = std::mem::take(&mut last_partial);
                     last_partial = trimmed.to_string();
 
@@ -1860,22 +1857,29 @@ fn run_continuous_listening(
                     if speaker_partial_due(
                         speaker_verifier.requires_verification(),
                         speaker_partial_ok,
-                        utterance_pcm.len(),
+                        utterance_pcm.voiced_samples,
                         speaker_try_at_len,
                     ) {
-                        speaker_try_at_len = utterance_pcm.len() + 8_000;
+                        speaker_try_at_len = utterance_pcm.voiced_samples + 8_000;
                         if speaker_partial_unblocks(
-                            &speaker_verifier.verify(&utterance_pcm, false),
+                            &speaker_verifier.verify(utterance_pcm.as_slice(), false),
                         ) {
                             speaker_partial_ok = true;
                         }
+                    }
+                    // Barge-in: a partial that is not our own echo
+                    // (or a stop, always) cancels spoken feedback.
+                    // Echo partials leave it playing -- they are the
+                    // feedback itself reaching the mic.
+                    if speech_guard.should_cancel_for_transcript(&last_partial, stop) {
+                        speech_guard.cancel_on_barge_in();
                     }
                     let blocked = route != ConfirmRoute::Steer || stop || speech_guard.is_likely_self_echo(&last_partial, false)
                         || speech_epoch != hub.cancel_epoch();
                     // Audience gating is shared logic on every platform:
                     // a bystander's speech must never steer on Windows
                     // or macOS either (it was Linux-only before).
-                    let steering = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
+                    let outcome = partials.on_partial(ui, steerer, &previous, trimmed, PartialFrame {
                         blocked: blocked
                             || (speaker_verifier.requires_verification()
                                 && !speaker_partial_ok),
@@ -1889,6 +1893,14 @@ fn run_continuous_listening(
                         last_voiced_ms,
                         continuation_accepted: segment.as_ref().is_some_and(|c| c.accepted),
                     });
+                    let steering = outcome == PartialOutcome::Steering;
+                    // Confirm/stop delivery happens below despite the
+                    // blocked frame; everything else counts only when
+                    // the partial actually reached steering/ack/nav.
+                    let delivered = outcome != PartialOutcome::Blocked
+                        || matches!(route, ConfirmRoute::Confirm(_))
+                        || stop;
+                    agreement.record(text_changed, decode_revision, delivered);
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
                     // exclusively to the confirm prompt without launching a separate agent task.
@@ -1954,17 +1966,22 @@ fn run_continuous_listening(
                                 }
                                 SteerDecision::PrepareSession { raw } => {
                                     // Warm readiness without disclosing
-                                    // speculative text to a planner.
-                                    let raw = { let _ = raw; String::new() };
-                                    let mut ev = SteerEvent::prepare_session(raw)
-                                        .in_session(session)
-                                        .in_utterance(utterance)
-                                        .with_audio_sample_offset(session_samples_16k);
-                                    if let Some(onset) = utterance_onset_ms {
-                                        ev = ev.with_speech_onset_ms(onset);
+                                    // speculative text to a planner. The
+                                    // partial ack usually already sent
+                                    // this once per utterance; never twice.
+                                    let _ = raw;
+                                    if !partials.prepared {
+                                        partials.prepared = true;
+                                        let mut ev = SteerEvent::prepare_session("")
+                                            .in_session(session)
+                                            .in_utterance(utterance)
+                                            .with_audio_sample_offset(session_samples_16k);
+                                        if let Some(onset) = utterance_onset_ms {
+                                            ev = ev.with_speech_onset_ms(onset);
+                                        }
+                                        set_queued_epoch(&mut ev, speech_epoch);
+                                        hub.send(ev);
                                     }
-                                    set_queued_epoch(&mut ev, speech_epoch);
-                                    hub.send(ev);
                                     break;
                                 }
                                 SteerDecision::EmitPartial {
@@ -1983,7 +2000,14 @@ fn run_continuous_listening(
                                     if signal != SteerSignal::DirectLocal
                                         && !crate::audience::can_steer_early(&full, hub_task_active(hub))
                                     {
-                                        steerer.reset();
+                                        // Suppress this slice only: resetting
+                                        // also cleared stop/correction/prepared
+                                        // and stable-prefix state, so agreement
+                                        // repeats re-cut the same slice from a
+                                        // blank utterance. Rollback keeps the
+                                        // utterance; the repeat or next longer
+                                        // hypothesis re-emits from it.
+                                        steerer.rollback_emitted();
                                         break;
                                     }
                                     tracing::info!(
@@ -2073,6 +2097,17 @@ fn run_continuous_listening(
                 } else {
                     chosen_raw
                 };
+                // A barge-in whose first decode is the final (short
+                // word, endpoint before any partial) cancels spoken
+                // feedback here; an echo final leaves it playing.
+                if !chosen_raw.is_empty()
+                    && speech_guard.should_cancel_for_transcript(
+                        &chosen_raw,
+                        is_cancel_command(&chosen_raw),
+                    )
+                {
+                    speech_guard.cancel_on_barge_in();
+                }
                 let route = confirm.route(confirm_stamp);
                 let segment_accepted = segment.as_ref().is_some_and(|c| c.accepted);
                 let steerer_started = steerer.has_started();
@@ -2130,7 +2165,7 @@ fn run_continuous_listening(
                     // new unaddressed utterance.
                     let inherit_verdict = held_flush && segment_accepted;
                     let spk_ok = inherit_verdict
-                        || speaker_verifier.verify(&utterance_pcm, false).should_accept_for_capture();
+                        || speaker_verifier.verify(utterance_pcm.as_slice(), false).should_accept_for_capture();
                     let echo = !inherit_verdict
                         && speech_guard.is_likely_self_echo(&chosen_raw, false);
                     let corr = if contextual_correction {
@@ -2190,7 +2225,7 @@ fn run_continuous_listening(
                         active_at_onset,
                         utterance_onset_ms,
                         stop_dispatched,
-                        sealed_suffix: last_words(&sealed_raw, 4),
+                        sealed_suffix: last_words(&sealed_raw, 6),
                         confirm_prefix: if confirm_stamp.active {
                             sealed_raw.clone()
                         } else {
@@ -2220,8 +2255,7 @@ fn run_continuous_listening(
                 utterance_onset_ms = None;
                 last_voiced_ms = None;
                 last_partial.clear();
-                last_partial_revision = stt.decode_revision();
-                agreement_sent = false;
+                agreement.reset(stt.decode_revision());
                 stop_dispatched = false;
                 stream_active = false;
                 speech_frames = 0;
@@ -2398,8 +2432,138 @@ struct PartialCapture<'a> {
     prepared: bool,
 }
 
+/// What a partial achieved, so the agreement gate knows whether a
+/// same-text repeat was actually delivered or must be redelivered
+/// when the block clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartialOutcome {
+    /// Normal adaptive steering may run on this partial.
+    Steering,
+    /// Delivered without steering: ack sent, idle navigation
+    /// dispatched, or a sealed clause already owns the ending.
+    /// Consumes an agreement repeat.
+    Delivered,
+    /// Blocked (speaker/echo/confirm/epoch) or audience-gated.
+    /// An agreement repeat is NOT consumed: the next decode of the
+    /// same hypothesis redelivers it once the block clears.
+    Blocked,
+}
+
+/// Same-text agreement repeats across distinct decodes: delivered
+/// once, but only consumed on delivery. The old inline flags set
+/// `agreement_sent` before the blocked checks, so a repeat that
+/// arrived while speaker verification / echo / confirm blocked the
+/// partial was lost forever -- and because speaker retry only runs
+/// inside the delivery attempt, verification never re-ran either;
+/// the trailing token waited for a new word or final silence.
+/// Speaker-verification PCM for one utterance, capped at 48k
+/// samples without letting the opening own the verdict: the old
+/// head-only cap kept the first ~3 s and dropped the rest, so on a
+/// long utterance whoever spoke first decided the final verdict no
+/// matter how the embedding strided within the cap. Frames are kept
+/// at a doubling stride (drop alternate 512-sample chunks when
+/// full), so the reservoir always spans the whole utterance at
+/// coarser density. `voiced_samples` counts all voiced audio seen,
+/// so early-verify retries keep spacing by new speech even after
+/// the reservoir stops growing.
+struct SpeakerPcm {
+    samples: Vec<f32>,
+    keep_every: usize,
+    frames_seen: usize,
+    voiced_samples: usize,
+}
+
+impl SpeakerPcm {
+    const CAP: usize = 48_000;
+
+    fn new() -> Self {
+        Self { samples: Vec::with_capacity(16_000), keep_every: 1, frames_seen: 0, voiced_samples: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.keep_every = 1;
+        self.frames_seen = 0;
+        self.voiced_samples = 0;
+    }
+
+    fn as_slice(&self) -> &[f32] {
+        &self.samples
+    }
+
+    fn push_frame(&mut self, frame: &[f32], voiced: bool) {
+        if voiced {
+            self.voiced_samples += frame.len();
+        }
+        let index = self.frames_seen;
+        self.frames_seen += 1;
+        if index % self.keep_every != 0 {
+            return;
+        }
+        if self.samples.len() + frame.len() > Self::CAP {
+            let mut kept = Vec::with_capacity(self.samples.len() / 2 + frame.len());
+            for (i, chunk) in self.samples.chunks(512).enumerate() {
+                if i % 2 == 0 {
+                    kept.extend_from_slice(chunk);
+                }
+            }
+            self.samples = kept;
+            self.keep_every *= 2;
+        }
+        self.samples.extend_from_slice(frame);
+    }
+}
+
+struct AgreementGate {
+    sent: bool,
+    last_revision: u64,
+}
+
+impl AgreementGate {
+    fn new(revision: u64) -> Self {
+        Self { sent: false, last_revision: revision }
+    }
+
+    fn reset(&mut self, revision: u64) {
+        self.sent = false;
+        self.last_revision = revision;
+    }
+
+    /// Attempt delivery for changed text, or for an unconsumed
+    /// agreement repeat from a newer decode. Cached text between
+    /// decodes (same revision) is no evidence and never attempts.
+    fn attempt(&self, text_changed: bool, revision: u64) -> bool {
+        text_changed || (!self.sent && revision != self.last_revision)
+    }
+
+    fn record(&mut self, text_changed: bool, revision: u64, delivered: bool) {
+        self.last_revision = revision;
+        // Changed text re-arms the agreement for its own hypothesis;
+        // an agreement repeat is consumed only when delivered.
+        self.sent = !text_changed && delivered;
+    }
+}
+
 impl PartialCapture<'_> {
-    /// Return true only for normal adaptive steering. An idle, unaddressed
+    /// Instant ack / warm readiness, once per utterance, without
+    /// disclosing speculative text to a planner.
+    fn ack_once(&mut self, frame: PartialFrame) {
+        if self.prepared {
+            return;
+        }
+        self.prepared = true;
+        let mut ev = SteerEvent::prepare_session("")
+            .in_session(frame.session)
+            .in_utterance(frame.utterance)
+            .with_audio_sample_offset(frame.session_samples_16k);
+        if let Some(onset) = frame.utterance_onset_ms {
+            ev = ev.with_speech_onset_ms(onset);
+        }
+        set_queued_epoch(&mut ev, frame.speech_epoch);
+        self.hub.send(ev);
+    }
+
+    /// Steering only for normal adaptive steering. An idle, unaddressed
     /// request may dispatch one local prerequisite, never the entire partial.
     fn on_partial(
         &mut self,
@@ -2408,7 +2572,7 @@ impl PartialCapture<'_> {
         previous: &str,
         text: &str,
         frame: PartialFrame,
-    ) -> bool {
+    ) -> PartialOutcome {
         use crate::audience;
         let active = hub_task_active(self.hub);
         let blocked = frame.blocked || frame.speech_epoch != self.hub.cancel_epoch();
@@ -2417,29 +2581,51 @@ impl PartialCapture<'_> {
         } else {
             ui.write().partial_transcript.clear();
         }
-        if blocked || self.event.is_some() {
-            return false;
+        if blocked {
+            return PartialOutcome::Blocked;
+        }
+        if self.event.is_some() {
+            // Sealed navigation clause owns the ending; the remainder
+            // waits for the final by design, so this is terminal for
+            // partials, not a block to redeliver against.
+            return PartialOutcome::Delivered;
         }
         if frame.continuation_accepted {
             // Same speech act as the accepted sealed segment; the
             // fragment alone ("and search for cats") is not an
             // unaddressed aside to re-gate.
             ui.write().partial_transcript = text.to_owned();
-            return true;
+            self.ack_once(frame);
+            return PartialOutcome::Steering;
         }
-        if active || audience::addressed(text) {
-            return audience::can_steer_early(text, active);
+        let addressed = audience::addressed(text);
+        if active || addressed {
+            let steer = audience::can_steer_early(text, active);
+            // Ack in this branch too, once per utterance: speech
+            // during an active task or addressed to Dive previously
+            // got no ack/warm until the word stride crossed -- and
+            // preparatory filler ("arre matlab", "uh can you") or a
+            // bare wake word never crosses it. A bystander aside or
+            // reaction (not steerable, not addressed, not filler)
+            // still gets nothing.
+            if steer || addressed {
+                self.ack_once(frame);
+            }
+            if steer {
+                return PartialOutcome::Steering;
+            }
+            if addressed
+                || classify_speech_signal(text) == SteerSignal::PrepareSession
+            {
+                self.ack_once(frame);
+                return PartialOutcome::Delivered;
+            }
+            return PartialOutcome::Blocked;
         }
         if frame.active_at_onset || steerer.has_started() || !audience::direct_request(text) {
-            return false;
+            return PartialOutcome::Blocked;
         }
-        if !self.prepared {
-            // Warm readiness without disclosing speculative text to a planner.
-            let mut ev = SteerEvent::prepare_session("");
-            set_queued_epoch(&mut ev, frame.speech_epoch);
-            self.hub.send(ev);
-            self.prepared = true;
-        }
+        self.ack_once(frame);
         if let Some(head) = audience::navigation_head(previous, text, frame.user_activated)
             && hub_accepts_early_navigation(self.hub, &head)
             && let (SteerDecision::EmitPartial { full, delta, word_count, .. }, _) =
@@ -2463,7 +2649,7 @@ impl PartialCapture<'_> {
             self.event_epoch = Some(frame.speech_epoch);
             self.hub.send(ev);
         }
-        false
+        PartialOutcome::Delivered
     }
 
     fn send_final(&mut self, mut ev: SteerEvent, speech_epoch: u64) {
@@ -2508,19 +2694,19 @@ fn idle_microphone_shows_the_request_then_dispatches_one_navigation() {
     let boundary = "Open YouTube and";
     let request = "Open YouTube and search for cats";
     assert!(!hub.task_active());
-    assert!(!partials.on_partial(&ui, &mut steerer, "", first, frame));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, "", first, frame), PartialOutcome::Steering);
     assert_eq!(ui.read().partial_transcript, first);
     let prep = rx.try_recv().unwrap();
     assert_eq!(prep.signal, SteerSignal::PrepareSession);
     assert!(prep.text.is_empty() && rx.try_recv().is_err());
-    assert!(!partials.on_partial(&ui, &mut steerer, first, boundary, frame));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, first, boundary, frame), PartialOutcome::Steering);
     assert_eq!(ui.read().partial_transcript, boundary);
     let nav = rx.try_recv().unwrap();
     assert_eq!(nav.signal, SteerSignal::DirectLocal);
     assert_eq!(nav.text, "open youtube");
     assert!(!nav.is_final);
     hub.set_task_active(true);
-    assert!(!partials.on_partial(&ui, &mut steerer, boundary, request, frame));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, boundary, request, frame), PartialOutcome::Steering);
     assert_eq!(ui.read().partial_transcript, request);
     assert!(rx.try_recv().is_err());
     let fin = steerer.finalize_utterance(request).unwrap();
@@ -2531,6 +2717,186 @@ fn idle_microphone_shows_the_request_then_dispatches_one_navigation() {
     assert!(end.extends(&nav) && end.is_final && end.revision > nav.revision);
     assert_eq!(end.signal, SteerSignal::Speech);
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn active_or_addressed_partial_acks_once_per_utterance() {
+    // Instant ack (PrepareSession, empty text, no planning turn) used
+    // to fire only on the idle-unaddressed path: speech during an
+    // active task, or explicitly addressed to Dive, got no ack/warm
+    // until the steerer crossed its word stride -- if it ever did
+    // ("Hey Dive" alone never steers). The ack must fire once per
+    // utterance in the active/addressed branch too, and never for a
+    // bystander aside during a task or a blocked partial.
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    let ui = RwLock::new(VoiceUiState::default());
+    let frame = PartialFrame {
+        blocked: false, user_activated: true, active_at_onset: false,
+        speech_epoch: hub.cancel_epoch(), session: 31, utterance: 32, session_samples_16k: 8000,
+        utterance_onset_ms: Some(20), last_voiced_ms: Some(500),
+        continuation_accepted: false,
+    };
+    fn fresh<'a>(hub: &'a SteeringHub) -> PartialCapture<'a> {
+        PartialCapture { hub, event: None, event_epoch: None, prepared: false }
+    }
+
+    // Active task, Hindi instruction: ack once, steering continues.
+    hub.set_task_active(true);
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = fresh(&hub);
+    assert_eq!(partials.on_partial(&ui, &mut steerer, "", "YouTube kholo aur", frame), PartialOutcome::Steering);
+    let prep = rx.try_recv().expect("active partial must ack");
+    assert_eq!(prep.signal, SteerSignal::PrepareSession);
+    assert!(prep.text.is_empty(), "ack discloses no speculative text");
+    assert_eq!(prep.session, Some(31));
+    assert_eq!(prep.utterance, Some(32));
+    assert_eq!(partials.on_partial(
+        &ui, &mut steerer, "YouTube kholo aur",
+        "YouTube kholo aur mrbeast search karo", frame,
+    ), PartialOutcome::Steering);
+    assert!(rx.try_recv().is_err(), "ack is once per utterance");
+
+    // Preparatory Hinglish filler during the active task acks
+    // without steering; the payload then steers with no second ack.
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = fresh(&hub);
+    assert_eq!(partials.on_partial(&ui, &mut steerer, "", "Arre matlab", frame), PartialOutcome::Delivered);
+    assert_eq!(rx.try_recv().expect("filler must ack").signal,
+        SteerSignal::PrepareSession);
+    assert_eq!(partials.on_partial(
+        &ui, &mut steerer, "Arre matlab", "Arre matlab youtube kholo", frame,
+    ), PartialOutcome::Steering);
+    assert!(rx.try_recv().is_err(), "ack is once per utterance");
+
+    // Bystander aside during the active task: no ack, no steering.
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = fresh(&hub);
+    assert_eq!(partials.on_partial(&ui, &mut steerer, "", "Hey Sam, open YouTube", frame), PartialOutcome::Blocked);
+    assert!(rx.try_recv().is_err(), "aside must not ack");
+
+    // Addressed while idle: the wake word itself acks, the payload
+    // steers when it is complete enough, still one ack total.
+    hub.set_task_active(false);
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = fresh(&hub);
+    assert_eq!(partials.on_partial(&ui, &mut steerer, "", "Hey Dive", frame), PartialOutcome::Delivered);
+    assert_eq!(rx.try_recv().expect("addressed partial must ack").signal,
+        SteerSignal::PrepareSession);
+    assert_ne!(partials.on_partial(&ui, &mut steerer, "Hey Dive", "Hey Dive, youtube", frame), PartialOutcome::Steering);
+    assert_eq!(partials.on_partial(
+        &ui, &mut steerer, "Hey Dive, youtube", "Hey Dive, youtube kholo", frame,
+    ), PartialOutcome::Steering);
+    assert!(rx.try_recv().is_err(), "ack is once per utterance");
+
+    // Blocked (speaker/echo/confirm) addressed partial: no ack is
+    // consumed; the same hypothesis redelivered unblocked acks and
+    // steers. This is the delivery the agreement gate must preserve.
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = fresh(&hub);
+    assert_ne!(partials.on_partial(
+        &ui, &mut steerer, "", "Dive, youtube kholo",
+        PartialFrame { blocked: true, ..frame },
+    ), PartialOutcome::Steering);
+    assert!(rx.try_recv().is_err(), "blocked partial must not ack");
+    assert_eq!(partials.on_partial(&ui, &mut steerer, "Dive, youtube kholo", "Dive, youtube kholo", frame), PartialOutcome::Steering);
+    assert_eq!(rx.try_recv().expect("redelivery must ack").signal,
+        SteerSignal::PrepareSession);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn idle_hindi_site_clause_acks_and_dispatches_navigation() {
+    // English idle "open youtube and search..." acks and dispatches
+    // the navigation head on the clause break; the Hindi form was
+    // blocked at the direct_request gate, so no ack and no early
+    // navigation until final silence.
+    let hub = SteeringHub::new().with_early_navigation(|head| head == "youtube kholo");
+    let mut rx = hub.subscribe();
+    let ui = RwLock::new(VoiceUiState::default());
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = PartialCapture { hub: &hub, event: None, event_epoch: None, prepared: false };
+    let frame = PartialFrame {
+        blocked: false, user_activated: true, active_at_onset: false,
+        speech_epoch: hub.cancel_epoch(), session: 31, utterance: 32, session_samples_16k: 8000,
+        utterance_onset_ms: Some(20), last_voiced_ms: Some(500),
+        continuation_accepted: false,
+    };
+    assert_eq!(
+        partials.on_partial(&ui, &mut steerer, "", "YouTube kholo", frame),
+        PartialOutcome::Delivered
+    );
+    assert_eq!(rx.try_recv().expect("idle Hindi partial must ack").signal,
+        SteerSignal::PrepareSession);
+    assert_eq!(
+        partials.on_partial(
+            &ui, &mut steerer, "YouTube kholo",
+            "YouTube kholo aur mrbeast search karo", frame,
+        ),
+        PartialOutcome::Delivered
+    );
+    let nav = rx.try_recv().expect("navigation head must dispatch early");
+    assert_eq!(nav.signal, SteerSignal::DirectLocal);
+    assert_eq!(nav.text, "youtube kholo");
+    assert!(rx.try_recv().is_err(), "ack is once per utterance");
+}
+
+#[test]
+fn speaker_pcm_reservoir_spans_the_whole_long_utterance() {
+    // Head-only cap: first ~3 s kept, rest dropped, so the opening
+    // speaker owned the final verdict on long utterances however
+    // the embedding strided within the cap.
+    let mut pcm = SpeakerPcm::new();
+    for i in 0..400 {
+        pcm.push_frame(&vec![i as f32; 512], true);
+    }
+    assert!(pcm.as_slice().len() <= SpeakerPcm::CAP, "{}", pcm.as_slice().len());
+    assert_eq!(pcm.as_slice()[0], 0.0, "opening frame retained");
+    assert!(
+        *pcm.as_slice().last().unwrap() >= 392.0,
+        "tail retained within one reservoir stride: {}",
+        pcm.as_slice().last().unwrap()
+    );
+    assert_eq!(pcm.voiced_samples, 400 * 512, "retry spacing counts all voiced audio");
+    pcm.clear();
+    assert!(pcm.as_slice().is_empty() && pcm.voiced_samples == 0);
+    pcm.push_frame(&vec![7.0; 512], false);
+    assert_eq!(pcm.as_slice().len(), 512);
+    assert_eq!(pcm.voiced_samples, 0, "lead silence is not voiced retry spacing");
+}
+
+#[test]
+fn blocked_agreement_repeat_redelivers_until_delivered() {
+    // "youtube kholo" agreed by two decodes while speaker
+    // verification still blocks partials: the repeat must not be
+    // consumed, or the trailing token (and the speaker retry that
+    // only runs inside an attempt) waits for final silence.
+    let mut gate = AgreementGate::new(10);
+    // First hypothesis (changed text) arrives blocked.
+    assert!(gate.attempt(true, 11));
+    gate.record(true, 11, false);
+    // Cached text between decodes is not agreement evidence.
+    assert!(!gate.attempt(false, 11));
+    // Agreement repeat, still blocked: attempted, not consumed.
+    assert!(gate.attempt(false, 12));
+    gate.record(false, 12, false);
+    assert!(!gate.attempt(false, 12), "same decode never re-attempts");
+    // Next decode, block cleared (speaker matched): redelivered.
+    assert!(gate.attempt(false, 13));
+    gate.record(false, 13, true);
+    // Consumed on delivery: further repeats are not evidence again.
+    assert!(!gate.attempt(false, 14));
+    // New text re-arms agreement for the new hypothesis, even when
+    // that first delivery was blocked.
+    assert!(gate.attempt(true, 15));
+    gate.record(true, 15, false);
+    assert!(gate.attempt(false, 16));
+    gate.record(false, 16, true);
+    assert!(!gate.attempt(false, 17));
+    // Utterance reset re-arms from the current decode revision.
+    gate.reset(20);
+    assert!(!gate.attempt(false, 20));
+    assert!(gate.attempt(false, 21));
 }
 
 #[test]
@@ -2549,24 +2915,24 @@ fn idle_navigation_requires_a_manual_mic_and_accepted_speech() {
     let aside = "I told him to open YouTube";
     for active in [true, false] {
         hub.set_task_active(active);
-        assert!(!partials.on_partial(&ui, &mut steerer, "I told him", aside, frame));
+        assert_ne!(partials.on_partial(&ui, &mut steerer, "I told him", aside, frame), PartialOutcome::Steering);
         assert!(ui.read().partial_transcript.is_empty());
         assert!(!crate::audience::accept_final(aside, active));
         assert!(rx.try_recv().is_err());
     }
     let first = "Open YouTube";
     let next = "Open YouTube and";
-    assert!(!partials.on_partial(&ui, &mut steerer, first, next, PartialFrame { blocked: true, ..frame }));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, first, next, PartialFrame { blocked: true, ..frame }), PartialOutcome::Steering);
     assert!(ui.read().partial_transcript.is_empty() && rx.try_recv().is_err());
-    assert!(!partials.on_partial(&ui, &mut steerer, first, next, PartialFrame { user_activated: false, ..frame }));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, first, next, PartialFrame { user_activated: false, ..frame }), PartialOutcome::Steering);
     assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::PrepareSession);
     assert!(ui.read().partial_transcript.is_empty() && rx.try_recv().is_err());
-    assert!(!partials.on_partial(&ui, &mut steerer, "", "Delete the file", frame));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, "", "Delete the file", frame), PartialOutcome::Steering);
     assert_eq!(ui.read().partial_transcript, "Delete the file");
     assert!(!steerer.has_started() && rx.try_recv().is_err());
     hub.request_cancel();
     assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
-    assert!(!partials.on_partial(&ui, &mut steerer, first, next, frame));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, first, next, frame), PartialOutcome::Steering);
     assert!(ui.read().partial_transcript.is_empty() && rx.try_recv().is_err());
 }
 
@@ -2747,7 +3113,9 @@ fn stop_payload_follows(text: &str) -> bool {
     let content = text
         .split_whitespace()
         .map(|w| {
-            w.trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':'))
+            w.trim_matches(|c: char| {
+                matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '।' | '॥' | '…')
+            })
                 .to_ascii_lowercase()
         })
         .filter(|w| {
@@ -2757,7 +3125,10 @@ fn stop_payload_follows(text: &str) -> bool {
                     | "kar" | "do" | "sab" | "kuch" | "khatam" | "khatm" | "tham" | "ja" | "ise"
                     | "isko" | "please" | "yes" | "yeah" | "okay"
                     | "ok" | "theek" | "hai" | "na" | "abhi" | "bhai" | "yaar" | "arre"
-                    | "just" | "now" | "रुको" | "बंद" | "करो" | "बस" | "खत्म" | "हाँ" | "ठीक" | "है"
+                    | "just" | "now" | "haan" | "han" | "acha" | "achha" | "matlab"
+                    | "रुको" | "बंद" | "करो" | "कर" | "दो" | "सब" | "कुछ" | "बस" | "खत्म"
+                    | "हाँ" | "हां" | "ठीक" | "है" | "ना" | "अभी" | "भाई" | "यार" | "अरे"
+                    | "मतलब" | "रहने" | "जाने" | "छोड़"
             )
         })
         .count();
@@ -2768,7 +3139,10 @@ fn stop_payload_follows(text: &str) -> bool {
 fn is_immediate_stop(text: &str) -> bool {
     // A provisional "wait" or "never mind" can introduce a correction.
     // Cancelling the utterance here would discard everything after it.
-    let clean = text.trim().trim_end_matches(['.', '!', '?', ',']).to_lowercase();
+    let clean = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', ';', ':', '।', '॥', '…'])
+        .to_lowercase();
     !matches!(clean.as_str(), "wait" | "hold on" | "hold up" | "never mind" | "nevermind"
         | "cancel that" | "forget it" | "dont do that" | "don't do that"
         // Hindi hold / never-mind openings can introduce a correction payload.
@@ -2879,6 +3253,22 @@ fn hindi_stop_words_cancel_but_requests_that_contain_them_do_not() {
                  "Halt the process", "Cancel everything on my calendar"] {
         assert!(!is_cancel_command(text), "{text}");
     }
+}
+
+#[test]
+fn danda_punctuated_hindi_hold_and_payload_route_like_roman() {
+    // The danda is Hindi sentence punctuation: a hold opening
+    // punctuated with it can still introduce a correction, so it
+    // must not cancel immediately like a bare stop.
+    for text in ["ज़रा रुको।", "थोड़ा रुको।", "एक मिनट।", "रहने दो।"] {
+        assert!(!is_immediate_stop(text), "{text}");
+    }
+    assert!(is_immediate_stop("रुको।"));
+    // A confirmation after a stop is not a new command payload,
+    // danda or not; a real payload after it still re-arms.
+    assert!(!stop_payload_follows("रुको ठीक है।"));
+    assert!(!stop_payload_follows("ruko haan theek hai"));
+    assert!(stop_payload_follows("रुको। क्रोम खोलो।"));
 }
 
 #[test]
@@ -3119,14 +3509,14 @@ fn partial_audience_gate_is_shared_logic_not_linux_only() {
         utterance_onset_ms: None, last_voiced_ms: None,
         continuation_accepted: false,
     };
-    assert!(!partials.on_partial(&ui, &mut steerer, "I told him", "I told him to open YouTube", frame));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, "I told him", "I told him to open YouTube", frame), PartialOutcome::Steering);
     assert!(ui.read().partial_transcript.is_empty(), "aside is never displayed");
     assert!(rx.try_recv().is_err(), "aside never reaches the hub");
-    assert!(!partials.on_partial(&ui, &mut steerer, "", "Hey Sam, open YouTube", frame));
+    assert_ne!(partials.on_partial(&ui, &mut steerer, "", "Hey Sam, open YouTube", frame), PartialOutcome::Steering);
     assert!(ui.read().partial_transcript.is_empty() && rx.try_recv().is_err());
-    assert!(partials.on_partial(&ui, &mut steerer, "", "Hey Skydive, open Firefox", frame),
+    assert_eq!(partials.on_partial(&ui, &mut steerer, "", "Hey Skydive, open Firefox", frame), PartialOutcome::Steering,
         "addressed request may steer early");
-    assert!(!partials.on_partial(&ui, &mut steerer, "", "Open YouTube and search for cats", frame),
+    assert_ne!(partials.on_partial(&ui, &mut steerer, "", "Open YouTube and search for cats", frame), PartialOutcome::Steering,
         "unaddressed idle partial waits for the final");
     assert_eq!(ui.read().partial_transcript, "Open YouTube and search for cats");
 }

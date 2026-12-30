@@ -240,11 +240,58 @@ pub fn extract_voice_embedding(pcm_16k: &[f32]) -> Option<Vec<f32>> {
     let mut zcr_acc = 0.0f32;
     let mut frames = 0usize;
 
-    let mut pos = 0usize;
-    while pos + frame_len <= pcm_16k.len() && frames < 48 {
-        let frame = &pcm_16k[pos..pos + frame_len];
-        let f_rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame_len as f32).sqrt();
-        if f_rms >= rms * 0.35 {
+    // Same 48-frame MAC budget, strided across the whole clip: the
+    // fixed hop-256 scan covered only the first ~0.8 s, so whoever
+    // spoke first owned the verdict for a 3 s capture clip (a TV
+    // burst before the owner rejected the owner; the owner opening
+    // then handing over passed). Short clips keep the legacy hop-256
+    // positions exactly, so enrollment/early-verify embeddings are
+    // unchanged; longer clips spread the 48 frames evenly to the
+    // exact clip end.
+    const MAX_FRAMES: usize = 48;
+    let span = pcm_16k.len() - frame_len;
+    let positions: Vec<usize> = (0..MAX_FRAMES)
+        .map(|i| {
+            if span <= (MAX_FRAMES - 1) * hop {
+                i * hop
+            } else {
+                (i as u64 * span as u64 / (MAX_FRAMES - 1) as u64) as usize
+            }
+        })
+        .take_while(|pos| *pos <= span)
+        .collect();
+    let frame_rms: Vec<f32> = positions
+        .iter()
+        .map(|pos| {
+            let frame = &pcm_16k[*pos..*pos + frame_len];
+            (frame.iter().map(|s| s * s).sum::<f32>() / frame_len as f32).sqrt()
+        })
+        .collect();
+    // The frame gate follows the clip's typical frame, not its
+    // loudest stretch: relative to whole-clip RMS, a loud opening
+    // burst raised the gate above every quiet owner frame after it,
+    // so striding covered the owner but the gate discarded them and
+    // the burst alone owned the verdict. Median frame RMS is the
+    // majority speaker's level; min() with the global RMS keeps the
+    // legacy gate when silence dilutes the clip, and the absolute
+    // floor keeps digital silence out when the median is silence.
+    let mut sorted: Vec<f32> = frame_rms
+        .iter()
+        .map(|r| if r.is_finite() { *r } else { 0.0 })
+        .collect();
+    sorted.sort_by(f32::total_cmp);
+    let median = if sorted.is_empty() {
+        0.0
+    } else if sorted.len() % 2 == 1 {
+        sorted[sorted.len() / 2]
+    } else {
+        (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.0
+    };
+    let reference = if median > 0.0 { rms.min(median) } else { rms };
+    let gate = (reference * 0.35).max(0.002f32.min(rms * 0.35));
+    for (pos, f_rms) in positions.iter().zip(&frame_rms) {
+        let frame = &pcm_16k[*pos..*pos + frame_len];
+        if *f_rms >= gate {
             for (bi, &freq) in BANDS.iter().enumerate() {
                 let p = goertzel_power(frame, &hann, freq, SAMPLE_RATE);
                 band_acc[bi] += (p + 1e-6).ln();
@@ -258,7 +305,6 @@ pub fn extract_voice_embedding(pcm_16k: &[f32]) -> Option<Vec<f32>> {
             zcr_acc += zc as f32 / frame_len as f32;
             frames += 1;
         }
-        pos += hop;
     }
 
     if frames == 0 {
@@ -367,6 +413,67 @@ mod tests {
         assert_eq!(loaded.owner_label, "Ali");
         SpeakerProfile::delete(&tmp).unwrap();
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn long_clip_embedding_covers_whole_clip_not_just_opening() {
+        // 48 frames at hop 256 cover only the first ~0.8 s: whoever
+        // spoke first owned the verdict for a full 3 s capture clip.
+        // A cough/TV burst before the owner spoke rejected the owner;
+        // the owner opening then handing over to someone else passed.
+        // Striding the same 48 frames across the whole clip must flip
+        // both verdicts at the same MAC cost.
+        let mut verifier = SpeakerVerifier::new(true, 0.78, None);
+        let owner = synth_voice(125.0, 520.0, 1450.0, 4096);
+        verifier.enroll_sample("Ali", &owner).unwrap();
+        let head = 12_800; // exactly the old frame window
+        let tail = 48_000 - head; // capture PCM cap
+        let mut other_then_owner = synth_voice(260.0, 920.0, 2700.0, head);
+        other_then_owner.extend(synth_voice(125.0, 520.0, 1450.0, tail));
+        let verdict = verifier.verify(&other_then_owner, false);
+        assert!(matches!(verdict, SpeakerVerdict::OwnerMatch { .. }), "{verdict:?}");
+        let mut owner_then_other = synth_voice(125.0, 520.0, 1450.0, head);
+        owner_then_other.extend(synth_voice(260.0, 920.0, 2700.0, tail));
+        let verdict = verifier.verify(&owner_then_other, false);
+        assert!(matches!(verdict, SpeakerVerdict::NonOwner { .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn loud_opening_burst_does_not_gate_out_the_quiet_owner_majority() {
+        // Striding fixed frame coverage, but the frame gate was
+        // relative to whole-clip RMS: a loud 0.8 s TV burst raised
+        // the gate above every quiet owner frame in the remaining
+        // 2.2 s, so the embedding was the burst alone and the owner
+        // majority was rejected. The gate must follow the clip's
+        // typical (median) frame, not its loudest stretch.
+        let mut verifier = SpeakerVerifier::new(true, 0.78, None);
+        let owner = synth_voice(125.0, 520.0, 1450.0, 4096);
+        verifier.enroll_sample("Ali", &owner).unwrap();
+        let head = 12_800;
+        let tail = 48_000 - head;
+        let loud_other: Vec<f32> = synth_voice(260.0, 920.0, 2700.0, head)
+            .iter().map(|s| s * 3.0).collect();
+        let quiet_owner: Vec<f32> = synth_voice(125.0, 520.0, 1450.0, tail)
+            .iter().map(|s| s * 0.25).collect();
+        let mut clip = loud_other;
+        clip.extend(quiet_owner);
+        let verdict = verifier.verify(&clip, false);
+        assert!(matches!(verdict, SpeakerVerdict::OwnerMatch { .. }), "{verdict:?}");
+        // Mirror: loud owner majority, quiet other tail still passes,
+        // and a loud other majority still rejects.
+        let loud_owner: Vec<f32> = synth_voice(125.0, 520.0, 1450.0, tail)
+            .iter().map(|s| s * 3.0).collect();
+        let quiet_other: Vec<f32> = synth_voice(260.0, 920.0, 2700.0, head)
+            .iter().map(|s| s * 0.25).collect();
+        let mut clip = quiet_other;
+        clip.extend(loud_owner);
+        let verdict = verifier.verify(&clip, false);
+        assert!(matches!(verdict, SpeakerVerdict::OwnerMatch { .. }), "{verdict:?}");
+        let mut clip: Vec<f32> = synth_voice(125.0, 520.0, 1450.0, head)
+            .iter().map(|s| s * 0.25).collect();
+        clip.extend(synth_voice(260.0, 920.0, 2700.0, tail).iter().map(|s| s * 3.0));
+        let verdict = verifier.verify(&clip, false);
+        assert!(matches!(verdict, SpeakerVerdict::NonOwner { .. }), "{verdict:?}");
     }
 
     #[test]
