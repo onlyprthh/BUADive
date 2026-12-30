@@ -84,14 +84,119 @@ const MAX_FRAME_PIXELS: i64 = 3840 * 2160;
 const MAX_FRAME_DIM: i64 = 16_384;
 const MAX_ANNOTATION_PANELS: usize = 16;
 
+/// What the annotation loop actually did with a batch, reported back
+/// to the caller instead of assuming a queued batch was shown.
+/// A queued `Show` can be superseded by a newer batch before it ever
+/// renders (coalescing), evicted by the append cap, or lose clusters
+/// to panel-creation failure — reporting "drew N" for any of those
+/// was a false shown claim the model then reasoned from.
+///
+/// `Shown` means the loop retained every item, rendered it, and
+/// presented it to its panel(s) (for ink-traced batches: panels are
+/// allocated and the trace reveal is running). Panel presentation
+/// itself is fire-and-forget at the OS layer on every platform, so
+/// this is loop-level proof, not compositor proof.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotateAck {
+    Shown { items: usize, clusters: usize },
+    Partial {
+        retained_items: usize,
+        total_items: usize,
+        shown_clusters: usize,
+        total_clusters: usize,
+    },
+    Dropped { items: usize, reason: &'static str },
+    Cleared,
+}
+
+impl AnnotateAck {
+    /// The count a caller may truthfully report as drawn. Anything
+    /// short of a full `Shown` is an error naming the shortfall, so
+    /// no caller can turn a dropped/partial batch into "drew N".
+    pub fn shown_count(&self) -> Result<usize> {
+        match self {
+            AnnotateAck::Shown { items, .. } => Ok(*items),
+            AnnotateAck::Partial {
+                retained_items,
+                total_items,
+                shown_clusters,
+                total_clusters,
+            } => Err(anyhow!(
+                "annotations only partially shown: {retained_items} of {total_items} item(s) retained, {shown_clusters} of {total_clusters} cluster(s) presented"
+            )),
+            AnnotateAck::Dropped { items, reason } => Err(anyhow!(
+                "annotations not shown: {items} item(s) dropped ({reason})"
+            )),
+            AnnotateAck::Cleared => Err(anyhow!("annotations were cleared, not shown")),
+        }
+    }
+}
+
+/// Pure outcome mapping, separated from the loop so every
+/// dropped/partial combination is testable without a desktop.
+fn annotate_ack_outcome(
+    retained_items: usize,
+    total_items: usize,
+    shown_clusters: usize,
+    total_clusters: usize,
+) -> AnnotateAck {
+    if retained_items == 0 {
+        return AnnotateAck::Dropped {
+            items: total_items,
+            reason: "evicted before it was shown",
+        };
+    }
+    if total_clusters == 0 || shown_clusters == 0 {
+        return AnnotateAck::Dropped {
+            items: total_items,
+            reason: "render produced no presentable cluster",
+        };
+    }
+    if retained_items < total_items || shown_clusters < total_clusters {
+        return AnnotateAck::Partial {
+            retained_items,
+            total_items,
+            shown_clusters,
+            total_clusters,
+        };
+    }
+    AnnotateAck::Shown { items: total_items, clusters: total_clusters }
+}
+
+/// Bounded ack wait: a wedged loop must not hang the caller, and a
+/// timeout is reported as unconfirmed (the batch may still appear),
+/// never as dropped or shown.
+fn await_ack(rx: &mpsc::Receiver<AnnotateAck>, timeout: Duration) -> Result<AnnotateAck> {
+    match rx.recv_timeout(timeout) {
+        Ok(ack) => Ok(ack),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
+            "annotation overlay ack not confirmed within {}ms; the batch may still appear",
+            timeout.as_millis()
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!(
+            "annotation overlay ended before confirming; the batch was not shown"
+        )),
+    }
+}
+
+/// How long a caller waits for the loop to present a batch. Normal
+/// acks land in one loop iteration (render + present); this only
+/// bounds a wedged loop or a slow first panel spawn.
+const ANNOTATE_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+type AckTx = mpsc::SyncSender<AnnotateAck>;
+
 enum AnnotateCmd {
     Show {
         items: Vec<AnnotationItem>,
         duration_ms: u64,
         append: bool,
         ink: Vec<Ink>,
+        ack: Option<AckTx>,
     },
-    Clear,
+    Clear {
+        ack: Option<AckTx>,
+    },
 }
 
 /// Sender slot, not a bare OnceLock: if the overlay loop ever dies
@@ -99,17 +204,30 @@ enum AnnotateCmd {
 /// forever and every later annotation failed with "channel
 /// closed" for the life of the process. The slot lets a failed
 /// send respawn the loop once and retry.
-static OVERLAY: OnceLock<Mutex<Option<mpsc::Sender<AnnotateCmd>>>> = OnceLock::new();
+/// Generation-tagged sender: ack-disconnect cleanup must only drop
+/// the slot if it still holds the loop that died, never a newer loop
+/// another caller already respawned (orphaning its panels).
+static OVERLAY: OnceLock<Mutex<Option<(u64, mpsc::Sender<AnnotateCmd>)>>> = OnceLock::new();
+static OVERLAY_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
-fn overlay_slot() -> &'static Mutex<Option<mpsc::Sender<AnnotateCmd>>> {
+fn overlay_slot() -> &'static Mutex<Option<(u64, mpsc::Sender<AnnotateCmd>)>> {
     OVERLAY.get_or_init(|| Mutex::new(None))
 }
 
-fn overlay_tx(force_new: bool) -> Result<mpsc::Sender<AnnotateCmd>> {
+/// Respawn only over the loop that died (or an empty slot): a
+/// concurrent caller may already have respawned, and replacing its
+/// slot orphans that live loop — its channel closes once the
+/// caller's clone drops and its marks vanish after acking Shown.
+fn should_respawn(slot_generation: Option<u64>, dead_generation: u64) -> bool {
+    slot_generation.is_none_or(|g| g == dead_generation)
+}
+
+fn overlay_tx(dead: Option<u64>) -> Result<(u64, mpsc::Sender<AnnotateCmd>)> {
     let mut slot = overlay_slot().lock().unwrap();
-    if !force_new {
-        if let Some(tx) = slot.as_ref() {
-            return Ok(tx.clone());
+    if let Some((generation, tx)) = slot.as_ref() {
+        if dead.is_none_or(|dead| !should_respawn(Some(*generation), dead)) {
+            return Ok((*generation, tx.clone()));
         }
     }
     let (tx, rx) = mpsc::channel::<AnnotateCmd>();
@@ -120,8 +238,16 @@ fn overlay_tx(force_new: bool) -> Result<mpsc::Sender<AnnotateCmd>> {
                 tracing::warn!("Screen annotation overlay loop ended: {e:#}");
             }
         })?;
-    *slot = Some(tx.clone());
-    Ok(tx)
+    let generation = OVERLAY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *slot = Some((generation, tx.clone()));
+    Ok((generation, tx))
+}
+
+fn drop_overlay_if(generation: u64) {
+    let mut slot = overlay_slot().lock().unwrap();
+    if slot.as_ref().is_some_and(|(g, _)| *g == generation) {
+        *slot = None;
+    }
 }
 
 /// Draws one or more click-through highlights, boxes, circles, arrows, freehand lines, and
@@ -142,6 +268,60 @@ pub fn show_with_pointer(
     items: Vec<AnnotationItem>, duration_ms: u64, append: bool,
     cursor: Option<&crate::CursorAnimator>, glide_ms: u64,
 ) -> Result<usize> {
+    validate_annotation_items(&items)?;
+    validate_annotations_on_screen(&items, monitor_at)?;
+    let strokes = cursor.map_or_else(Vec::new, |_| {
+        Ink::sequence(&items, Instant::now(), glide_ms)
+    });
+    // Queue the marks before tracing them with the pointer: tracing
+    // first pointed at marks that never appeared when the send
+    // failed. A dead loop respawns once and the send retries. The
+    // caller then waits for the loop's ack: only a full Shown may be
+    // reported as drawn, and only then does the pointer trace marks
+    // that provably exist.
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    let cmd = AnnotateCmd::Show {
+        ink: strokes.clone(),
+        items,
+        duration_ms,
+        append,
+        ack: Some(ack_tx),
+    };
+    let (generation, tx) = overlay_tx(None)?;
+    let generation = match tx.send(cmd) {
+        Ok(()) => generation,
+        Err(mpsc::SendError(cmd)) => {
+            let (generation, tx) = overlay_tx(Some(generation))?;
+            tx.send(cmd)
+                .map_err(|_| anyhow!("screen annotation overlay channel closed"))?;
+            generation
+        }
+    };
+    let ack = match await_ack(&ack_rx, ANNOTATE_ACK_TIMEOUT) {
+        Ok(ack) => ack,
+        Err(e) => {
+            if e.to_string().contains("ended before") {
+                // Dead loop: drop its slot (generation-checked) so
+                // the next show respawns instead of queueing into a
+                // corpse. No retry here: the batch may have been
+                // presented before the loop died, and an append
+                // retry would duplicate it.
+                drop_overlay_if(generation);
+            }
+            return Err(e);
+        }
+    };
+    let count = ack.shown_count()?;
+    if let Some(c) = cursor {
+        if strokes.is_empty() { c.hide(); } else { c.trace(strokes); }
+    }
+    Ok(count)
+}
+
+/// Every rejection that must happen before queueing: a batch that
+/// cannot render as asked must never reach the loop, where it would
+/// be acked Shown for marks that do not match the request.
+fn validate_annotation_items(items: &[AnnotationItem]) -> Result<()> {
     if items.is_empty() {
         return Err(anyhow!("annotate_screen requires at least one annotation item"));
     }
@@ -163,41 +343,159 @@ pub fn show_with_pointer(
             "annotate_screen accepts at most {MAX_ANNOTATION_POINTS} line points, got {points}"
         ));
     }
-    let count = items.len();
-    let strokes = cursor.map_or_else(Vec::new, |_| {
-        Ink::sequence(&items, Instant::now(), glide_ms)
-    });
-    // Queue the marks before tracing them with the pointer: tracing
-    // first pointed at marks that never appeared when the send
-    // failed. A dead loop respawns once and the send retries.
-    let cmd = AnnotateCmd::Show {
-        ink: strokes.clone(),
-        items,
-        duration_ms,
-        append,
-    };
-    if let Err(mpsc::SendError(cmd)) = overlay_tx(false)?.send(cmd) {
-        overlay_tx(true)?
-            .send(cmd)
-            .map_err(|_| anyhow!("screen annotation overlay channel closed"))?;
-    }
-    if let Some(c) = cursor {
-        if strokes.is_empty() { c.hide(); } else { c.trace(strokes); }
-    }
-    Ok(count)
-}
-
-/// Immediately hides and clears all active on-screen annotations.
-pub fn clear_screen_annotations() -> Result<()> {
-    let mut slot = overlay_slot().lock().unwrap();
-    if let Some(tx) = slot.as_ref() {
-        if tx.send(AnnotateCmd::Clear).is_err() {
-            // Dead loop: drop the sender so the next show respawns
-            // instead of failing against a corpse.
-            *slot = None;
+    // Items that render nothing — or render as a different mark than
+    // asked — must not be queued and then reported as drawn: a
+    // <2-point line draws no stroke, an empty label has no callout
+    // extent and is skipped by clustering entirely, and degenerate
+    // geometry is silently redrawn by the renderer (width/radius
+    // clamped to a 6px minimum, negative radii absolutised), so a
+    // zero-width box acked Shown as a 6px blob at its corner.
+    for item in items {
+        match item {
+            AnnotationItem::Box { width, height, .. } if *width <= 0 || *height <= 0 => {
+                return Err(anyhow!(
+                    "annotate_screen box items require positive width and height, got {width}x{height}"
+                ));
+            }
+            AnnotationItem::Circle { rx, ry, .. }
+                if *rx <= 0 || ry.is_some_and(|ry| ry <= 0) =>
+            {
+                return Err(anyhow!(
+                    "annotate_screen circle items require positive radii, got rx={rx} ry={ry:?}"
+                ));
+            }
+            AnnotationItem::Arrow { from_x, from_y, to_x, to_y, .. }
+                if from_x == to_x && from_y == to_y =>
+            {
+                return Err(anyhow!(
+                    "annotate_screen arrow items require distinct from/to points"
+                ));
+            }
+            AnnotationItem::Line { points, .. } if points.len() < 2 => {
+                return Err(anyhow!("annotate_screen line items require at least 2 points"));
+            }
+            AnnotationItem::Line { points, .. }
+                if points.iter().all(|p| *p == points[0]) =>
+            {
+                return Err(anyhow!(
+                    "annotate_screen line items require at least 2 distinct points"
+                ));
+            }
+            AnnotationItem::Label { text, .. } if text.trim().is_empty() => {
+                return Err(anyhow!("annotate_screen label items require non-empty text"));
+            }
+            _ => {}
         }
     }
     Ok(())
+}
+
+/// Reject marks that lie entirely off every display. `monitor_at`
+/// answers the NEAREST monitor, so an off-screen mark used to render
+/// a panel nobody could see — its callout clamped onto the nearest
+/// screen, detached from the mark — and ack Shown. Partially visible
+/// marks still draw (the visible part is the point), and a monitor
+/// lookup that cannot answer never rejects on a guess.
+fn validate_annotations_on_screen(
+    items: &[AnnotationItem],
+    monitor_at: impl Fn(i32, i32) -> Option<(i32, i32, i32, i32)>,
+) -> Result<()> {
+    // Last monitor answered: a batch clustered on one display (the
+    // common case) costs one lookup, not one per item — on Linux the
+    // lookup is a helper IPC round-trip.
+    let mut cached_monitor: Option<(i32, i32, i32, i32)> = None;
+    for item in items {
+        // Standalone labels have no shape extent; their anchor plus
+        // callout height is the extent that must touch a display.
+        let extent = match item {
+            AnnotationItem::Label { x, y, .. } => {
+                (*x as i64, *y as i64, *x as i64 + 1, *y as i64 + 30)
+            }
+            _ => match item_extent(item, None) {
+                Some(extent) => extent,
+                None => continue,
+            },
+        };
+        let (l, t, r, b) = extent;
+        let clamp = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let intersects = |m: (i32, i32, i32, i32)| {
+            // Half-open: starting exactly at a display edge shows nothing.
+            l < m.2 as i64 && (m.0 as i64) < r && t < m.3 as i64 && (m.1 as i64) < b
+        };
+        // Centre first (the common on-screen path costs one lookup).
+        // Only a would-reject pays corner lookups: a huge mark whose
+        // centre sits nearer a diagonal monitor it does not touch,
+        // while a corner reaches another display, is still visible.
+        let probes = [
+            (clamp((l + r) / 2), clamp((t + b) / 2)),
+            (clamp(l), clamp(t)),
+            (clamp(r - 1), clamp(t)),
+            (clamp(l), clamp(b - 1)),
+            (clamp(r - 1), clamp(b - 1)),
+        ];
+        let mut answered = false;
+        let mut visible = false;
+        for (px, py) in probes {
+            if let Some(m) = cached_monitor {
+                if px >= m.0 && px < m.2 && py >= m.1 && py < m.3 {
+                    answered = true;
+                    visible = true;
+                    break;
+                }
+            }
+            match monitor_at(px, py) {
+                Some(monitor) => {
+                    answered = true;
+                    cached_monitor = Some(monitor);
+                    if intersects(monitor) {
+                        visible = true;
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        if answered && !visible {
+            return Err(anyhow!(
+                "annotate_screen item at ({l},{t})..({r},{b}) is entirely off-screen;                  convert screenshot pixels to real screen coordinates inside a display"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Immediately hides and clears all active on-screen annotations.
+/// Waits for the loop to confirm the panels are hidden: returning
+/// before that let a following screenshot capture the marks it was
+/// clearing (callers were sleeping a guessed 28ms instead).
+pub fn clear_screen_annotations() -> Result<()> {
+    let slot = {
+        let slot = overlay_slot().lock().unwrap();
+        slot.as_ref().map(|(generation, tx)| (*generation, tx.clone()))
+    };
+    let Some((generation, tx)) = slot else {
+        return Ok(()); // No loop ever ran: nothing is shown.
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    if tx.send(AnnotateCmd::Clear { ack: Some(ack_tx) }).is_err() {
+        // Dead loop: its panels died with it, so the marks are gone.
+        // Drop the sender so the next show respawns.
+        drop_overlay_if(generation);
+        return Ok(());
+    }
+    match await_ack(&ack_rx, ANNOTATE_ACK_TIMEOUT) {
+        Ok(AnnotateAck::Cleared) => Ok(()),
+        Ok(other) => Err(anyhow!("annotation clear was not confirmed ({other:?})")),
+        Err(e) => {
+            if e.to_string().contains("ended before") {
+                drop_overlay_if(generation);
+                // Loop died after accepting the clear: panels are
+                // dropped with it, so nothing remains visible.
+                return Ok(());
+            }
+            Err(anyhow!("annotation clear not confirmed; marks may still be visible ({e})"))
+        }
+    }
 }
 
 /// Reveal the current stroke while retaining completed marks, including earlier appends.
@@ -273,13 +571,50 @@ fn clustered_area(items: &[AnnotationItem]) -> i64 {
 /// the last reset accumulate and are all kept, in order.
 fn coalesce_cmds(cmds: Vec<AnnotateCmd>) -> Vec<AnnotateCmd> {
     let last_reset = cmds.iter().rposition(|cmd| match cmd {
-        AnnotateCmd::Clear => true,
+        AnnotateCmd::Clear { .. } => true,
         AnnotateCmd::Show { append, .. } => !append,
     });
     match last_reset {
-        Some(at) if at > 0 => cmds.into_iter().skip(at).collect(),
+        Some(at) if at > 0 => {
+            // Superseded commands still get their ack: a dropped
+            // batch's caller must learn it was never shown, and a
+            // superseded clear's prior marks were cleared by the
+            // reset that replaced it.
+            let mut kept = Vec::with_capacity(cmds.len() - at);
+            for (i, cmd) in cmds.into_iter().enumerate() {
+                if i >= at {
+                    kept.push(cmd);
+                    continue;
+                }
+                match cmd {
+                    AnnotateCmd::Show { items, ack, .. } => {
+                        if let Some(ack) = ack {
+                            let _ = ack.send(AnnotateAck::Dropped {
+                                items: items.len(),
+                                reason: "superseded by a newer annotation batch before it was shown",
+                            });
+                        }
+                    }
+                    AnnotateCmd::Clear { ack } => {
+                        if let Some(ack) = ack {
+                            let _ = ack.send(AnnotateAck::Cleared);
+                        }
+                    }
+                }
+            }
+            kept
+        }
         _ => cmds,
     }
+}
+
+/// One batch awaiting its ack in the loop iteration that presents it.
+/// `id` tags the batch's items in the parallel `origins` vec so
+/// append-cap eviction is attributed to the batch that lost items.
+struct PendingAck {
+    id: usize,
+    total: usize,
+    tx: AckTx,
 }
 
 fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
@@ -291,6 +626,11 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         "BUADive Screen Annotations",
     )?];
     let mut items: Vec<AnnotationItem> = Vec::new();
+    // Parallel to `items`: which pending batch each item came from
+    // (None = shown by an earlier burst, already acked). Bounded by
+    // MAX_ANNOTATION_ITEMS like `items` itself.
+    let mut origins: Vec<Option<usize>> = Vec::new();
+    let mut next_ack_id = 0usize;
     let mut expires: Option<Instant> = None;
     let mut ink = Vec::new();
     let mut visible = 0usize;
@@ -301,6 +641,8 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         let wait = if !ink.is_empty() || fading { 14 } else { 100 };
         let mut dirty = !ink.is_empty();
         let mut raise_pending = false;
+        let mut pending_acks: Vec<PendingAck> = Vec::new();
+        let mut pending_clears: Vec<AckTx> = Vec::new();
         match rx.recv_timeout(Duration::from_millis(wait)) {
             Ok(first) => {
                 // Drain the burst and drop superseded batches: rapid
@@ -311,14 +653,23 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                 );
                 for cmd in burst {
                     match cmd {
-                        AnnotateCmd::Show { items: added, duration_ms, append, ink: trace } => {
-                            if !append { items.clear(); }
+                        AnnotateCmd::Show { items: added, duration_ms, append, ink: trace, ack } => {
+                            if !append { items.clear(); origins.clear(); }
+                            let id = next_ack_id;
+                            next_ack_id += 1;
+                            if let Some(tx) = ack {
+                                pending_acks.push(PendingAck { id, total: added.len(), tx });
+                            }
+                            origins.extend(std::iter::repeat_n(Some(id), added.len()));
                             items.extend(added);
                             // Appends accumulate: retain only the newest batchful
                             // so repeated appends cannot grow the overlay (and
-                            // every re-render) without bound.
+                            // every re-render) without bound. Origins drain in
+                            // lockstep so eviction is acked to the losing batch.
                             if items.len() > MAX_ANNOTATION_ITEMS {
-                                items.drain(..items.len() - MAX_ANNOTATION_ITEMS);
+                                let excess = items.len() - MAX_ANNOTATION_ITEMS;
+                                items.drain(..excess);
+                                origins.drain(..excess);
                             }
                             // Avoid repeatedly uploading a full virtual desktop to a layered window.
                             ink = trace;
@@ -330,7 +681,20 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
                             dirty = true;
                             raise_pending = true;
                         }
-                        AnnotateCmd::Clear => expires = Some(Instant::now()),
+                        AnnotateCmd::Clear { ack } => {
+                            // Clear the state now, not only via expiry:
+                            // an append later in this same burst used
+                            // to resurrect the cleared marks by
+                            // extending the still-populated item vec
+                            // under a fresh expiry.
+                            items.clear();
+                            origins.clear();
+                            ink.clear();
+                            expires = Some(Instant::now());
+                            if let Some(tx) = ack {
+                                pending_clears.push(tx);
+                            }
+                        }
                     }
                 }
             }
@@ -341,6 +705,7 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
         let alpha = expires.map_or(1., |end| (end.saturating_duration_since(now).as_secs_f32()/0.16).min(1.));
         if alpha <= 0. {
             items.clear();
+            origins.clear();
             expires = None;
             ink.clear();
             cached.clear();
@@ -348,7 +713,18 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             cached = annotation_frames(&items, &ink, now);
             if ink.last().is_some_and(|stroke| now >= stroke.end()) { ink.clear(); }
         }
-        while panels.len() < cached.len().min(MAX_ANNOTATION_PANELS) {
+        // Clusters the full item set needs, for ack honesty: the
+        // first ink frame may render only earlier marks (or none),
+        // so cached.len() alone would ack a traced batch as dropped
+        // or partial while its panels are still being allocated.
+        // Computed once per burst that carries acks, never per frame.
+        let expected_clusters = if pending_acks.is_empty() || items.is_empty() {
+            0
+        } else {
+            cluster_indices(&items, &layout_labels(&items, inter(true))).len()
+        };
+        let panel_target = cached.len().max(expected_clusters).min(MAX_ANNOTATION_PANELS);
+        while panels.len() < panel_target {
             match Panel::new("BUADiveScreenAnnotateClass", "BUADive Screen Annotations") {
                 Ok(panel) => panels.push(panel),
                 Err(_) => break,
@@ -376,6 +752,30 @@ fn run_annotate_loop(rx: mpsc::Receiver<AnnotateCmd>) -> Result<()> {
             for panel in panels.iter().take(shown) {
                 panel.raise();
             }
+        }
+        // Resolve this burst's acks now that presentation for the
+        // iteration is done. With ink running, allocated panels are
+        // the proof (frames reveal over the next iterations, dirty
+        // every frame); without ink, only actually-rendered cached
+        // clusters count, so a render failure acks Dropped/Partial.
+        if !pending_acks.is_empty() {
+            let shown_clusters = if ink.is_empty() {
+                shown.min(expected_clusters)
+            } else {
+                panels.len().min(expected_clusters)
+            };
+            for pending in pending_acks {
+                let retained = origins.iter().filter(|o| **o == Some(pending.id)).count();
+                let _ = pending.tx.send(annotate_ack_outcome(
+                    retained,
+                    pending.total,
+                    shown_clusters,
+                    expected_clusters,
+                ));
+            }
+        }
+        for tx in pending_clears {
+            let _ = tx.send(AnnotateAck::Cleared);
         }
     }
     Ok(())
@@ -1028,10 +1428,11 @@ mod tests {
             duration_ms: 1000,
             append,
             ink: Vec::new(),
+            ack: None,
         };
         let kinds = |cmds: Vec<AnnotateCmd>| {
             cmds.iter().map(|c| match c {
-                AnnotateCmd::Clear => "clear",
+                AnnotateCmd::Clear { .. } => "clear",
                 AnnotateCmd::Show { append: true, .. } => "append",
                 AnnotateCmd::Show { .. } => "show",
             }).collect::<Vec<_>>()
@@ -1045,8 +1446,131 @@ mod tests {
             ["show", "append", "append"]
         );
         // Clear supersedes queued shows; a show after it survives.
-        assert_eq!(kinds(coalesce_cmds(vec![show(false), AnnotateCmd::Clear])), ["clear"]);
-        assert_eq!(kinds(coalesce_cmds(vec![AnnotateCmd::Clear, show(true)])), ["clear", "append"]);
+        assert_eq!(kinds(coalesce_cmds(vec![show(false), AnnotateCmd::Clear { ack: None }])), ["clear"]);
+        assert_eq!(kinds(coalesce_cmds(vec![AnnotateCmd::Clear { ack: None }, show(true)])), ["clear", "append"]);
+    }
+
+    #[test]
+    fn coalesced_annotation_batches_ack_dropped_never_silently_vanish() {
+        let show = |append: bool| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            (AnnotateCmd::Show {
+                items: vec![AnnotationItem::Box {
+                    x: 0, y: 0, width: 10, height: 10, color: None, label: None, fill_alpha: None,
+                }],
+                duration_ms: 1000,
+                append,
+                ink: Vec::new(),
+                ack: Some(tx),
+            }, rx)
+        };
+        let (stale, stale_rx) = show(false);
+        let (stale_append, stale_append_rx) = show(true);
+        let (kept, kept_rx) = show(false);
+        let kept_cmds = coalesce_cmds(vec![stale, stale_append, kept]);
+        assert_eq!(kept_cmds.len(), 1);
+        // Superseded batches are told they were dropped, with their count.
+        assert!(matches!(
+            stale_rx.try_recv(),
+            Ok(AnnotateAck::Dropped { items: 1, .. })
+        ));
+        assert!(matches!(
+            stale_append_rx.try_recv(),
+            Ok(AnnotateAck::Dropped { items: 1, .. })
+        ));
+        // The surviving batch is not acked until the loop presents it.
+        assert!(kept_rx.try_recv().is_err());
+        // A clear superseded by a later reset still cleared prior marks:
+        // it acks Cleared, not Dropped.
+        let (tx, clear_rx) = mpsc::sync_channel(1);
+        let (later, _later_rx) = show(false);
+        let _ = coalesce_cmds(vec![AnnotateCmd::Clear { ack: Some(tx) }, later]);
+        assert_eq!(clear_rx.try_recv(), Ok(AnnotateAck::Cleared));
+    }
+
+    #[test]
+    fn annotate_ack_outcomes_are_honest_about_partial_and_missing_shows() {
+        // All retained, all clusters presented: Shown.
+        assert_eq!(
+            annotate_ack_outcome(3, 3, 2, 2),
+            AnnotateAck::Shown { items: 3, clusters: 2 }
+        );
+        // Append-cap eviction before present: Partial, never Shown.
+        assert_eq!(
+            annotate_ack_outcome(1, 3, 1, 1),
+            AnnotateAck::Partial {
+                retained_items: 1, total_items: 3, shown_clusters: 1, total_clusters: 1,
+            }
+        );
+        // Panel shortfall: Partial with the cluster shortfall named.
+        assert_eq!(
+            annotate_ack_outcome(3, 3, 1, 3),
+            AnnotateAck::Partial {
+                retained_items: 3, total_items: 3, shown_clusters: 1, total_clusters: 3,
+            }
+        );
+        // Nothing retained or nothing rendered: Dropped.
+        assert!(matches!(annotate_ack_outcome(0, 3, 1, 1), AnnotateAck::Dropped { items: 3, .. }));
+        assert!(matches!(annotate_ack_outcome(3, 3, 0, 0), AnnotateAck::Dropped { items: 3, .. }));
+        // Only a full Shown may be reported as a count by the caller.
+        assert_eq!(AnnotateAck::Shown { items: 3, clusters: 2 }.shown_count().unwrap(), 3);
+        assert!(AnnotateAck::Partial {
+            retained_items: 1, total_items: 3, shown_clusters: 1, total_clusters: 1,
+        }.shown_count().is_err());
+        assert!(AnnotateAck::Dropped { items: 3, reason: "superseded" }.shown_count().is_err());
+    }
+
+    #[test]
+    fn annotate_ack_wait_times_out_and_disconnects_honestly() {
+        let (_tx, rx) = mpsc::sync_channel::<AnnotateAck>(1);
+        let err = await_ack(&rx, Duration::from_millis(5)).unwrap_err().to_string();
+        assert!(err.contains("not confirmed"), "{err}");
+        let (tx, rx) = mpsc::sync_channel::<AnnotateAck>(1);
+        drop(tx);
+        let err = await_ack(&rx, Duration::from_millis(50)).unwrap_err().to_string();
+        assert!(err.contains("ended before"), "{err}");
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(AnnotateAck::Cleared).unwrap();
+        assert_eq!(await_ack(&rx, Duration::from_millis(50)).unwrap(), AnnotateAck::Cleared);
+    }
+
+    #[test]
+    fn degenerate_annotation_items_are_rejected_before_queueing() {
+        // A 1-point line and an empty label render nothing: queueing them
+        // and reporting "drew 1" was a false shown claim.
+        let line = vec![AnnotationItem::Line { points: vec![(10, 10)], color: None, width: None }];
+        assert!(show_screen_annotations(line, 1000, false).is_err());
+        let label = vec![AnnotationItem::Label {
+            x: 10, y: 10, text: "  ".into(), color: None,
+        }];
+        assert!(show_screen_annotations(label, 1000, false).is_err());
+        // Degenerate geometry renders as a different mark than asked
+        // (the renderer clamps width/radius to a 6px minimum and
+        // absolutises negative radii), then acks Shown: a zero-width
+        // box, a negative-radius circle, a zero-length arrow and an
+        // all-same-point line must be rejected, not silently redrawn
+        // as a 6px blob at the corner.
+        let degenerate = [
+            AnnotationItem::Box { x: 10, y: 10, width: 0, height: 40, color: None, label: None, fill_alpha: None },
+            AnnotationItem::Box { x: 10, y: 10, width: -80, height: 40, color: None, label: None, fill_alpha: None },
+            AnnotationItem::Box { x: 10, y: 10, width: 80, height: 0, color: None, label: None, fill_alpha: None },
+            AnnotationItem::Circle { cx: 50, cy: 50, rx: 0, ry: None, color: None, label: None },
+            AnnotationItem::Circle { cx: 50, cy: 50, rx: -30, ry: None, color: None, label: None },
+            AnnotationItem::Circle { cx: 50, cy: 50, rx: 30, ry: Some(0), color: None, label: None },
+            AnnotationItem::Arrow { from_x: 10, from_y: 10, to_x: 10, to_y: 10, color: None, label: None },
+            AnnotationItem::Line { points: vec![(10, 10), (10, 10), (10, 10)], color: None, width: None },
+        ];
+        for item in degenerate {
+            assert!(
+                validate_annotation_items(std::slice::from_ref(&item)).is_err(),
+                "degenerate item accepted: {item:?}"
+            );
+        }
+        // Ordinary marks still validate.
+        let ok = [AnnotationItem::Box {
+            x: 10, y: 10, width: 80, height: 40, color: None, label: None, fill_alpha: None,
+        }];
+        assert!(validate_annotation_items(&ok).is_ok());
     }
 
     #[test]
@@ -1151,5 +1675,53 @@ mod tests {
         // Batch caps are errors, not silent truncation.
         let many = vec![mark(0, 0); MAX_ANNOTATION_ITEMS + 1];
         assert!(show_screen_annotations(many, 1000, false).is_err());
+    }
+    #[test]
+    fn off_screen_annotations_are_rejected_not_acked_shown() {
+        // monitor_at returns the NEAREST monitor, so a mark entirely
+        // off every display rendered a panel nobody could see (its
+        // callout clamped onto the nearest screen, detached) and
+        // acked Shown. Entirely-off-screen items must be rejected
+        // before queueing; partially visible marks still draw.
+        let primary = |x: i32, _y: i32| {
+            if x < 0 { Some((-1920, 0, 0, 1080)) } else { Some((0, 0, 1920, 1080)) }
+        };
+        let bx = |x, y| AnnotationItem::Box {
+            x, y, width: 80, height: 40, color: None, label: None, fill_alpha: None,
+        };
+        assert!(validate_annotations_on_screen(&[bx(5000, 100)], primary).is_err());
+        assert!(validate_annotations_on_screen(&[bx(100, 5000)], primary).is_err());
+        assert!(validate_annotations_on_screen(&[bx(1920, 100)], primary).is_err(),
+            "starting exactly at the right edge shows nothing");
+        assert!(validate_annotations_on_screen(&[bx(1880, 100)], primary).is_ok(),
+            "partially visible still draws");
+        assert!(validate_annotations_on_screen(&[bx(-1900, 100)], primary).is_ok(),
+            "negative-coordinate monitor is on-screen");
+        assert!(validate_annotations_on_screen(&[bx(-5000, 100)], primary).is_err());
+        let label = AnnotationItem::Label { x: 5000, y: 100, text: "here".into(), color: None };
+        assert!(validate_annotations_on_screen(&[label], primary).is_err());
+        let line = AnnotationItem::Line {
+            points: vec![(5000, 100), (5100, 200)], color: None, width: None,
+        };
+        assert!(validate_annotations_on_screen(&[line], primary).is_err());
+        let crossing = AnnotationItem::Arrow {
+            from_x: -100, from_y: 100, to_x: 2000, to_y: 100, color: None, label: None,
+        };
+        assert!(validate_annotations_on_screen(&[crossing], primary).is_ok());
+        // No monitor answer (helper down): cannot prove off-screen,
+        // so never reject on a guess.
+        assert!(validate_annotations_on_screen(&[bx(5000, 100)], |_, _| None).is_ok());
+    }
+
+    #[test]
+    fn respawn_only_replaces_the_loop_that_died() {
+        // Two concurrent shows find the loop dead and both respawn:
+        // the second must reuse the first's fresh loop, not replace
+        // its slot — replacing orphaned the first loop, whose
+        // channel then closed and whose (possibly persistent) marks
+        // vanished right after acking Shown.
+        assert!(should_respawn(None, 7), "empty slot: spawn");
+        assert!(should_respawn(Some(7), 7), "slot still holds the dead loop");
+        assert!(!should_respawn(Some(8), 7), "another caller already respawned");
     }
 }

@@ -67,8 +67,10 @@ const ASSIGNMENT_KEYS: &[&str] = &[
     "accesskey",
     "signing_key",
     "signing-key",
+    "signingkey",
     "encryption_key",
     "encryption-key",
+    "encryptionkey",
     "authorization",
     "cookie",
     "credentials",
@@ -96,6 +98,11 @@ const KEY_PREFIXES: &[&str] = &[
     "nvapi-",
     "sk-ant-",
     "sk-proj-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "whsec_",
     "sk-",
     "github_pat_",
     "ghp_",
@@ -217,8 +224,12 @@ fn decoded_view(text: &str) -> (String, SpanMap) {
     }
     let json_escaped = text.contains("\\\"") || text.contains("\\u");
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut map: SpanMap = Vec::with_capacity(text.len());
+    // No input-length preallocation: the span map is 32 bytes per
+    // entry, so `with_capacity(text.len())` reserved ~32x the input
+    // up front for a huge trace blob. A small seed plus amortized
+    // growth keeps peak proportional to what is actually mapped.
+    let mut out = String::with_capacity(text.len().min(8192));
+    let mut map: SpanMap = Vec::with_capacity(text.len().min(8192));
     let push = |out: &mut String, map: &mut SpanMap, ch: char, orig: (usize, usize)| {
         let start = out.len();
         out.push(ch);
@@ -330,16 +341,95 @@ fn is_format_char(ch: char) -> bool {
 /// Map a decoded-view span back to original bytes. Removed format
 /// characters between mapped characters fall inside the span.
 fn original_span(map: &SpanMap, start: usize, end: usize) -> (usize, usize) {
+    // Entries are pushed in decoded order with contiguous decoded
+    // spans, so both lookups binary-search instead of scanning the
+    // whole map per redaction span (quadratic on a huge blob with
+    // many secrets: spans x chars).
     let orig_start = map
-        .iter()
-        .find(|(ds, de, _, _)| start >= *ds && start < *de)
+        .get(map.partition_point(|(ds, _, _, _)| *ds <= start).saturating_sub(1))
+        .filter(|(ds, de, _, _)| start >= *ds && start < *de)
         .map_or(start, |(_, _, os, _)| *os);
     let orig_end = map
-        .iter()
-        .rev()
-        .find(|(ds, de, _, _)| end > *ds && end <= *de)
+        .get(map.partition_point(|(ds, _, _, _)| *ds < end).saturating_sub(1))
+        .filter(|(ds, de, _, _)| end > *ds && end <= *de)
         .map_or(end, |(_, _, _, oe)| *oe);
     (orig_start, orig_end)
+}
+
+/// Single-pass trigger gate: does the (decoded) text carry any
+/// secret shape at all? One scan with first-byte dispatch, instead
+/// of a `contains` pass per assignment key / key prefix (~67 full
+/// scans of a huge blob, plus a lowercased copy) before the real
+/// matcher even starts. Needles mirror `ASSIGNMENT_KEYS`,
+/// `KEY_PREFIXES`, `bearer` and `://`; the unit test iterates those
+/// constants against this gate so the two cannot drift apart.
+fn has_redact_trigger(bytes: &[u8]) -> bool {
+    fn candidates(first: u8) -> &'static [&'static str] {
+        match first {
+            b':' => &["://"],
+            b'/' => &["//"],
+            b'-' => &["-----begin"],
+            b'a' => &[
+                "access_token", "access-token", "accesstoken",
+                "auth_token", "auth-token", "authtoken",
+                "api_key", "api-key", "apikey",
+                "access_key", "access-key", "accesskey",
+                "authorization", "akia", "aiza",
+            ],
+            b'b' => &["bearer"],
+            b'c' => &[
+                "client_secret", "client-secret", "clientsecret",
+                "cookie", "credentials", "credential",
+            ],
+            b'e' => &["encryption_key", "encryption-key", "encryptionkey"],
+            b'g' => &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "glpat-"],
+            b'h' => &["hf_"],
+            b'i' => &["id_token", "id-token", "idtoken"],
+            b'n' => &["nvapi-"],
+            b'p' => &[
+                "password", "passphrase", "passwd", "pwd",
+                "private_key", "private-key", "privatekey", "private key",
+            ],
+            b'r' => &["refresh_token", "refresh-token", "refreshtoken", "rk_live_", "rk_test_"],
+            b's' => &[
+                "session_token", "session-token", "sessiontoken",
+                "session_id", "session-id", "sessionid",
+                "secret_key", "secret-key", "secretkey",
+                "signing_key", "signing-key", "signingkey",
+                "secret", "sk-ant-", "sk-proj-", "sk_live_", "sk_test_", "sk-",
+            ],
+            b't' => &["token"],
+            b'w' => &["whsec_"],
+            b'x' => &["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"],
+            _ => &[],
+        }
+    }
+    bytes.iter().enumerate().any(|(i, b)| {
+        candidates(b.to_ascii_lowercase()).iter().any(|needle| {
+            bytes.len() - i >= needle.len()
+                && bytes[i..i + needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+        })
+    })
+}
+
+/// Spaces/tabs plus at most one line break: the whitespace an
+/// assignment separator may carry in pretty-printed JSON/YAML.
+/// One break only — a blank line means the label had no value and
+/// the next paragraph is prose, not a credential.
+fn skip_assignment_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'\r' {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'\n' {
+        i += 1;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+    }
+    i
 }
 
 /// Redact credential shapes from free text. Returns the input unchanged
@@ -348,34 +438,48 @@ pub fn redact_secrets(text: &str) -> String {
     // Matching runs on the decoded view when the text carries an
     // encoding marker; plain text scans as itself. Spans found in
     // the view map back to original bytes before applying.
-    let needs_decoded = text.contains(['\\', '%'])
-        || text.chars().any(|ch| {
-            is_format_char(ch)
-                || matches!(ch, '\u{0370}'..='\u{03ff}' | '\u{0400}'..='\u{04ff}' | '\u{3000}' | '\u{ff01}'..='\u{ff5e}')
-        });
-    let (scan, span_map) = if needs_decoded {
+    // One pass decides whether a decoded view is needed at all.
+    let needs_decoded = text.chars().any(|ch| {
+        matches!(ch, '\\' | '%')
+            || is_format_char(ch)
+            || matches!(ch, '\u{0370}'..='\u{03ff}' | '\u{0400}'..='\u{04ff}' | '\u{3000}' | '\u{ff01}'..='\u{ff5e}')
+    });
+    // Plain text scans borrowed: copying a huge blob just to look
+    // for a trigger (then copying it again lowercased) was the
+    // common-case cost. The lowercased copy is only built once the
+    // single-pass trigger says the full matcher will run.
+    let (scan, span_map): (std::borrow::Cow<'_, str>, Option<SpanMap>) = if needs_decoded {
         let (scan, map) = decoded_view(text);
-        (scan, Some(map))
+        (std::borrow::Cow::Owned(scan), Some(map))
     } else {
-        (text.to_string(), None)
+        (std::borrow::Cow::Borrowed(text), None)
     };
-    // Cheap trigger scan first: most goals/summaries carry no secret
-    // shape at all and must not pay for the full pass.
-    let lower = scan.to_ascii_lowercase();
-    let triggered = lower.contains("://")
-        || lower.contains("bearer")
-        || ASSIGNMENT_KEYS.iter().any(|k| lower.contains(k))
-        || KEY_PREFIXES.iter().any(|p| lower.contains(p));
-    if !triggered {
+    if !has_redact_trigger(scan.as_bytes()) {
         return text.to_string();
     }
+    let lower = scan.to_ascii_lowercase();
     let bytes = scan.as_bytes();
     let mut spans: Vec<(usize, usize)> = Vec::new();
 
-    // URL userinfo: scheme://userinfo@host — scrub the whole userinfo.
+    // URL userinfo: scheme://userinfo@host — scrub the whole
+    // userinfo. A protocol-relative //userinfo@host carries the
+    // same credential; it counts only where an authority can start
+    // (after whitespace/quote/'='/':' etc.), never mid-path, where
+    // a //segment@ is path text, not an authority.
     let mut search = 0;
-    while let Some(rel) = lower[search..].find("://") {
-        let authority_start = search + rel + 3;
+    while let Some(rel) = lower[search..].find("//") {
+        let slashes = search + rel;
+        let authority_start = slashes + 2;
+        let starts_authority = slashes == 0
+            || matches!(
+                bytes[slashes - 1],
+                b':' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'(' | b'<' | b'='
+                    | b'[' | b'{' | b'`'
+            );
+        if !starts_authority {
+            search = authority_start;
+            continue;
+        }
         let authority_end = lower[authority_start..]
             .find(['/', '?', '#', ' ', '\t', '\n', '"', '\'', '<', '>'])
             .map_or(lower.len(), |i| authority_start + i);
@@ -385,6 +489,64 @@ pub fn redact_secrets(text: &str) -> String {
             }
         }
         search = authority_end.max(authority_start);
+        if search >= lower.len() {
+            break;
+        }
+    }
+
+    // PEM private-key blocks: the base64 body IS the credential,
+    // and no assignment label names it ("PRIVATE KEY" with a space
+    // matched no assignment key). Span the whole block; a truncated
+    // block spans its contiguous base64 lines.
+    let mut search = 0;
+    while let Some(rel) = lower[search..].find("-----begin ") {
+        let start = search + rel;
+        let line_end = lower[start..]
+            .find('\n')
+            .map_or(lower.len(), |i| start + i);
+        if !lower[start..line_end].contains("private key") {
+            search = line_end.max(start + 1);
+            continue;
+        }
+        let end = match lower[line_end..].find("-----end ") {
+            Some(end_rel) => {
+                let end_start = line_end + end_rel;
+                let end_line = lower[end_start..]
+                    .find('\n')
+                    .map_or(lower.len(), |i| end_start + i);
+                // Any END line closes the block: a mismatched
+                // label does not make the body between safe.
+                end_line
+            }
+            None => {
+                // Truncated: consume contiguous base64-looking lines.
+                // Walk split_inclusive chunks so CRLF terminators
+                // count their real bytes: `lines()` strips the
+                // `\r`, and advancing `1 + line.len()` per line
+                // under-counted the span by one byte per CRLF line,
+                // leaking the body's final bytes past the span.
+                let mut end = line_end;
+                // First body line starts just past the header's
+                // newline (the skipped first chunk).
+                let mut cursor = line_end + 1;
+                for chunk in lower[line_end..].split_inclusive('\n').skip(1) {
+                    let content = chunk.trim_end_matches(['\r', '\n']);
+                    let t = content.trim();
+                    if t.len() >= 8
+                        && t.bytes().all(|b| b.is_ascii_alphanumeric()
+                            || matches!(b, b'+' | b'/' | b'='))
+                    {
+                        end = cursor + content.len();
+                        cursor += chunk.len();
+                    } else {
+                        break;
+                    }
+                }
+                end
+            }
+        };
+        spans.push((start, end.max(line_end)));
+        search = end.max(line_end).max(start + 1);
         if search >= lower.len() {
             break;
         }
@@ -427,19 +589,23 @@ pub fn redact_secrets(text: &str) -> String {
             let key_start = search + rel;
             let after_key = key_start + key.len();
             search = after_key;
-            // Word boundary before (so "monkey" never matches "key"
-            // shapes and "tokenizer" never matches "token").
-            if key_start > 0 && is_word_byte(bytes[key_start - 1]) {
+            // Boundary before: a letter/digit glued to the name is
+            // another word ("xtoken"), but `_`/`-` make a compound
+            // credential name (my_token, db_password,
+            // aws_secret_access_key) — treating `_` as a word byte
+            // leaked every compound spelling. The separator must
+            // still follow the name itself, so token_count and
+            // password_hint stay readable.
+            if key_start > 0 && bytes[key_start - 1].is_ascii_alphanumeric() {
                 continue;
             }
-            // Optional closing quote, spaces, then `=` or `:`.
+            // Optional closing quote, spaces (pretty-printed JSON
+            // may break the line here), then `=` or `:`.
             let mut i = after_key;
             if i < bytes.len() && is_quote_byte(bytes[i]) {
                 i += 1;
             }
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-                i += 1;
-            }
+            i = skip_assignment_ws(bytes, i);
             if i >= bytes.len() || !matches!(bytes[i], b'=' | b':') {
                 continue;
             }
@@ -451,9 +617,10 @@ pub fn redact_secrets(text: &str) -> String {
                 i += 1;
             }
             i += 1;
-            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
-                i += 1;
-            }
+            // Pretty JSON / YAML put the value on the next line
+            // after the separator; stopping at the newline read as
+            // an empty value and leaked it whole.
+            i = skip_assignment_ws(bytes, i);
             if i >= bytes.len() {
                 continue;
             }
@@ -515,7 +682,7 @@ pub fn redact_secrets(text: &str) -> String {
             .collect();
     }
     spans.sort_unstable();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len().min(8192));
     let mut cursor = 0;
     for (start, end) in spans {
         if end <= cursor {
@@ -756,5 +923,170 @@ mod tests {
         assert_eq!(clean["nested"]["name"], "Login");
         assert!(clean["text"].as_str().unwrap().contains("chars"));
         assert!(clean["url"].as_str().unwrap().contains("example.com"));
+    }
+
+    #[test]
+    fn single_pass_trigger_matches_every_needle_shape() {
+        // The trigger gate decides whether the full matcher runs at
+        // all: a needle it misses is a secret it leaks, and a needle
+        // it invents only costs time. Every assignment key, key
+        // prefix, bearer and URL shape must trip it, case aside,
+        // including at the very end of the input.
+        for key in ASSIGNMENT_KEYS {
+            assert!(has_redact_trigger(format!("x {key}=v").as_bytes()), "{key}");
+            assert!(
+                has_redact_trigger(format!("x {}=v", key.to_ascii_uppercase()).as_bytes()),
+                "{key} uppercase"
+            );
+        }
+        for prefix in KEY_PREFIXES {
+            assert!(has_redact_trigger(format!("x {prefix}12345678").as_bytes()), "{prefix}");
+        }
+        assert!(has_redact_trigger(b"Authorization: Bearer abcdef"));
+        assert!(has_redact_trigger(b"open https://example.com/x"));
+        // Near misses and plain prose stay on the cheap path.
+        for plain in [
+            &b"open notepad and type hello world"[..],
+            b"the tokenizer is fast and the monkey sees",
+            b"a bearer of news, pass the word along",
+            b"access_toke refresh_tok api_ke sk",
+            b"",
+            b"a",
+        ] {
+            // "bearer"/"token" substrings DO trip the gate (the full
+            // matcher then clears them); only truly needle-free text
+            // must not.
+            let lower = String::from_utf8_lossy(plain).to_ascii_lowercase();
+            let naive = lower.contains("//")
+                || lower.contains("-----begin")
+                || lower.contains("private key")
+                || lower.contains("bearer")
+                || ASSIGNMENT_KEYS.iter().any(|k| lower.contains(k))
+                || KEY_PREFIXES.iter().any(|p| lower.contains(p));
+            assert_eq!(has_redact_trigger(plain), naive, "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn span_map_lookup_is_exact_at_boundaries() {
+        // Decoded chars with original spans, including a removed
+        // format char (original gap) and a 3-byte percent escape.
+        let map: SpanMap = vec![
+            (0, 1, 0, 1),
+            (1, 2, 4, 5),   // gap: original bytes 1..4 removed
+            (2, 3, 5, 8),   // percent escape
+            (3, 6, 8, 11),  // multi-byte decoded char
+            (6, 7, 11, 12),
+        ];
+        assert_eq!(original_span(&map, 0, 1), (0, 1));
+        assert_eq!(original_span(&map, 0, 7), (0, 12));
+        assert_eq!(original_span(&map, 1, 3), (4, 8));
+        assert_eq!(original_span(&map, 2, 6), (5, 11));
+        assert_eq!(original_span(&map, 6, 7), (11, 12));
+        assert_eq!(original_span(&map, 3, 4), (8, 11));
+    }
+
+    #[test]
+    fn huge_inputs_redact_the_tail_without_touching_the_body() {
+        // A secret at the end of a huge trace/log blob: the trigger,
+        // decoded view and span map must stay linear-ish and exact,
+        // not quadratic in the blob or the span count.
+        let filler = "lorem ipsum dolor sit amet ".repeat(40_000); // ~1MB
+        let plain = format!("{filler} password=tail-secret-plain done");
+        let clean = redact_secrets(&plain);
+        assert!(!clean.contains("tail-secret-plain"), "tail secret leaked");
+        assert!(clean.starts_with(&filler[..4096]), "body rewritten");
+        assert!(clean.ends_with(" done"), "{clean:.80}");
+
+        // Encoded secret at the tail forces the decoded view + span
+        // map over the whole blob.
+        let encoded = format!("{filler} api%5Fkey=tail-secret-encoded&v=keep");
+        let clean = redact_secrets(&encoded);
+        assert!(!clean.contains("tail-secret-encoded"), "encoded tail secret leaked");
+        assert!(clean.contains("v=keep"), "neighbour lost");
+
+        // Many secrets spread through the blob: every span maps back.
+        let mut many = String::new();
+        for i in 0..2_000 {
+            many.push_str(&format!("step {i} token=secret-{i} ok; "));
+        }
+        let clean = redact_secrets(&many);
+        assert!(!clean.contains("secret-1999"), "last of many leaked");
+        assert!(!clean.contains("secret-0 "), "first of many leaked");
+        assert!(clean.contains("step 1999"), "prose lost");
+
+        // Needle-free huge text passes through byte-identical.
+        assert_eq!(redact_secrets(&filler), filler);
+    }
+
+    #[test]
+    fn compound_names_pretty_json_and_bare_authority_are_scrubbed() {
+        // Wave9 round2 adversarial: the word-boundary rule treated
+        // `_` as a word byte, so compound credential names
+        // (my_token, db_password, aws_secret_access_key) leaked;
+        // pretty-printed JSON puts the value on the next line after
+        // the separator; a protocol-relative URL carries the same
+        // userinfo as a schemed one; and a PEM block's base64 body
+        // is the credential itself.
+        for (raw, secret) in [
+            ("my_token=compound-secret-1 ok", "compound-secret-1"),
+            ("db_password: compound-secret-2 ok", "compound-secret-2"),
+            ("aws_secret_access_key=compound-secret-3 ok", "compound-secret-3"),
+            ("{\n  \"token\":\n    \"pretty-secret-4\"\n}", "pretty-secret-4"),
+            ("password:\n  yaml-secret-5\nnext: line", "yaml-secret-5"),
+            ("open //user:proto-secret-6@example.com/x", "proto-secret-6"),
+            (
+                "-----BEGIN PRIVATE KEY-----\nMIIBpem-secret-7-body\n-----END PRIVATE KEY-----",
+                "pem-secret-7",
+            ),
+        ] {
+            let clean = redact_secrets(raw);
+            assert!(!clean.contains(secret), "{raw} -> {clean}");
+            assert!(clean.contains(REDACTED), "{raw} -> {clean}");
+        }
+        // Compound non-credentials and prose stay readable: the
+        // separator must still follow the credential name itself.
+        assert_eq!(redact_secrets("token_count=5 and password_hint=blue"),
+            "token_count=5 and password_hint=blue");
+        assert_eq!(redact_secrets("the tokenizer: fast"), "the tokenizer: fast");
+        assert_eq!(redact_secrets("open //cdn.example.com/lib.js"),
+            "open //cdn.example.com/lib.js");
+    }
+
+    #[test]
+    fn truncated_pem_with_crlf_lines_is_fully_scrubbed() {
+        // Windows line endings: the truncated-block span must
+        // cover every base64 line whole, or the tail of the last
+        // line survives outside the span.
+        // Each CRLF line the span under-counts by one byte, so a
+        // multi-line body leaks its final bytes outside the span.
+        let mut raw = String::from("-----BEGIN PRIVATE KEY-----\r\n");
+        for _ in 0..7 {
+            raw.push_str("MIIBpemcrlfsecretlineone\r\n");
+        }
+        raw.push_str("MIIpemcrlfsecretTAILMARK\r\n");
+        let clean = redact_secrets(&raw);
+        assert!(!clean.contains("pemcrlfsecret"), "{clean}");
+        assert_eq!(clean.trim(), REDACTED, "body tail leaked: {clean:?}");
+    }
+
+    #[test]
+    fn camel_case_key_names_and_underscore_key_prefixes_are_scrubbed() {
+        // Wave9 final: the trigger gate knew `encryptionkey` /
+        // `signingkey` but the assignment list did not, so the
+        // camelCase spellings (`encryptionKey=`, `signingKey=`)
+        // leaked whole; Stripe-shaped keys spell the prefix with an
+        // underscore (`sk_live_`), which `sk-` never matched.
+        for (raw, secret) in [
+            ("encryptionKey=enc-secret-1 ok", "enc-secret-1"),
+            ("signingKey: sign-secret-2 ok", "sign-secret-2"),
+            ("use sk_live_51Hstripe-secret-3 please", "sk_live_51Hstripe-secret-3"),
+            ("use rk_live_51Hstripe-secret-4 please", "rk_live_51Hstripe-secret-4"),
+            ("use whsec_webhook-secret-5 please", "whsec_webhook-secret-5"),
+        ] {
+            let clean = redact_secrets(raw);
+            assert!(!clean.contains(secret), "{raw} -> {clean}");
+            assert!(clean.contains(REDACTED), "{raw} -> {clean}");
+        }
     }
 }
