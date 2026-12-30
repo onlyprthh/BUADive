@@ -64,7 +64,6 @@ pub struct SteerEvent {
     /// (target replacement, cancellation, or reversal). Simple additive extensions retain it.
     #[serde(default)]
     pub intent_generation: u64,
-    #[cfg(target_os = "linux")]
     /// Queue boundary for Stop, independent of plan revisions within a task.
     #[serde(skip)]
     pub queued_epoch: Option<u64>,
@@ -109,7 +108,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoicePartial,
@@ -136,7 +134,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::VoiceFinal,
@@ -166,7 +163,6 @@ impl SteerEvent {
             utterance: None,
             revision,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: false,
             source: SteerSource::VoiceFinal,
@@ -193,7 +189,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextPartial,
@@ -220,7 +215,6 @@ impl SteerEvent {
             utterance: None,
             revision: 1,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::TextFinal,
@@ -247,7 +241,6 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::DomChange,
@@ -274,7 +267,6 @@ impl SteerEvent {
             utterance: None,
             revision: 0,
             intent_generation: 0,
-            #[cfg(target_os = "linux")]
             queued_epoch: None,
             text_changed: true,
             source: SteerSource::SystemRecovery,
@@ -397,11 +389,56 @@ impl SteerEvent {
     }
 
     pub fn extends(&self, earlier: &Self) -> bool {
-        !earlier.is_final && self.utterance.is_some()
-            && self.utterance == earlier.utterance && self.session == earlier.session
-            && self.word_count > earlier.word_count
-            && earlier.text.split_whitespace().zip(self.text.split_whitespace())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        if earlier.is_final
+            || self.utterance.is_none()
+            || self.utterance != earlier.utterance
+            || self.session != earlier.session
+        {
+            return false;
+        }
+        // Compare the texts themselves, not the caller-supplied word_count
+        // fields, and ignore edge punctuation/case ASR partials gain and lose
+        // as they grow ("YouTube kholo," -> "youtube kholo aur …",
+        // "यूट्यूब खोलो।" -> "यूट्यूब खोलो और …"): neither may turn an
+        // extension into a correction that restarts the work.
+        fn kept(c: char) -> bool {
+            c.is_alphanumeric()
+                || (matches!(c, '\u{0900}'..='\u{097F}')
+                    && !matches!(c, '\u{0964}' | '\u{0965}'))
+        }
+        fn tokens(text: &str) -> Vec<&str> {
+            text.split_whitespace()
+                .filter(|word| word.chars().any(kept))
+                .collect()
+        }
+        fn token_eq(a: &str, b: &str) -> bool {
+            // Only edge punctuation is ASR noise ("kholo," -> "kholo").
+            // Internal punctuation is meaning: stripping it everywhere
+            // would call a correction an extension ("volume 3.5" ->
+            // "volume 35 …", "don't" -> "dont …").
+            let mut a = a
+                .trim_matches(|c| !kept(c))
+                .chars()
+                .flat_map(char::to_lowercase);
+            let mut b = b
+                .trim_matches(|c| !kept(c))
+                .chars()
+                .flat_map(char::to_lowercase);
+            loop {
+                match (a.next(), b.next()) {
+                    (None, None) => return true,
+                    (Some(x), Some(y)) if x == y => {}
+                    _ => return false,
+                }
+            }
+        }
+        let earlier_tokens = tokens(&earlier.text);
+        let tokens = tokens(&self.text);
+        // A punctuation-only partial has no tokens and would vacuously
+        // prefix-match anything; it extends nothing.
+        !earlier_tokens.is_empty()
+            && tokens.len() > earlier_tokens.len()
+            && earlier_tokens.iter().zip(&tokens).all(|(a, b)| token_eq(a, b))
     }
 
     pub fn is_user_intent(&self) -> bool {
@@ -425,11 +462,8 @@ pub struct SteeringHub {
     intent_generation: Arc<AtomicU64>,
     cancel_notify: Arc<Notify>,
     paused_flag: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
     task_active: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
     short_pause: Option<fn(&str) -> bool>,
-    #[cfg(target_os = "linux")]
     early_navigation: Option<fn(&str) -> bool>,
 }
 
@@ -451,11 +485,8 @@ impl SteeringHub {
             intent_generation: Arc::new(AtomicU64::new(0)),
             cancel_notify: Arc::new(Notify::new()),
             paused_flag: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "linux")]
             task_active: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "linux")]
             short_pause: None,
-            #[cfg(target_os = "linux")]
             early_navigation: None,
         }
     }
@@ -465,7 +496,6 @@ impl SteeringHub {
     }
 
     pub fn send(&self, event: SteerEvent) {
-        #[cfg(target_os = "linux")]
         let event = {
             let mut event = event;
             event.queued_epoch.get_or_insert_with(|| self.cancel_epoch());
@@ -484,17 +514,14 @@ impl SteeringHub {
         commands.iter().all(|command| self.app_tx.send(*command).is_ok())
     }
 
-    #[cfg(target_os = "linux")]
     pub fn set_task_active(&self, active: bool) {
         self.task_active.store(active, Ordering::Release);
     }
 
-    #[cfg(target_os = "linux")]
     pub fn task_active(&self) -> bool {
         self.task_active.load(Ordering::Acquire) && !self.is_cancelled()
     }
 
-    #[cfg(target_os = "linux")]
     /// Let the voice worker consult the same parser as the desktop controller,
     /// without depending on the agent crate or executing an action.
     pub fn with_short_pause(mut self, eligible: fn(&str) -> bool) -> Self {
@@ -502,20 +529,17 @@ impl SteeringHub {
         self
     }
 
-    #[cfg(target_os = "linux")]
     pub fn accepts_short_pause(&self, text: &str) -> bool {
         self.short_pause.is_some_and(|eligible| eligible(text))
     }
 
     /// A short pause still finalizes speech. Acting before a pause requires a
     /// stricter allowlist, shared with the agent's deterministic parser.
-    #[cfg(target_os = "linux")]
     pub fn with_early_navigation(mut self, eligible: fn(&str) -> bool) -> Self {
         self.early_navigation = Some(eligible);
         self
     }
 
-    #[cfg(target_os = "linux")]
     pub fn accepts_early_navigation(&self, text: &str) -> bool {
         self.early_navigation.is_some_and(|eligible| eligible(text))
     }
@@ -551,6 +575,24 @@ impl SteeringHub {
         self.send(wake);
     }
 
+    /// Idempotent cancel for level-triggered sources (held Esc, quit watcher):
+    /// only the first call bumps epochs and broadcasts; repeats are no-ops, so a
+    /// held key cannot spam Stop events or invalidate newer speech epochs.
+    /// Returns true when this call performed the cancel.
+    pub fn request_cancel_once(&self) -> bool {
+        if self.cancel_flag.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
+        self.intent_generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+        let mut wake = SteerEvent::dom_change("");
+        wake.source = SteerSource::SystemRecovery;
+        wake.signal = SteerSignal::Stop;
+        self.send(wake);
+        true
+    }
+
     /// Resolves immediately if already cancelled, or the instant `request_cancel()` is called.
     pub async fn cancelled(&self) {
         loop {
@@ -558,6 +600,11 @@ impl SteeringHub {
                 return;
             }
             let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            // Register before re-checking: an unregistered waiter
+            // misses a cancel landing between the check and its
+            // first poll, and then hangs until the next Stop.
+            let _ = notified.as_mut().enable();
             if self.is_cancelled() {
                 return;
             }
@@ -609,6 +656,20 @@ fn stop_wakes_waiters_and_invalidates_older_speech() {
 
 
 #[test]
+fn cancel_once_is_idempotent_until_reset() {
+    let hub = SteeringHub::new();
+    let mut rx = hub.subscribe();
+    assert!(hub.request_cancel_once());
+    let epoch = hub.cancel_epoch();
+    assert!(!hub.request_cancel_once(), "held Esc / quit watcher repeats must not re-cancel");
+    assert_eq!(hub.cancel_epoch(), epoch);
+    assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
+    assert!(rx.try_recv().is_err(), "exactly one Stop broadcast");
+    hub.reset_for_run();
+    assert!(hub.request_cancel_once(), "a new run can be cancelled again");
+}
+
+#[test]
 fn continuations_exclude_corrections_and_fresh_utterances() {
     let first = SteerEvent::voice_partial("Open YouTube and", "Open YouTube and", 3)
         .in_session(1).in_utterance(2);
@@ -617,6 +678,46 @@ fn continuations_exclude_corrections_and_fresh_utterances() {
     assert!(!more.in_utterance(3).extends(&first));
     assert!(!SteerEvent::voice_final("Open Spotify and search", 4)
         .in_session(1).in_utterance(2).extends(&first));
+}
+
+#[test]
+fn continuations_ignore_punctuation_and_stale_word_counts() {
+    // ASR partials gain/lose punctuation as they grow, and the word_count
+    // field is caller-supplied: neither may turn an extension into a
+    // correction that restarts the work.
+    let first = SteerEvent::voice_partial("YouTube kholo,", "YouTube kholo,", 99)
+        .in_session(1).in_utterance(2);
+    let more = SteerEvent::voice_final("youtube kholo aur search karo", 1)
+        .in_session(1).in_utterance(2);
+    assert!(more.extends(&first));
+    assert!(!SteerEvent::voice_final("youtube band karo aur", 4)
+        .in_session(1).in_utterance(2).extends(&first));
+    let first = SteerEvent::voice_partial("यूट्यूब खोलो।", "यूट्यूब खोलो।", 2)
+        .in_session(1).in_utterance(3);
+    let more = SteerEvent::voice_final("यूट्यूब खोलो और गाना चलाओ", 5)
+        .in_session(1).in_utterance(3);
+    assert!(more.extends(&first));
+    // Internal punctuation is meaning, not ASR noise: a corrected
+    // number/word is a correction, not a continuation.
+    let first = SteerEvent::voice_partial("volume 3.5", "volume 3.5", 2)
+        .in_session(1).in_utterance(4);
+    assert!(!SteerEvent::voice_final("volume 35 karo", 3)
+        .in_session(1).in_utterance(4).extends(&first));
+    assert!(SteerEvent::voice_final("volume 3.5 karo", 3)
+        .in_session(1).in_utterance(4).extends(&first));
+}
+
+#[test]
+fn punctuation_only_partial_is_not_a_prefix_of_everything() {
+    // A partial with no kept tokens ("...", ",") vacuously prefix-matches
+    // any later text; calling that an extension would let a correction
+    // ride the continuation path instead of restarting the work.
+    let first = SteerEvent::voice_partial("...", "...", 1).in_session(1).in_utterance(2);
+    assert!(!SteerEvent::voice_final("delete everything now", 3)
+        .in_session(1).in_utterance(2).extends(&first));
+    let first = SteerEvent::voice_partial("open ...", "open ...", 2).in_session(1).in_utterance(3);
+    assert!(SteerEvent::voice_final("open youtube and search", 4)
+        .in_session(1).in_utterance(3).extends(&first));
 }
 
 #[test]
@@ -662,7 +763,6 @@ fn intent_generation_advances_on_cancel_and_utterance_end_preserves_unchanged_fl
     assert_eq!(end.last_voiced_ms, Some(1450));
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn stop_invalidates_queued_commands_even_after_reset() {
     let hub = SteeringHub::new();
@@ -673,5 +773,45 @@ fn stop_invalidates_queued_commands_even_after_reset() {
     assert_ne!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
     assert_eq!(rx.try_recv().unwrap().signal, SteerSignal::Stop);
     hub.send(SteerEvent::text_final("new command", 2));
+    assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
+}
+
+#[test]
+fn hub_signals_have_safe_defaults_and_are_shared_across_clones() {
+    // Safe defaults on every platform: no task, no allowlist, no epoch.
+    let hub = SteeringHub::new();
+    assert!(!hub.task_active());
+    assert!(!hub.accepts_short_pause("scroll down"));
+    assert!(!hub.accepts_early_navigation("open youtube"));
+    assert_eq!(SteerEvent::voice_final("open files", 2).queued_epoch, None);
+
+    // The app wires allowlists on the voice clone while the agent sets
+    // task activity on its own clone; both must see the same signals.
+    let voice = hub
+        .clone()
+        .with_short_pause(|text| text == "scroll down")
+        .with_early_navigation(|text| text == "open youtube");
+    assert!(voice.accepts_short_pause("scroll down"));
+    assert!(!voice.accepts_short_pause("type hello"));
+    assert!(voice.accepts_early_navigation("open youtube"));
+    assert!(!voice.accepts_early_navigation("open example.com"));
+
+    hub.set_task_active(true);
+    assert!(voice.task_active(), "agent-side set must reach the voice clone");
+    hub.request_cancel();
+    assert!(!voice.task_active(), "a cancelled run no longer counts as active");
+    hub.set_task_active(false);
+    hub.reset_for_run();
+    assert!(!voice.task_active());
+
+    // send() stamps the current epoch only when the producer left it
+    // unset; a producer-stamped epoch (speech onset) is preserved so a
+    // Stop queued behind it can still invalidate the event.
+    let mut rx = hub.subscribe();
+    let mut stamped = SteerEvent::voice_final("open files", 2);
+    stamped.queued_epoch = Some(999);
+    hub.send(stamped);
+    assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(999));
+    hub.send(SteerEvent::voice_final("open mail", 2));
     assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
 }

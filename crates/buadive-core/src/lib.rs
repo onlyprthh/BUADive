@@ -1,10 +1,12 @@
 pub mod app_command;
 pub mod app_notes;
 pub mod config;
+pub mod hindi;
 pub mod indonesian;
 pub mod memory;
 pub mod network;
 pub mod paths;
+pub mod redact;
 pub mod arabic;
 pub mod romanian;
 pub mod russian;
@@ -18,6 +20,7 @@ pub use config::{
     AppConfig, ByokConfig, Dive4ExperimentsConfig, HotkeyConfig, NotchMode, ProviderKind,
     ReasoningEffort, SpeechModel, VoiceConfig, VoiceFeedbackMode,
 };
+pub use redact::{redact_secrets, redact_tool_args};
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,
@@ -32,10 +35,11 @@ pub use trace::{
 
 pub use uuid::Uuid;
 
-/// The English phrase the local matchers know for a Russian, Arabic, Indonesian or Romanian one.
+/// The English phrase the local matchers know for a Russian, Arabic, Hindi, Indonesian or Romanian one.
 pub fn to_english(raw: &str) -> Option<String> {
     russian::interpret(raw)
         .or_else(|| arabic::interpret(raw))
+        .or_else(|| hindi::interpret(raw))
         .or_else(|| indonesian::command(raw).map(Into::into))
         .or_else(|| romanian::interpret(raw))
 }

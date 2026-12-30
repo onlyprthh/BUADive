@@ -1,5 +1,6 @@
 //! Per-user folders. Windows uses its environment variables, macOS uses `~/Library`.
-use std::path::PathBuf;
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 
 /// Named in the instructions sent to models.
 pub const OS: &str = if cfg!(windows) {
@@ -76,3 +77,73 @@ fn settings_live_in_application_support_not_temp() {
         Some(home.join("Library/Application Support"))
     );
 }
+
+/// Write via a same-directory temp file + rename, so readers and crashes
+/// only ever see the old or the new contents. Callers hold API keys or private memory,
+/// so the temp file is owner-only on Unix from creation (no window where
+/// a renamed file is world-readable).
+pub(crate) fn write_atomic(path: &Path, body: &[u8]) -> Result<()> {
+    use std::io::Write;
+    // A symlinked config (dotfiles-style) must be written through, not
+    // replaced: rename-over would silently detach the link and leave
+    // the real file stale. A broken link is refused, never replaced.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let target = std::fs::canonicalize(path).with_context(|| {
+            format!("{} is a broken symlink; refusing to replace it", path.display())
+        })?;
+        return write_atomic(&target, body);
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = parent.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let name = path.file_name().map_or_else(
+        || "file".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let mut last_err = None;
+    for _ in 0..16 {
+        let tmp = dir.join(format!(
+            ".{name}.tmp-{}-{}",
+            std::process::id(),
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&tmp) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let written = file
+            .write_all(body)
+            .and_then(|()| file.sync_all())
+            .map_err(anyhow::Error::from);
+        drop(file);
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => {
+                #[cfg(unix)]
+                if let Ok(dir_file) = std::fs::File::open(&dir) {
+                    let _ = dir_file.sync_all();
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("could not create a temp file in {}", dir.display())))
+}
+
