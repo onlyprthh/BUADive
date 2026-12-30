@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, GetAsyncKeyState, RegisterHotKey, SetFocus, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS,
-    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_SPACE,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LBUTTON, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA,
     WDA_NONE, WM_APP, WM_CHAR, WM_DESTROY, WM_DISPLAYCHANGE, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_RBUTTONUP,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -128,6 +128,33 @@ fn check_pointer(hwnd: HWND) {
     let changed = state_slot().lock().as_mut().is_some_and(|st| update_display(st, &display));
     if changed {
         render_and_present(hwnd);
+    }
+}
+
+/// During a drag the clamp bounds must be the display under the
+/// cursor, not the one the notch was anchored on: with frozen bounds
+/// the panel pins at the first display's edge and can never be
+/// dragged to another monitor (and keeps the wrong DPI scale).
+/// Resolving a monitor is only paid when the cursor actually leaves
+/// the cached display.
+fn follow_cursor_display(cursor: (i32, i32)) {
+    if buadive_cursor::input::is_synthetic_pointer_active() {
+        return;
+    }
+    if DISPLAY.get().is_some_and(|b| bounds_contain(b, cursor)) {
+        return;
+    }
+    // Only a drag (or a press that may become one) follows the
+    // cursor across displays. This runs on every WM_MOUSEMOVE,
+    // including captured Stop/right presses: following then would
+    // switch DISPLAY/scale under an anchored panel and the next
+    // present would clamp it onto the wrong display.
+    if !notch_drag_pending() {
+        return;
+    }
+    let display = buadive_cursor::MonitorBinding::from_physical_point(cursor.0, cursor.1);
+    if let Some(st) = state_slot().lock().as_mut() {
+        update_display(st, &display);
     }
 }
 
@@ -277,6 +304,7 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
         let _ = AppendMenuW(menu, MF_STRING, TrayCommand::Quit.id(), w!("Quit BUA Dive"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+        let previous = GetForegroundWindow();
         // Windows only dismisses a tray menu on an outside click if its owner is in the foreground.
         let _ = SetForegroundWindow(hwnd);
         let picked = TrackPopupMenu(
@@ -290,7 +318,16 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
         );
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
-        TrayCommand::from_id(picked.0 as usize)
+        let command = TrayCommand::from_id(picked.0 as usize);
+        // Give focus back to the app underneath (ResetPos / dismissal
+        // must not strand typing on the notch pill).
+        if command.is_none_or(|c| c.restores_focus())
+            && !previous.0.is_null()
+            && previous != hwnd
+        {
+            let _ = SetForegroundWindow(previous);
+        }
+        command
     }
 }
 
@@ -362,8 +399,19 @@ unsafe extern "system" fn notch_wnd_proc(
                 if let Some(command) = pick_tray_command(hwnd) {
                     if command == TrayCommand::ResetPos {
                         notch_reset_pos(hwnd);
-                    } else if let Some(st) = state_slot().lock().as_ref() {
-                        command.signal(&st.shared.open_companion, &st.shared.quit);
+                    } else {
+                        // Clone out and drop the state lock before
+                        // signalling: Quit cancels and releases inputs.
+                        let targets = state_slot().lock().as_ref().map(|st| {
+                            (
+                                Arc::clone(&st.shared.open_companion),
+                                Arc::clone(&st.shared.quit),
+                                st.shared.hub.clone(),
+                            )
+                        });
+                        if let Some((open, quit, hub)) = targets {
+                            command.signal(&open, &quit, &hub);
+                        }
                     }
                 }
             }
@@ -371,9 +419,11 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let mut cursor = POINT::default();
-            if unsafe { GetCursorPos(&mut cursor) }.is_ok()
-                && notch_drag_move((cursor.x, cursor.y), DISPLAY.get())
-            {
+            let cursor_ok = unsafe { GetCursorPos(&mut cursor) }.is_ok();
+            if cursor_ok {
+                follow_cursor_display((cursor.x, cursor.y));
+            }
+            if cursor_ok && notch_drag_move((cursor.x, cursor.y), DISPLAY.get()) {
                 render_and_present(hwnd);
                 return LRESULT(0);
             }
@@ -441,7 +491,11 @@ unsafe extern "system" fn notch_wnd_proc(
             if !notch_is_interactive(x, y) {
                 return LRESULT(0);
             }
-            unsafe { let _ = SetCapture(hwnd); }
+            unsafe {
+                if GetCapture() != hwnd {
+                    let _ = SetCapture(hwnd);
+                }
+            }
             let mut cursor = POINT::default();
             let mut rect = RECT::default();
             if unsafe { GetCursorPos(&mut cursor) }.is_ok()
@@ -467,17 +521,46 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             let _ = notch_drag_end();
+            notch_cancel_right_press();
             notch_button(hwnd, ButtonPhase::Cancel, 0, 0);
             unsafe {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
             }
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            // Capture so the matching release is delivered even off
+            // the notch; without it a stale right-press could pair
+            // with a later release drifting in from underneath.
+            if notch_is_interactive(x, y) {
+                // Re-capturing our own window would fire
+                // WM_CAPTURECHANGED and cancel an in-flight left drag.
+                unsafe {
+                    if GetCapture() != hwnd {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
+            }
+            let _ = notch_right_button(true, x, y);
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if notch_is_interactive(x, y) {
+            // Only a press that started on the same non-action zone
+            // toggles; a release drifting in from the app underneath
+            // (or right-clicking Stop) must not flip the mode.
+            if notch_right_button(false, x, y) {
                 toggle_notch_mode(hwnd);
+            }
+            unsafe {
+                // Release our capture unless a left-button drag is
+                // also in flight on this window.
+                if GetCapture() == hwnd && GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                    let _ = ReleaseCapture();
+                }
             }
             LRESULT(0)
         }
@@ -504,9 +587,9 @@ unsafe extern "system" fn notch_wnd_proc(
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                handle_notch_char(hwnd, ch);
-            }
+            // UTF-16 code units: non-BMP characters arrive as a
+            // surrogate pair across two messages.
+            handle_notch_utf16(hwnd, wparam.0 as u16);
             LRESULT(0)
         }
         WM_KILLFOCUS => {
@@ -516,6 +599,11 @@ unsafe extern "system" fn notch_wnd_proc(
         WAKE => {
             if let Some(st) = state_slot().lock().as_mut() {
                 st.last_tick = Instant::now();
+                if !st.timer_running {
+                    // Baseline the Esc level: a key already held when
+                    // the tick (re)starts is not a fresh stop press.
+                    st.esc_prev = escape_down();
+                }
                 ensure_timer(hwnd, st, true);
             }
             LRESULT(0)
@@ -553,6 +641,15 @@ unsafe extern "system" fn notch_wnd_proc(
 
 pub(super) fn hide(hwnd: Window) {
     sync_visibility(hwnd, true);
+}
+
+/// Releases mouse capture if this window holds it (hiding mid-press).
+pub(super) fn release_capture(hwnd: HWND) {
+    unsafe {
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+    }
 }
 
 /// Shows or hides the notch window and returns whether that changed anything. The window itself

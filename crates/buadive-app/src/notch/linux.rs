@@ -50,7 +50,11 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     if let Err(e) = control::listen() {
         tracing::warn!("Compositor controls unavailable: {e}");
     }
-    let (open_companion, quit) = (Arc::clone(&shared.open_companion), Arc::clone(&shared.quit));
+    let (open_companion, quit, hub) = (
+        Arc::clone(&shared.open_companion),
+        Arc::clone(&shared.quit),
+        shared.hub.clone(),
+    );
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
         .tooltip("BUA Dive · Click to toggle the mic · Right-click to open or quit")
@@ -62,7 +66,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         TrayEvent::Activate { .. } => send(Input::Toggle),
         TrayEvent::Menu(id) => {
             if let Some(command) = id.parse().ok().and_then(TrayCommand::from_id) {
-                command.signal(&open_companion, &quit);
+                command.signal(&open_companion, &quit, &hub);
             }
         }
         _ => {}

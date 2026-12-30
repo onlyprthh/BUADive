@@ -41,10 +41,18 @@ pub fn replace_bundle(target: &Path, image: &Path) -> Result<()> {
     }
     result
 }
-pub fn launch(target: &Path) -> Result<()> {
-    std::process::Command::new(target).spawn()?;
+/// `successor` marks the copy an update restart launches: it
+/// waits for this process to release the instance slot instead
+/// of signalling it and exiting (`gui --update-successor`).
+pub fn launch(target: &Path, successor: bool) -> Result<()> {
+    let mut command = std::process::Command::new(target);
+    if successor {
+        command.args(["gui", "--update-successor"]);
+    }
+    command.spawn()?;
     Ok(())
 }
+
 pub fn report_error(error: &anyhow::Error) {
     tracing::error!("{error:#}");
     eprintln!("{error:#}");

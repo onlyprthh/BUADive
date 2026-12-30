@@ -212,15 +212,18 @@ struct Candidate {
 }
 
 fn candidate(rel: Release, require_signature: bool) -> Result<Option<Candidate>> {
-    if rel.draft || rel.prerelease {
+    let version = Version::parse(rel.tag_name.strip_prefix('v').unwrap_or(&rel.tag_name))?;
+    if version <= Version::parse(env!("CARGO_PKG_VERSION"))? {
+        // Genuinely nothing newer: the only "Up to date" case.
         return Ok(None);
     }
-    let version = Version::parse(rel.tag_name.strip_prefix('v').unwrap_or(&rel.tag_name))?;
-    if !version.pre.is_empty()
-        || !version.build.is_empty()
-        || version <= Version::parse(env!("CARGO_PKG_VERSION"))?
-    {
-        return Ok(None);
+    if rel.draft || rel.prerelease || !version.pre.is_empty() || !version.build.is_empty() {
+        // A newer release exists but is not an installable stable
+        // build. Returning None here reported "Up to date" while
+        // a newer version sat on GitHub — say so instead.
+        anyhow::bail!(
+            "Version {version} is published but is not a stable release this build can install"
+        );
     }
     let asset = rel
         .assets
@@ -295,14 +298,39 @@ pub fn cleanup_stale() {
     }
 }
 
+/// A `.download` younger than this may be another profile copy's
+/// in-flight update (the updates dir is per-install, not
+/// per-profile, and a second GUI starting used to delete the
+/// first copy's download mid-flight, leaving it "ready" with no
+/// file). Downloads are bounded by the 120 s client timeout, so
+/// ten minutes is safely past any live one.
+const STALE_DOWNLOAD_AGE: Duration = Duration::from_secs(600);
+
 fn cleanup_stale_in(updates_dir: &Path, keep_file: Option<&Path>) {
+    cleanup_stale_at(updates_dir, keep_file, std::time::SystemTime::now());
+}
+
+fn cleanup_stale_at(
+    updates_dir: &Path,
+    keep_file: Option<&Path>,
+    now: std::time::SystemTime,
+) {
     let Ok(entries) = std::fs::read_dir(updates_dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         if keep_file.is_some_and(|k| k == path) {
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) == Some("download") {
+        if path.extension().and_then(|e| e.to_str()) != Some("download") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_DOWNLOAD_AGE);
+        if stale {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -328,7 +356,16 @@ pub async fn check() -> Result<String> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
     if let Some(p) = PENDING.lock().as_ref() {
-        return Ok(format!("Version {} ready", p.version));
+        if p.file.is_file() || RESTART.load(Ordering::Acquire) {
+            return Ok(format!("Version {} ready", p.version));
+        }
+        // Staged file vanished (cleanup, antivirus, another
+        // profile): claiming "ready" would fail only at restart.
+        // Drop the stale pending and check afresh below.
+        tracing::warn!("Staged update file missing; re-checking");
+    }
+    if PENDING.lock().as_ref().is_some_and(|p| !p.file.is_file()) {
+        *PENDING.lock() = None;
     }
     let pubkey = pinned_release_pubkey()?;
     let client = reqwest::Client::builder()
@@ -421,7 +458,20 @@ pub fn ready() -> bool {
     PENDING.lock().is_some()
 }
 pub fn restart() {
-    RESTART.store(true, Ordering::Release);
+    // Only with a staged update: setting the flag bare made the
+    // exit path hold the instance slot for a successor that
+    // finish() would never launch.
+    if PENDING.lock().is_some() {
+        RESTART.store(true, Ordering::Release);
+    }
+}
+
+/// Whether exit will launch a successor copy. The GUI holds the
+/// instance slot until that launch (the successor waits for it);
+/// on an ordinary quit it releases early so an instant relaunch
+/// claims instead of signalling a dying copy.
+pub fn restart_requested() -> bool {
+    RESTART.load(Ordering::Acquire)
 }
 pub fn finish() -> Result<()> {
     let Some(next) = PENDING.lock().take() else {
@@ -433,11 +483,38 @@ pub fn finish() -> Result<()> {
 #[cfg(unix)]
 fn install(next: Pending, restart: bool) -> Result<()> {
     let result = match package::installed_path() {
-        Err(err) if restart => Err(err),
+        Err(err) if restart => {
+            #[cfg(target_os = "linux")]
+            if let Ok(current) = std::env::current_exe() {
+                let _ = package::launch(&current, true);
+            }
+            Err(err)
+        }
         Err(_) => Ok(()),
-        Ok(target) => verify_file(&next.file, &next.hash)
-            .and_then(|_| package::replace_bundle(&target, &next.file))
-            .and_then(|_| if restart { package::launch(&target) } else { Ok(()) }),
+        Ok(target) => {
+            let swapped = verify_file(&next.file, &next.hash)
+                .and_then(|_| package::replace_bundle(&target, &next.file));
+            match swapped {
+                Ok(()) if restart => {
+                    // Successor launch: the new copy waits for this
+                    // process to release the instance slot instead
+                    // of signalling it and exiting. A spawn failure
+                    // means no process started, so one retry cannot
+                    // double-launch.
+                    package::launch(&target, true).or_else(|_| package::launch(&target, true))
+                }
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    // The swap failed and the old bundle is intact:
+                    // on a restart exit, relaunch it as successor
+                    // rather than leaving no copy running.
+                    if restart {
+                        let _ = package::launch(&target, true);
+                    }
+                    Err(err)
+                }
+            }
+        }
     };
     let _ = std::fs::remove_file(next.file);
     result
@@ -455,7 +532,17 @@ fn same_exe_path(a: &Path, b: &Path) -> bool {
 
 #[cfg(windows)]
 fn install(next: Pending, restart: bool) -> Result<()> {
-    let target = package::installed_path()?;
+    let target = match package::installed_path() {
+        Ok(target) => target,
+        Err(err) => {
+            if restart {
+                if let Ok(current) = std::env::current_exe() {
+                    let _ = package::launch_app(&current, true);
+                }
+            }
+            return Err(err);
+        }
+    };
     let current = std::env::current_exe()?;
     let installed = same_exe_path(&current, &target);
     tracing::info!(
@@ -472,7 +559,13 @@ fn install(next: Pending, restart: bool) -> Result<()> {
     }
     if !installed {
         verify_file(&next.file, &next.hash)?;
-        package::setup(&next.file, true)?;
+        // Successor launch: this (portable) copy still holds the
+        // instance slot until it exits; a plain launch would
+        // signal it and exit, leaving no copy.
+        if let Err(err) = package::setup(&next.file, true, true) {
+            let _ = package::launch_app(&current, true);
+            return Err(err);
+        }
         let _ = std::fs::remove_file(next.file);
         return Ok(());
     }
@@ -486,22 +579,43 @@ fn replace_image(
     hash: &str,
     restart: bool,
 ) -> Result<()> {
-    verify_file(staged, hash)?;
+    if let Err(err) = verify_file(staged, hash) {
+        if restart {
+            let _ = package::launch_app(target, true);
+        }
+        return Err(err);
+    }
     // Rename our own image on exit. Never overwrite another running application.
     let backup = target.with_extension(format!("previous.{}.exe", std::process::id()));
     let _ = std::fs::remove_file(&backup);
-    package::rename_with_retry(target, &backup)?;
+    if let Err(err) = package::rename_with_retry(target, &backup) {
+        if restart {
+            let _ = package::launch_app(target, true);
+        }
+        return Err(err.into());
+    }
     if let Err(err) = package::rename_with_retry(staged, target) {
         let _ = package::rename_with_retry(&backup, target);
+        if restart {
+            // Old image restored: relaunch it as successor rather
+            // than leaving no copy running.
+            let _ = package::launch_app(target, true);
+        }
         return Err(err.into());
     }
     if restart {
-        if let Err(err) = package::launch_app(target) {
+        // Successor launch: the new copy waits for this process
+        // to release the instance slot instead of signalling it
+        // and exiting.
+        if let Err(err) = package::launch_app(target, true) {
             let failed = target.with_extension(format!("failed.{}.exe", std::process::id()));
             let _ = std::fs::remove_file(&failed);
             let _ = package::rename_with_retry(target, &failed);
             let _ = package::rename_with_retry(&backup, target);
             let _ = std::fs::remove_file(&failed);
+            // Old image restored: relaunch it as successor rather
+            // than leaving no copy running.
+            let _ = package::launch_app(target, true);
             return Err(err);
         }
     }
@@ -543,7 +657,13 @@ mod tests {
             ],
         };
         assert!(candidate(release("v0.0.1"), true)?.is_none());
-        assert!(candidate(release("v99.0.0-beta.1"), true)?.is_none());
+        // Newer but not installable stable: an error the UI shows,
+        // never a false "Up to date".
+        assert!(candidate(release("v99.0.0-beta.1"), true).is_err());
+        assert!(candidate(release("v99.0.0+build"), true).is_err());
+        let mut newer_draft = release("v99.0.0");
+        newer_draft.draft = true;
+        assert!(candidate(newer_draft, true).is_err());
         assert!(candidate(release(env!("CARGO_PKG_VERSION")), true)?.is_none());
         let ok = candidate(release("v99.0.0"), true)?.unwrap();
         assert!(ok.url.ends_with(&format!("/v99.0.0/{ASSET}")));
@@ -645,8 +765,16 @@ mod tests {
         std::fs::write(&old, b"old")?;
         std::fs::write(&active, b"active")?;
         std::fs::write(&keep, b"keep")?;
-        cleanup_stale_in(&dir, Some(&active));
-        assert!(!old.exists());
+        // A fresh .download may be another copy's in-flight
+        // update: startup cleanup must not delete it.
+        cleanup_stale_in(&dir, None);
+        assert!(old.exists(), "fresh download kept");
+        assert!(active.exists());
+        // Once past the stale age it is leftover and goes; the
+        // explicitly kept file and non-downloads stay.
+        let later = std::time::SystemTime::now() + STALE_DOWNLOAD_AGE + Duration::from_secs(1);
+        cleanup_stale_at(&dir, Some(&active), later);
+        assert!(!old.exists(), "stale download removed");
         assert!(active.exists());
         assert!(keep.exists());
         std::fs::remove_dir_all(dir)?;

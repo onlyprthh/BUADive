@@ -75,8 +75,15 @@ fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
 
 /// Explorer may give setup a private console that has already been detached.
 /// Do not duplicate invalid console handles into the installed GUI process.
-pub fn launch_app(target: &Path) -> Result<()> {
-    Command::new(target)
+/// `successor` marks the copy an update restart launches: it
+/// waits for this process to release the instance slot instead
+/// of signalling it and exiting (`gui --update-successor`).
+pub fn launch_app(target: &Path, successor: bool) -> Result<()> {
+    let mut command = Command::new(target);
+    if successor {
+        command.args(["gui", "--update-successor"]);
+    }
+    command
         .current_dir(target.parent().context("Missing application directory")?)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -87,13 +94,13 @@ pub fn launch_app(target: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn setup(source: &Path, launch: bool) -> Result<()> {
+pub fn setup(source: &Path, launch: bool, successor: bool) -> Result<()> {
     let target = installed_path()?;
     let shortcut = PathBuf::from(std::env::var_os("APPDATA").context("Missing AppData")?)
         .join(r"Microsoft\Windows\Start Menu\Programs\BUA Dive.lnk");
     copy_app(source, &target, &shortcut)?;
     if launch {
-        launch_app(&target)?;
+        launch_app(&target, successor)?;
     }
     Ok(())
 }

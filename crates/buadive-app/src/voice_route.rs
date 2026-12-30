@@ -58,6 +58,11 @@ pub(super) async fn skip(
         return true;
     }
     tokio::pin!(check);
+    // The check is a model call. Bound it: a hung filter must not stall
+    // dispatch while later utterances lag out of the broadcast queue.
+    // On timeout the runner's own gate still decides.
+    let deadline = tokio::time::sleep(std::time::Duration::from_millis(1_200));
+    tokio::pin!(deadline);
     loop {
         tokio::select! {
             biased;
@@ -82,6 +87,7 @@ pub(super) async fn skip(
                 return false;
             }
             aside = &mut check => return aside || epoch != hub.cancel_epoch(),
+            _ = &mut deadline => return epoch != hub.cancel_epoch(),
         }
     }
 }
@@ -193,6 +199,21 @@ mod tests {
             })
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn a_hung_filter_cannot_hold_speech_forever() {
+        // The aside check is a model call; if it never answers, the
+        // utterance must reach the runner instead of dispatch stalling
+        // (and every later utterance lagging out of the broadcast queue).
+        let hub = SteeringHub::new();
+        let event = speech("Did you get the message earlier?");
+        let held = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            skip(&event, &hub, true, std::future::pending::<bool>()),
+        )
+        .await;
+        assert_eq!(held, Ok(false), "filter timeout lets the runner decide");
     }
 
     #[tokio::test]

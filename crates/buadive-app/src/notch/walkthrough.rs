@@ -3,7 +3,7 @@
 use super::*;
 use crate::companion::{render_headless_snap, ActiveTab};
 use buadive_cursor::{
-    annotate::{annotation_frame, Ink},
+    annotate::{annotation_frames, Ink},
     overlay::PointerMotion,
     AnnotationItem,
 };
@@ -237,7 +237,7 @@ fn record_walkthrough() -> Result<()> {
     let mut motion = NotchMotion::new(false);
     let mut marks = Vec::new();
     let mut ink = None;
-    let mut overlay = None;
+    let mut overlay: Vec<(i32, i32, Pixmap)> = Vec::new();
     for i in 0..756 {
         let now = start + Duration::from_secs_f64(i as f64 / FPS as f64);
         let mut frame = match i {
@@ -259,14 +259,18 @@ fn record_walkthrough() -> Result<()> {
             ink = Some(path);
         }
         if ink.is_some() {
-            overlay = annotation_frame(&marks, ink.as_slice(), now);
+            // Marks accumulate for the whole recording, so render
+            // every cluster frame, not just the first: a mark added
+            // far from the earlier ones (a wider canvas, a second
+            // simulated display) must not silently drop the rest.
+            overlay = annotation_frames(&marks, ink.as_slice(), now);
             if ink.as_ref().is_some_and(|s| now >= s.end()) {
                 ink = None;
             }
         }
-        if let Some((x, y, pm)) = &overlay {
-            let opacity = ((690. - i as f32) / 10.).clamp(0., 1.);
-            if opacity > 0. {
+        let opacity = ((690. - i as f32) / 10.).clamp(0., 1.);
+        if opacity > 0. {
+            for (x, y, pm) in &overlay {
                 layer(&mut frame, *x, *y, pm, opacity);
             }
         }

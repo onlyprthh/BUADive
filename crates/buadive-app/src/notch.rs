@@ -95,11 +95,29 @@ impl TrayCommand {
         [TrayCommand::Open, TrayCommand::Quit, TrayCommand::ResetPos].into_iter().find(|c| c.id() == id)
     }
 
-    /// Hands the request to the companion, which owns the app window and the exit path.
-    fn signal(self, open_companion: &AtomicBool, quit: &AtomicBool) {
+    /// The tray menu must foreground its owner to dismiss correctly;
+    /// afterwards focus goes back to the app underneath, except Open
+    /// which deliberately brings the companion forward.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn restores_focus(self) -> bool {
+        self != TrayCommand::Open
+    }
+
+    /// Hands the request to the companion, which owns the app window
+    /// and the exit path. Quit cancels the run and releases held
+    /// synthetic inputs here, at the signal site — the instant the
+    /// user chooses it, not on a polling thread's next wakeup.
+    fn signal(self, open_companion: &AtomicBool, quit: &AtomicBool, hub: &SteeringHub) {
         match self {
             TrayCommand::Open => open_companion.store(true, Ordering::SeqCst),
-            TrayCommand::Quit => quit.store(true, Ordering::SeqCst),
+            TrayCommand::Quit => {
+                // Cancel first: releasing first would leave a window
+                // where the still-live run can dispatch fresh input
+                // after the release meant to stop it.
+                hub.request_cancel_once();
+                let _ = buadive_cursor::emergency_release_all_inputs();
+                quit.store(true, Ordering::SeqCst);
+            }
             TrayCommand::ResetPos => {}
         }
     }
@@ -223,6 +241,7 @@ impl NotchMotion {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct NotchDrag {
     start_cursor: (i32, i32),
     start_anchor: (i32, i32),
@@ -236,6 +255,11 @@ struct NotchWindowState {
     expanded: bool,
     motion: NotchMotion,
     press_origin: Option<NotchHit>,
+    /// Right-press target, so a right-release that started elsewhere
+    /// (or on Stop/Mic) cannot toggle the notch mode.
+    right_press: Option<NotchHit>,
+    /// High surrogate of a non-BMP character split across WM_CHARs.
+    pending_surrogate: Option<u16>,
     /// Dragged position `(center_x, top_y)` in physical pixels; `None` docks top-center.
     anchor: Option<(i32, i32)>,
     drag: Option<NotchDrag>,
@@ -243,6 +267,8 @@ struct NotchWindowState {
     hovered_row: Option<usize>,
     hovered_stop: bool,
     hovered_hide: bool,
+    /// Previous Esc level, so cancel fires on the rising edge only.
+    esc_prev: bool,
     tracking_mouse: bool,
     dismissed_output_at: Option<Instant>,
     animation_origin: Instant,
@@ -254,6 +280,13 @@ struct NotchWindowState {
     stop_flash_until: Option<Instant>,
     typing_active: bool,
     draft: String,
+    /// Hit-test projection of the last painted frame (see `HitStatus`).
+    hit_status: HitStatus,
+    /// Recycled voice snapshot buffer: tick/render fill it via
+    /// `ui_state_into` and hand it back after painting, so a frame
+    /// clones zero heap strings once warm.
+    voice_buf: buadive_voice::VoiceUiState,
+    #[cfg_attr(not(windows), allow(dead_code))]
     text_session: u64,
     /// When the reply last written on the screen was published.
     #[cfg(unix)]
@@ -297,12 +330,15 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         expanded: false,
         motion: NotchMotion::new(shared.config.read().floating_notch),
         press_origin: None,
+        right_press: None,
+        pending_surrogate: None,
         anchor: shared.config.read().notch_pos,
         drag: None,
         expanded_row: None,
         hovered_row: None,
         hovered_stop: false,
         hovered_hide: false,
+        esc_prev: escape_down(),
         tracking_mouse: false,
         dismissed_output_at: None,
         animation_origin: Instant::now(),
@@ -314,6 +350,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         stop_flash_until: None,
         typing_active: false,
         draft: String::new(),
+        hit_status: HitStatus::default(),
+        voice_buf: buadive_voice::VoiceUiState::default(),
         text_session: buadive_voice::next_session(),
         #[cfg(unix)]
         caption: None,
@@ -368,10 +406,27 @@ fn trigger_dive_lens_point(hwnd: Window) {
         st.shared
             .hub
             .send(buadive_core::SteerEvent::prepare_session(""));
-        if !st.shared.voice.is_listening() && st.shared.voice.ui_state().ready {
+        if !st.shared.voice.is_listening() && st.shared.voice.is_ready() {
             st.shared.voice.start_listening();
         }
         start_animation(hwnd, st);
+    }
+}
+
+/// Persists the live config from a notch interaction without
+/// blocking the notch thread on another process's save: try the
+/// cross-process save lock once; under contention the in-memory
+/// value stands and the next save (commit/toggle/drag) persists
+/// the whole config. Saving unserialized was last-writer-wins
+/// against MCP/CLI whole-config saves.
+fn save_config_from_notch(cfg: &AppConfig) {
+    let saved = crate::instance::with_config_save_lock(
+        &AppConfig::config_path(),
+        Duration::ZERO,
+        || cfg.save(),
+    );
+    if saved.is_none() {
+        tracing::warn!("Notch setting not saved yet: config save lock contended");
     }
 }
 
@@ -381,7 +436,7 @@ fn toggle_notch_mode(hwnd: Window) {
     let next_mode = {
         let mut cfg = st.shared.config.write();
         cfg.notch_mode = cfg.notch_mode.toggled();
-        let _ = cfg.save();
+        save_config_from_notch(&cfg);
         cfg.notch_mode
     };
     if next_mode == NotchMode::Compact {
@@ -392,25 +447,94 @@ fn toggle_notch_mode(hwnd: Window) {
     render_and_present(hwnd);
 }
 
+/// Pure compactness rule, split from the state/config reads so the
+/// render can fold it into `HitStatus` once per frame.
+fn effective_compact(
+    typing_or_draft: bool,
+    pref_compact: bool,
+    running: bool,
+    listening: bool,
+    output_fresh: bool,
+    cli_booting: bool,
+) -> bool {
+    // Always use the sleek compact pill for passive background CLI cold-starts when idle!
+    typing_or_draft || pref_compact || (cli_booting && !running && !listening && !output_fresh)
+}
+
 fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
     let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
-    // Always use the sleek compact pill for passive background CLI cold-starts when idle!
-    st.typing_active || !st.draft.is_empty() || pref_compact || (cli_booting && !running && !listening && !output_fresh)
+    effective_compact(
+        st.typing_active || !st.draft.is_empty(),
+        pref_compact,
+        running,
+        listening,
+        output_fresh,
+        cli_booting,
+    )
+}
+
+/// Everything a hit-test needs from the agent/voice/config world,
+/// as four `Copy` booleans projected from the last painted frame.
+///
+/// The mouse path (WM_NCHITTEST + WM_SETCURSOR + WM_MOUSEMOVE hover,
+/// i.e. three hit-tests per mouse move on Windows) used to re-derive
+/// this by cloning the whole `LiveStatus` — a dozen strings plus the
+/// tool-history vec, sized by the reply — plus a provider string
+/// clone, a startup-label clone and two lock acquisitions, on every
+/// single hit-test. The projection is computed once in
+/// `render_and_present` from values that frame already paid for, so
+/// a hit-test is now pure geometry over `Copy` scalars: no clone,
+/// no lock, no allocation, and the answer always matches the frame
+/// the user is actually looking at (a Stop is claimable exactly
+/// when it is painted, never a frame before or after).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct HitStatus {
+    running: bool,
+    listening: bool,
+    compact: bool,
+    compact_out: bool,
+}
+
+impl HitStatus {
+    /// `compact` is the exact value the frame paints with, passed
+    /// through — never re-derived. Recomputing it here from a
+    /// subset of the render's inputs (no speech-model reloading, no
+    /// outgoing-layout override while closing) let hit geometry
+    /// disagree with the painted layout in those windows.
+    fn project(running: bool, listening: bool, compact: bool, compact_out: bool) -> Self {
+        Self {
+            running,
+            listening,
+            compact,
+            compact_out,
+        }
+    }
 }
 
 /// The agent's status as the notch shows it. A reply written on the screen doesn't hold the notch open.
 fn live_status(st: &NotchWindowState) -> LiveStatus {
-    let mut live = st.shared.harness.status();
-    if st.shared.config.read().shows_answers_on_screen() {
+    notch_live(st, st.shared.harness.status())
+}
+
+/// Apply the notch's view adjustments to an already-cloned status,
+/// so one animation frame clones `LiveStatus` once and shares it
+/// between tick, caption and render instead of cloning per consumer.
+fn notch_live(st: &NotchWindowState, live: LiveStatus) -> LiveStatus {
+    suppress_screen_answer(live, st.shared.config.read().shows_answers_on_screen())
+}
+
+fn suppress_screen_answer(mut live: LiveStatus, on_screen: bool) -> LiveStatus {
+    if on_screen {
         live.output_updated_at = None;
     }
     live
 }
 
 /// Writes each reply on the screen as it arrives, and clears it when the next task starts.
+/// Takes the frame's raw (unsuppressed) status: the caption needs the
+/// real `output_updated_at` that `notch_live` clears for the notch.
 #[cfg(unix)]
-fn update_caption(st: &mut NotchWindowState) {
-    let live = st.shared.harness.status();
+fn update_caption(st: &mut NotchWindowState, live: &LiveStatus) {
     let on = st.shared.config.read().shows_answers_on_screen();
     let draft = live.draft_text.trim();
     if on && !draft.is_empty() {
@@ -514,54 +638,51 @@ fn compute_row_geometry(expanded_row: Option<usize>, extra_h: f32) -> RowGeometr
 }
 
 fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> NotchHit {
-    if st.motion.open.value < 0.75 {
+    hit_test_expanded_geom(
+        st.motion,
+        st.scale,
+        st.expanded_row,
+        st.typing_active || !st.draft.is_empty(),
+        st.hit_status,
+        client_x,
+        client_y,
+    )
+}
+
+/// Pure hit geometry over the painted frame's `HitStatus`
+/// projection. This is the mouse-move hot path: it must never
+/// clone `LiveStatus`, read config, or lock anything (see
+/// `HitStatus`); the projection is refreshed once per render.
+fn hit_test_expanded_geom(
+    motion: NotchMotion,
+    scale: f32,
+    expanded_row: Option<usize>,
+    typing_or_draft: bool,
+    hit: HitStatus,
+    client_x: i32,
+    client_y: i32,
+) -> NotchHit {
+    if motion.open.value < 0.75 {
         return NotchHit::None;
     }
-    let live = live_status(st);
-    let listening = st.shared.voice.is_listening();
-    let active_provider = st.shared.config.read().provider.clone();
-    let cli_booting = st
-        .shared
-        .harness
-        .providers
-        .startup_status_for(&active_provider)
-        .is_some()
-        || live.activity == Activity::StartingCli;
-    let compact_out = is_compact_output_visible(
-        &live.output_text,
-        live.output_updated_at,
-        st.dismissed_output_at,
-    );
-    let detailed_out = live.output_updated_at.is_some_and(|at| {
-        st.dismissed_output_at != Some(at)
-            && !live.output_text.trim().is_empty()
-            && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
-    });
-    let compact = is_effective_compact(
-        st,
-        live.running,
-        listening,
-        compact_out || detailed_out,
-        cli_booting,
-    );
-    let lx = client_x as f32 / st.scale.max(0.5);
-    let ly = client_y as f32 / st.scale.max(0.5);
+    let lx = client_x as f32 / scale.max(0.5);
+    let ly = client_y as f32 / scale.max(0.5);
     // Passive display (running / listening / output / CLI boot, not typing):
     // only Stop, Hide, Mic and the drag handle are interactive. Everything
     // else reports None so Windows returns HTTRANSPARENT and clicks reach
     // the tabs underneath instead of being swallowed by the bar.
-    let passive = cfg!(windows) && !st.typing_active && st.draft.is_empty();
+    let passive = cfg!(windows) && !typing_or_draft;
     // Always show / hit-test the Stop kill-switch button whenever a task is running OR mic is listening!
-    if live.running || listening {
-        let (sx0, sy0, sx1, sy1) = stop_icon_bounds(st.motion, compact);
+    if hit.running || hit.listening {
+        let (sx0, sy0, sx1, sy1) = stop_icon_bounds(motion, hit.compact);
         if lx >= sx0 && lx <= sx1 && ly >= sy0 && ly <= sy1 {
             return NotchHit::Stop;
         }
     }
-    if compact {
-        let lw = st.motion.width();
-        let total_h = st.motion.height();
-        if compact_out && st.motion.drawer.value > 12.0 {
+    if hit.compact {
+        let lw = motion.width();
+        let total_h = motion.height();
+        if hit.compact_out && motion.drawer.value > 12.0 {
             let (hx0, hy0, hx1, hy1) = compact_hide_button_bounds(lw);
             if lx >= hx0 - 4.0 && lx <= hx1 + 4.0 && ly >= hy0 - 3.0 && ly <= hy1 + 4.0 {
                 return NotchHit::HideOutput;
@@ -569,7 +690,7 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
         }
         if lx >= 0.0 && lx <= lw && ly >= 0.0 && ly <= total_h {
             if ly <= COMPACT_H as f32 {
-                let stop_active = live.running || listening;
+                let stop_active = hit.running || hit.listening;
                 let mic_cx = if stop_active { lw - 46.0 } else { lw - 22.0 };
                 if (lx - mic_cx).abs() <= 13.0 && (ly - COMPACT_H as f32 * 0.5).abs() <= 17.0 {
                     return NotchHit::Mic;
@@ -583,7 +704,7 @@ fn hit_test_expanded(st: &NotchWindowState, client_x: i32, client_y: i32) -> Not
         }
         return NotchHit::None;
     }
-    let g = compute_row_geometry(st.expanded_row, st.motion.drawer.value);
+    let g = compute_row_geometry(expanded_row, motion.drawer.value);
     if lx >= 0.0 && lx <= EXP_W as f32 && ly >= 0.0 && ly <= g.total_h {
         if passive {
             return if drag_handle(lx, ly) { NotchHit::Drag } else { NotchHit::None };
@@ -663,17 +784,194 @@ fn notch_hit_at(st: &NotchWindowState, x: i32, y: i32) -> NotchHit {
     hit
 }
 
+/// Interactive zones (physical client coords) from the last render.
+/// WM_NCHITTEST can arrive reentrantly while a render holds the state
+/// lock; answering "interactive" for the whole rect in that instant
+/// swallows a click meant for the tab underneath a passive bar.
+/// Contention therefore answers from this cache, and anything outside
+/// the cached zones — including an empty cache — is transparent.
+#[cfg(windows)]
+static INTERACTIVE_CACHE: OnceLock<std::sync::Mutex<InteractiveZones>> = OnceLock::new();
+
+#[cfg(windows)]
+fn interactive_cache() -> &'static std::sync::Mutex<InteractiveZones> {
+    INTERACTIVE_CACHE.get_or_init(|| std::sync::Mutex::new(InteractiveZones::default()))
+}
+
+/// Cached claimable zones plus the rounded shape they live in: the
+/// rects alone would claim the transparent rounded corners (and the
+/// column/row just past the shape) that `notch_hit_at` passes through.
+#[cfg(any(windows, test))]
+#[derive(Clone, Default)]
+struct InteractiveZones {
+    rects: Vec<(f32, f32, f32, f32)>,
+    width: f32,
+    height: f32,
+    bottom_r: f32,
+    lift: f32,
+    scale: f32,
+}
+
+#[cfg(any(windows, test))]
+impl InteractiveZones {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        let scale = self.scale.max(0.5);
+        if !inside_rounded_shape(
+            self.width,
+            self.height,
+            self.bottom_r,
+            self.lift,
+            x as f32 / scale,
+            y as f32 / scale,
+        ) {
+            return false;
+        }
+        let (x, y) = (x as f32, y as f32);
+        // Half-open: whole/drag rects end where the hit-test stops
+        // claiming; Stop/Mic/Hide ends are pre-extended by an
+        // epsilon in `interactive_rects` because their hit-tests
+        // are inclusive (points are integer pixels, so an epsilon
+        // admits exactly the inclusive edge pixel — half a pixel
+        // overclaimed one column whenever scale made the edge
+        // fractional past .5).
+        self.rects
+            .iter()
+            .any(|&(x0, y0, x1, y1)| x >= x0 && x < x1 && y >= y0 && y < y1)
+    }
+}
+
+/// Snapshot of everything `notch_hit_at`'s answer depends on.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct InteractiveGeometry {
+    scale: f32,
+    motion: NotchMotion,
+    expanded: bool,
+    typing: bool,
+    passive: bool,
+    compact: bool,
+    compact_out: bool,
+    running: bool,
+    listening: bool,
+}
+
+/// Epsilon admitting the inclusive edge pixel of Stop/Mic/Hide
+/// into the half-open contention rects (see `InteractiveZones::contains`).
+#[cfg(any(windows, test))]
+const INCLUSIVE_EDGE_EPS: f32 = 0.001;
+
+/// The zones `notch_hit_at` would claim, as physical client rects.
+/// Mirrors its branch structure: typing/idle claim the whole shape,
+/// mid-animation only the drag handle, and a passive bar only
+/// Stop/Hide/Mic/drag — never the whole rect.
+#[cfg(any(windows, test))]
+fn interactive_rects(g: &InteractiveGeometry) -> Vec<(f32, f32, f32, f32)> {
+    let scale = g.scale.max(0.5);
+    let whole = (0.0, 0.0, g.motion.width() * scale, g.motion.height() * scale);
+    let drag = (0.0, 0.0, 38.0 * scale, COMPACT_H as f32 * scale);
+    if g.typing {
+        // Typing + expanded goes through hit_test_expanded, which is
+        // inert until the open spring is mostly there.
+        return if g.expanded && g.motion.open.value < 0.75 {
+            Vec::new()
+        } else {
+            vec![whole]
+        };
+    }
+    if g.motion.open.value < 0.25 {
+        return vec![whole];
+    }
+    if g.motion.open.value < 0.75 {
+        return vec![drag];
+    }
+    if !g.passive {
+        return vec![whole];
+    }
+    let mut rects = vec![drag];
+    let stop_active = g.running || g.listening;
+    if stop_active {
+        let (x0, y0, x1, y1) = stop_icon_bounds(g.motion, g.compact);
+        rects.push((x0 * scale, y0 * scale, x1 * scale + INCLUSIVE_EDGE_EPS, y1 * scale + INCLUSIVE_EDGE_EPS));
+    }
+    if g.compact {
+        let lw = g.motion.width();
+        let mic_cx = if stop_active { lw - 46.0 } else { lw - 22.0 };
+        let mic_cy = COMPACT_H as f32 * 0.5;
+        rects.push((
+            (mic_cx - 13.0) * scale,
+            (mic_cy - 17.0) * scale,
+            (mic_cx + 13.0) * scale + INCLUSIVE_EDGE_EPS,
+            (mic_cy + 17.0) * scale + INCLUSIVE_EDGE_EPS,
+        ));
+        if g.compact_out && g.motion.drawer.value > 12.0 {
+            let (x0, y0, x1, y1) = compact_hide_button_bounds(lw);
+            rects.push((
+                (x0 - 4.0) * scale,
+                (y0 - 3.0) * scale,
+                (x1 + 4.0) * scale + INCLUSIVE_EDGE_EPS,
+                (y1 + 4.0) * scale + INCLUSIVE_EDGE_EPS,
+            ));
+        }
+    }
+    rects
+}
+
+#[cfg(any(windows, test))]
+fn interactive_zones(g: &InteractiveGeometry) -> InteractiveZones {
+    InteractiveZones {
+        rects: interactive_rects(g),
+        width: g.motion.width(),
+        height: g.motion.height(),
+        // Same radius `inside_notch` hit-tests with.
+        bottom_r: 13.0 + g.motion.open.value.clamp(0.0, 1.0) * 9.0,
+        lift: g.motion.lift.value,
+        scale: g.scale,
+    }
+}
+
+/// Publish the contention cache from the same `HitStatus`
+/// projection the uncontended hit-test reads, so the two answers
+/// cannot disagree (they once could: the render's CLI-booting flag
+/// includes speech-model reloading, the hit-test's never did).
+#[cfg(windows)]
+fn publish_interactive_cache(st: &NotchWindowState) {
+    let geometry = InteractiveGeometry {
+        scale: st.scale,
+        motion: st.motion,
+        expanded: st.expanded,
+        typing: st.typing_active || !st.draft.is_empty(),
+        passive: !st.typing_active && st.draft.is_empty(),
+        compact: st.hit_status.compact,
+        compact_out: st.hit_status.compact_out,
+        running: st.hit_status.running,
+        listening: st.hit_status.listening,
+    };
+    if let Ok(mut cache) = interactive_cache().lock() {
+        *cache = interactive_zones(&geometry);
+    }
+}
+
+#[cfg(windows)]
+fn clear_interactive_cache() {
+    if let Ok(mut cache) = interactive_cache().lock() {
+        *cache = InteractiveZones::default();
+    }
+}
+
 #[cfg(windows)]
 pub(super) fn notch_is_interactive(x: i32, y: i32) -> bool {
-    // WM_NCHITTEST can arrive reentrantly while present() holds the state
-    // lock on this thread; never deadlock on it. Contention is a render
-    // in flight, so claim the point (pre-existing behaviour) for that
-    // instant rather than passing a click through mid-animation.
+    // Never deadlock on the state lock (a render may hold it on this
+    // thread). On contention answer from the cached interactive zones:
+    // outside them the point is transparent and the click reaches the
+    // window underneath, exactly as an uncontended hit-test would say.
     match state_slot().try_lock() {
         Some(guard) => guard
             .as_ref()
             .is_some_and(|st| notch_hit_at(st, x, y) != NotchHit::None),
-        None => true,
+        None => interactive_cache()
+            .lock()
+            .map(|cache| cache.contains(x, y))
+            .unwrap_or(false),
     }
 }
 
@@ -721,9 +1019,26 @@ pub(super) fn notch_drag_begin(x: i32, y: i32, cursor: (i32, i32), window_anchor
     let hit = notch_hit_at(st, x, y);
     st.drag = matches!(hit, NotchHit::Idle | NotchHit::TypeBox | NotchHit::ToggleMode | NotchHit::Drag).then(|| NotchDrag {
         start_cursor: cursor,
-        start_anchor: st.anchor.unwrap_or(window_anchor),
+        // Start from where the panel is actually painted, not the
+        // stored anchor: after the panel grows (drawer/detailed) the
+        // painter clamps it away from the stored anchor, and starting
+        // from the stored value reintroduces the dead zone / jump
+        // the drag clamp was meant to kill.
+        start_anchor: window_anchor,
         active: false,
     });
+}
+
+/// Whether a press that may become a drag is in flight. Only then
+/// may the platform follow the cursor across displays; following
+/// on any captured press (Stop, right-button) would re-clamp an
+/// anchored panel onto the other display and make it jump.
+#[cfg(windows)]
+pub(super) fn notch_drag_pending() -> bool {
+    state_slot()
+        .lock()
+        .as_ref()
+        .is_some_and(|st| st.drag.is_some())
 }
 
 /// Moves the notch with the pointer once past the threshold. Returns whether
@@ -733,17 +1048,28 @@ pub(super) fn notch_drag_move(cursor: (i32, i32), bounds: Option<(i32, i32, i32,
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return false };
     let Some(drag) = st.drag.as_mut() else { return false };
-    let dx = cursor.0 - drag.start_cursor.0;
-    let dy = cursor.1 - drag.start_cursor.1;
+    // i64: a drag across a wide multi-monitor virtual desktop can
+    // span >46341 px, where i32 dx*dx overflows.
+    let dx = cursor.0 as i64 - drag.start_cursor.0 as i64;
+    let dy = cursor.1 as i64 - drag.start_cursor.1 as i64;
     if !drag.active && dx * dx + dy * dy <= 36 {
         return false;
     }
     drag.active = true;
-    let mut anchor = (drag.start_anchor.0 + dx, drag.start_anchor.1 + dy);
-    if let Some((l, t, r, b)) = bounds {
-        // Keep the pill reachable: center and top stay on this display.
-        anchor.0 = anchor.0.clamp(l + 26, (r - 26).max(l + 26));
-        anchor.1 = anchor.1.clamp(t, (b - 26).max(t));
+    let mut anchor = (
+        (drag.start_anchor.0 as i64 + dx).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        (drag.start_anchor.1 as i64 + dy).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+    );
+    if let Some(bounds) = bounds {
+        // Clamp the anchor to where `present` will actually paint the
+        // panel. The old center-within-26px rule persisted an anchor
+        // the painter then clamped elsewhere, so the next drag started
+        // from a position the user never saw (dead zone / jump) and
+        // Stop could sit off-display.
+        let scale = st.scale.max(0.5);
+        let panel_w = (st.motion.width() * scale).round() as i32;
+        let panel_h = (st.motion.height() * scale).round() as i32;
+        anchor = clamp_drag_anchor(anchor, bounds, panel_w, panel_h);
     }
     st.anchor = Some(anchor);
     st.press_origin = None;
@@ -761,7 +1087,7 @@ pub(super) fn notch_drag_end() -> bool {
     if was_drag {
         let mut cfg = st.shared.config.write();
         cfg.notch_pos = st.anchor;
-        let _ = cfg.save();
+        save_config_from_notch(&cfg);
     }
     was_drag
 }
@@ -776,9 +1102,135 @@ pub(super) fn notch_reset_pos(hwnd: Window) {
         st.drag = None;
         let mut cfg = st.shared.config.write();
         cfg.notch_pos = None;
-        let _ = cfg.save();
+        save_config_from_notch(&cfg);
     }
     render_and_present(hwnd);
+}
+
+/// Rising-edge detector for the polled Esc key: returns
+/// (fired, new_previous_level). The previous level tracks the
+/// physical key even while a synthetic Esc is active, so a key still
+/// held when the synthetic window ends does not fire late, and a
+/// synthetic Esc itself never fires.
+fn esc_edge(prev_down: bool, down: bool, synthetic: bool) -> (bool, bool) {
+    (down && !prev_down && !synthetic, down)
+}
+
+/// Esc is the always-on kill switch, but while the user is typing in
+/// the notch the same keypress belongs to the draft (clear/exit).
+/// Firing both meant one Esc meant to fix a typo also cancelled the
+/// running task. Listening counts too: with the notch hidden, Esc is
+/// the documented way to stop the microphone, not just execution.
+fn esc_stops(edge: bool, running: bool, listening: bool, typing: bool) -> bool {
+    edge && !typing && (running || listening)
+}
+
+/// Anchor `(center_x, top_y)` clamped so the whole panel stays on the
+/// display it overlaps — the same position `present` paints. A panel
+/// wider/taller than the display pins to its top-left instead of
+/// inverting the clamp range.
+#[cfg(any(windows, test))]
+fn clamp_drag_anchor(
+    anchor: (i32, i32),
+    bounds: (i32, i32, i32, i32),
+    panel_w: i32,
+    panel_h: i32,
+) -> (i32, i32) {
+    let (l, t, r, b) = bounds;
+    let panel_w = panel_w.max(0);
+    let panel_h = panel_h.max(0);
+    let half = panel_w / 2;
+    let cx = if panel_w >= r.saturating_sub(l) {
+        l.saturating_add(half)
+    } else {
+        anchor.0.clamp(l.saturating_add(half), r.saturating_sub(panel_w - half))
+    };
+    let top = if panel_h >= b.saturating_sub(t) {
+        t
+    } else {
+        anchor.1.clamp(t, b.saturating_sub(panel_h))
+    };
+    (cx, top)
+}
+
+/// Whether a display rect contains a physical point (half-open, as
+/// monitor rects tile the virtual desktop).
+#[cfg(any(windows, test))]
+fn bounds_contain(bounds: (i32, i32, i32, i32), point: (i32, i32)) -> bool {
+    point.0 >= bounds.0 && point.0 < bounds.2 && point.1 >= bounds.1 && point.1 < bounds.3
+}
+
+/// A right-click toggles compact/detailed only when press and release
+/// land on the same non-action zone. A release over the notch after
+/// pressing in the app underneath, or a right-click on Stop/Mic/Hide,
+/// must not flip the mode.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn right_click_toggles(down: Option<NotchHit>, up: NotchHit) -> bool {
+    down == Some(up)
+        && matches!(up, NotchHit::Idle | NotchHit::TypeBox | NotchHit::ToggleMode | NotchHit::Drag)
+}
+
+/// WM_CHAR delivers UTF-16 code units; a non-BMP character (emoji)
+/// arrives as two messages. `char::from_u32(unit)` silently dropped
+/// both halves. Returns the completed character, if any.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_wm_char(pending: &mut Option<u16>, unit: u16) -> Option<char> {
+    match unit {
+        0xD800..=0xDBFF => {
+            *pending = Some(unit);
+            None
+        }
+        0xDC00..=0xDFFF => {
+            let high = pending.take()? as u32;
+            char::from_u32(0x10000 + ((high - 0xD800) << 10) + (unit as u32 - 0xDC00))
+        }
+        _ => {
+            *pending = None;
+            char::from_u32(unit as u32)
+        }
+    }
+}
+
+/// Drafts are commands, not documents: cap them so a paste (or a held
+/// key) cannot grow an unbounded string the painter re-wraps per frame.
+#[cfg_attr(not(windows), allow(dead_code))]
+const DRAFT_MAX_CHARS: usize = 4000;
+
+/// Insert typed/pasted text into the draft: control characters and
+/// newlines become single spaces (a pasted multi-line prompt is one
+/// command), capped at `DRAFT_MAX_CHARS`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn insert_draft_text(draft: &mut String, text: &str) {
+    let mut count = draft.chars().count();
+    for ch in text.chars() {
+        if count >= DRAFT_MAX_CHARS {
+            return;
+        }
+        // Only characters actually stored consume the cap; a run of
+        // collapsed newlines must not eat the paste that follows it.
+        if ch.is_control() {
+            if !draft.ends_with(' ') && !draft.is_empty() {
+                draft.push(' ');
+                count += 1;
+            }
+        } else {
+            draft.push(ch);
+            count += 1;
+        }
+    }
+}
+
+/// Ctrl+Backspace (WM_CHAR 0x7F): delete trailing spaces, then the word.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn delete_draft_word(draft: &mut String) {
+    // Peek from the end: `chars().last()` rescans the whole draft per
+    // popped character, quadratic on a full-length draft.
+    while draft.chars().next_back().is_some_and(char::is_whitespace) {
+        draft.pop();
+    }
+    while draft.chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+        draft.pop();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -842,8 +1294,11 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
         }
         NotchHit::Stop => {
             let live = live_status(st);
-            let _ = buadive_cursor::emergency_release_all_inputs();
+            // Cancel before releasing, as tray Quit does: releasing
+            // first leaves a window where the still-live run can
+            // dispatch fresh input after the release.
             st.shared.hub.request_cancel();
+            let _ = buadive_cursor::emergency_release_all_inputs();
             st.shared.voice.stop_listening();
             st.shared.harness.lens.clear();
             st.expanded_row = None;
@@ -883,7 +1338,7 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
             {
                 let mut cfg = st.shared.config.write();
                 cfg.notch_mode = cfg.notch_mode.toggled();
-                let _ = cfg.save();
+                save_config_from_notch(&cfg);
             }
             st.expanded_row = None;
             st.hovered_hide = false;
@@ -898,6 +1353,33 @@ fn notch_button(hwnd: Window, phase: ButtonPhase, x: i32, y: i32) {
 
 #[cfg(windows)]
 pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
+    if ch == '\x16' {
+        // Ctrl+V: WM_CHAR carries no text, so read the clipboard —
+        // outside the state lock. Clipboard reads can block on the
+        // owning app; holding the lock through one freezes the notch
+        // thread, its Esc poll and every hit-test behind it.
+        let typing = state_slot()
+            .lock()
+            .as_ref()
+            .is_some_and(|st| st.typing_active);
+        if !typing {
+            return;
+        }
+        let text = arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .unwrap_or_default();
+        {
+            let mut guard = state_slot().lock();
+            let Some(st) = guard.as_mut() else { return };
+            if !st.typing_active {
+                return;
+            }
+            insert_draft_text(&mut st.draft, &text);
+            st.last_tick = Instant::now();
+        }
+        render_and_present(hwnd);
+        return;
+    }
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
     if !st.typing_active {
@@ -908,6 +1390,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             let text = st.draft.trim().to_string();
             st.draft.clear();
             st.typing_active = false;
+            st.pending_surrogate = None;
             let hub = st.shared.hub.clone();
             let session = st.text_session;
             st.text_session = buadive_voice::next_session();
@@ -924,6 +1407,18 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             }
             render_and_present(hwnd);
         }
+        '\x7f' => {
+            delete_draft_word(&mut st.draft);
+            st.last_tick = Instant::now();
+            drop(guard);
+            render_and_present(hwnd);
+        }
+        '\x15' => {
+            st.draft.clear();
+            st.last_tick = Instant::now();
+            drop(guard);
+            render_and_present(hwnd);
+        }
         '\x08' => {
             st.draft.pop();
             st.last_tick = Instant::now();
@@ -935,6 +1430,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
                 st.draft.clear();
             } else {
                 st.typing_active = false;
+                st.pending_surrogate = None;
                 start_animation(hwnd, st);
                 drop(guard);
                 platform::deactivate_focus(hwnd);
@@ -946,7 +1442,7 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
             render_and_present(hwnd);
         }
         c if !c.is_control() => {
-            st.draft.push(c);
+            insert_draft_text(&mut st.draft, &c.to_string());
             st.last_tick = Instant::now();
             drop(guard);
             render_and_present(hwnd);
@@ -956,9 +1452,54 @@ pub(super) fn handle_notch_char(hwnd: Window, ch: char) {
 }
 
 #[cfg(windows)]
+pub(super) fn handle_notch_utf16(hwnd: Window, unit: u16) {
+    let ch = {
+        let mut guard = state_slot().lock();
+        let Some(st) = guard.as_mut() else { return };
+        if !st.typing_active {
+            // A high surrogate seen outside a typing session must not
+            // pair with a low surrogate typed in a later session.
+            st.pending_surrogate = None;
+            return;
+        }
+        decode_wm_char(&mut st.pending_surrogate, unit)
+    };
+    if let Some(ch) = ch {
+        handle_notch_char(hwnd, ch);
+    }
+}
+
+/// Right-press/release pair for the mode toggle (see
+/// `right_click_toggles`). Returns whether the release toggles.
+#[cfg(windows)]
+pub(super) fn notch_right_button(down: bool, x: i32, y: i32) -> bool {
+    let mut guard = state_slot().lock();
+    let Some(st) = guard.as_mut() else { return false };
+    let hit = notch_hit_at(st, x, y);
+    if down {
+        st.right_press = (hit != NotchHit::None).then_some(hit);
+        false
+    } else {
+        right_click_toggles(st.right_press.take(), hit)
+    }
+}
+
+/// Capture loss / cancel mode: a right-press that will never see its
+/// release must not pair with a later release over the notch.
+#[cfg(windows)]
+pub(super) fn notch_cancel_right_press() {
+    if let Some(st) = state_slot().lock().as_mut() {
+        st.right_press = None;
+        st.pending_surrogate = None;
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn handle_notch_kill_focus(hwnd: Window) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
+    st.pending_surrogate = None;
+    st.right_press = None;
     if st.typing_active {
         st.typing_active = false;
         start_animation(hwnd, st);
@@ -966,6 +1507,129 @@ pub(super) fn handle_notch_kill_focus(hwnd: Window) {
         platform::deactivate_focus(hwnd);
         render_and_present(hwnd);
     }
+}
+
+#[test]
+fn screen_answer_suppression_only_clears_output_timestamp() {
+    let live = LiveStatus {
+        running: true,
+        output_text: "done".into(),
+        output_updated_at: Some(Instant::now()),
+        ..LiveStatus::default()
+    };
+    // Caption reads the raw snapshot; the notch view of the same
+    // clone must not hold the notch open for an on-screen reply.
+    let shown = suppress_screen_answer(live.clone(), true);
+    assert!(shown.output_updated_at.is_none());
+    assert!(shown.running && shown.output_text == "done");
+    assert!(live.output_updated_at.is_some(), "raw snapshot untouched");
+    let kept = suppress_screen_answer(live, false);
+    assert!(kept.output_updated_at.is_some());
+}
+
+#[test]
+fn held_escape_fires_once_until_released() {
+    let mut prev = false;
+    let mut fires = 0;
+    for down in [false, true, true, true, false, true, true, false] {
+        let (edge, next) = esc_edge(prev, down, false);
+        prev = next;
+        fires += edge as usize;
+    }
+    assert_eq!(fires, 2, "one fire per press, however long Esc is held");
+    // Synthetic Esc never fires, and a physical key held through the
+    // synthetic window does not fire when the window ends.
+    let (fire, prev) = esc_edge(false, true, true);
+    assert!(!fire);
+    let (fire, _) = esc_edge(prev, true, false);
+    assert!(!fire, "no late fire from a held key");
+}
+
+#[test]
+fn esc_stops_task_or_mic_but_never_while_typing() {
+    assert!(esc_stops(true, true, false, false), "running task");
+    assert!(esc_stops(true, false, true, false), "listening only (notch hidden)");
+    assert!(!esc_stops(true, true, true, true), "Esc belongs to the draft while typing");
+    assert!(!esc_stops(true, false, false, false), "idle: Esc is the app underneath's");
+    assert!(!esc_stops(false, true, true, false), "held Esc does not refire");
+}
+
+#[test]
+fn drag_anchor_clamps_whole_panel_onto_display() {
+    let bounds = (0, 0, 1920, 1080);
+    assert_eq!(clamp_drag_anchor((960, 0), bounds, 300, 36), (960, 0));
+    assert_eq!(clamp_drag_anchor((1919, 1079), bounds, 300, 36), (1770, 1044),
+        "Stop end of the panel stays on-screen");
+    assert_eq!(clamp_drag_anchor((-500, -50), bounds, 300, 36), (150, 0),
+        "drag handle stays on-screen");
+    assert_eq!(clamp_drag_anchor((0, 0), (0, 0, 200, 30), 300, 36), (150, 0),
+        "panel larger than display pins instead of inverting");
+    // Negative-origin second display.
+    assert_eq!(clamp_drag_anchor((-10, 10), (-1920, 0, 0, 1080), 300, 36), (-150, 10));
+    // Extreme virtual-desktop coords (negative-origin multi-monitor)
+    // and degenerate panel sizes must not overflow or invert clamps.
+    assert_eq!(
+        clamp_drag_anchor((i32::MAX, i32::MIN), (-7680, -2160, 7680, 2160), 300, 36),
+        (7530, -2160)
+    );
+    assert_eq!(clamp_drag_anchor((0, 0), (0, 0, 1920, 1080), -10, -5), (0, 0));
+    // Display containment is half-open so tiled monitors don't overlap.
+    assert!(bounds_contain(bounds, (0, 0)));
+    assert!(bounds_contain(bounds, (1919, 1079)));
+    assert!(!bounds_contain(bounds, (1920, 500)), "next display's first column");
+    assert!(!bounds_contain(bounds, (500, 1080)));
+    assert!(bounds_contain((-1920, 0, 0, 1080), (-1, 500)));
+    assert!(!bounds_contain((-1920, 0, 0, 1080), (0, 500)));
+}
+
+#[test]
+fn right_click_toggle_needs_matching_press_on_non_action_zone() {
+    assert!(right_click_toggles(Some(NotchHit::Drag), NotchHit::Drag));
+    assert!(right_click_toggles(Some(NotchHit::Idle), NotchHit::Idle));
+    assert!(!right_click_toggles(None, NotchHit::Drag), "press started underneath");
+    assert!(!right_click_toggles(Some(NotchHit::Drag), NotchHit::Stop), "slid onto Stop");
+    assert!(!right_click_toggles(Some(NotchHit::Stop), NotchHit::Stop), "right-clicking Stop");
+    assert!(!right_click_toggles(Some(NotchHit::Mic), NotchHit::Mic));
+}
+
+#[test]
+fn wm_char_surrogate_pairs_decode_and_lone_halves_drop() {
+    let mut pending = None;
+    assert_eq!(decode_wm_char(&mut pending, 'a' as u16), Some('a'));
+    // U+1F600 as a surrogate pair.
+    assert_eq!(decode_wm_char(&mut pending, 0xD83D), None);
+    assert_eq!(decode_wm_char(&mut pending, 0xDE00), Some('\u{1F600}'));
+    assert_eq!(decode_wm_char(&mut pending, 0xDE00), None, "lone low surrogate");
+    assert_eq!(decode_wm_char(&mut pending, 0xD83D), None);
+    assert_eq!(decode_wm_char(&mut pending, 'x' as u16), Some('x'),
+        "unpaired high surrogate does not eat the next char");
+}
+
+#[test]
+fn draft_insert_sanitizes_paste_and_caps_length() {
+    let mut draft = String::new();
+    insert_draft_text(&mut draft, "open\n\tyoutube\r\nand search");
+    assert_eq!(draft, "open youtube and search");
+    let mut big = String::new();
+    insert_draft_text(&mut big, &"x".repeat(DRAFT_MAX_CHARS + 500));
+    assert_eq!(big.chars().count(), DRAFT_MAX_CHARS);
+    // Collapsed control characters must not consume the cap: a paste
+    // padded with blank lines still delivers its actual text.
+    let mut padded = "open".to_string();
+    insert_draft_text(&mut padded, &format!("{}youtube", "\n".repeat(DRAFT_MAX_CHARS + 500)));
+    assert_eq!(padded, "open youtube");
+}
+
+#[test]
+fn ctrl_backspace_deletes_one_word() {
+    let mut draft = "open youtube and search ".to_string();
+    delete_draft_word(&mut draft);
+    assert_eq!(draft, "open youtube and ");
+    delete_draft_word(&mut draft);
+    assert_eq!(draft, "open youtube ");
+    let mut empty = String::new();
+    delete_draft_word(&mut empty);
+    assert!(empty.is_empty());
 }
 
 #[test]
@@ -1008,6 +1672,147 @@ fn passive_notch_claims_only_stop_hide_mic_and_drag() {
     assert!(drag_handle(37.9, 35.9));
     assert!(!drag_handle(38.0, 18.0), "body of a passive bar passes through");
     assert!(!drag_handle(10.0, COMPACT_H as f32), "drawer below the bar passes through");
+}
+
+#[test]
+fn contention_cache_never_claims_a_passive_bar_body() {
+    let mut motion = NotchMotion::default();
+    motion.open.value = 1.0;
+    let passive = InteractiveGeometry {
+        scale: 1.0,
+        motion,
+        expanded: true,
+        typing: false,
+        passive: true,
+        compact: true,
+        compact_out: false,
+        running: true,
+        listening: false,
+    };
+    let zones = interactive_zones(&passive);
+    // Body of the bar (over the tabs underneath): transparent.
+    assert!(!zones.contains(150, 18));
+    assert!(!zones.contains(100, 30));
+    // Drag handle, Mic and Stop stay claimable under contention,
+    // including Stop's inclusive edge pixel.
+    assert!(zones.contains(10, 18), "drag handle");
+    assert!(zones.contains(254, 18), "mic");
+    assert!(zones.contains(280, 18), "stop");
+    assert!(zones.contains(297, 18), "stop inclusive right edge");
+    // Rounded corners and just-past-the-shape points pass through,
+    // exactly as the uncontended hit-test answers.
+    assert!(!zones.contains(1, 35), "bottom-left rounded corner");
+    assert!(!zones.contains(38, 18), "drag handle ends at 38");
+    assert!(!zones.contains(300, 18), "past the right edge");
+    assert!(!zones.contains(10, 36), "past the bottom edge");
+    // Empty cache (never rendered / hidden) is transparent everywhere.
+    assert!(!InteractiveZones::default().contains(10, 18));
+
+    // Mid-animation only the drag handle is claimable.
+    let mut mid = passive;
+    mid.motion.open.value = 0.5;
+    let zones = interactive_zones(&mid);
+    assert!(zones.contains(10, 18));
+    assert!(!zones.contains(150, 18));
+    assert!(!zones.contains(280, 18), "stop inert mid-animation");
+
+    // Typing genuinely claims the whole shape — but not its corners.
+    let mut typing = passive;
+    typing.typing = true;
+    typing.passive = false;
+    let zones = interactive_zones(&typing);
+    assert!(zones.contains(150, 18));
+    assert!(!zones.contains(1, 35), "typing corner still transparent");
+    assert!(!zones.contains(300, 18));
+
+    // Fractional scale: Stop's inclusive edge is 297 * 1.75 = 519.75
+    // physical px, so column 519 claims and 520 passes through. A
+    // half-pixel extension overclaimed 520 under contention.
+    let mut scaled = passive;
+    scaled.scale = 1.75;
+    let zones = interactive_zones(&scaled);
+    assert!(zones.contains(519, 31), "stop edge column at 1.75x");
+    assert!(!zones.contains(520, 31), "past stop edge at 1.75x");
+}
+
+#[test]
+fn hit_status_projection_matches_the_old_hit_test_inputs() {
+    // (typing, pref_compact, running, listening, compact_out,
+    //  detailed_out, cli_booting) -> compact, exactly the formula
+    // hit_test_expanded used to re-derive per mouse move.
+    let cases = [
+        ((false, true, false, false, false, false, false), true),
+        ((false, false, true, false, false, false, false), false),
+        ((true, false, true, false, false, false, false), true),
+        ((false, false, false, false, false, false, true), true),
+        ((false, false, true, false, false, false, true), false),
+        ((false, false, false, true, false, false, true), false),
+        ((false, false, false, false, true, false, true), false),
+        ((false, false, false, false, false, true, true), false),
+    ];
+    for ((typing, pref, running, listening, out, detailed, cli), compact) in cases {
+        assert_eq!(
+            effective_compact(typing, pref, running, listening, out || detailed, cli),
+            compact,
+            "{typing} {pref} {running} {listening} {out} {detailed} {cli}"
+        );
+        // The projection carries the painted compact verbatim, even
+        // where it differs from the formula (closing override,
+        // speech-model reloading): hit geometry must match paint.
+        let hit = HitStatus::project(running, listening, !compact, out);
+        assert_eq!(hit.compact, !compact);
+        assert_eq!((hit.running, hit.listening, hit.compact_out), (running, listening, out));
+    }
+    // The projection is four Copy booleans: the mouse path cannot
+    // clone a LiveStatus through it, by construction.
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<HitStatus>();
+    assert_eq!(std::mem::size_of::<HitStatus>(), 4);
+}
+
+#[test]
+fn passive_hit_geometry_answers_from_the_projection_alone() {
+    let mut motion = NotchMotion::default();
+    motion.open.value = 1.0;
+    let running_compact = HitStatus { running: true, listening: false, compact: true, compact_out: false };
+    let hit = |status, x, y| hit_test_expanded_geom(motion, 1.0, None, false, status, x, y);
+    // Passive compact bar, running: Stop/Mic/Drag claim, body passes
+    // through on Windows (on other platforms the body toggles mode).
+    assert_eq!(hit(running_compact, 280, 18), NotchHit::Stop);
+    assert_eq!(hit(running_compact, 254, 18), NotchHit::Mic);
+    if cfg!(windows) {
+        // Passive bar: drag handle claims, body passes through.
+        assert_eq!(hit(running_compact, 10, 18), NotchHit::Drag);
+        assert_eq!(hit(running_compact, 150, 18), NotchHit::None);
+    } else {
+        assert_eq!(hit(running_compact, 150, 18), NotchHit::ToggleMode);
+    }
+    // Idle: no Stop, Mic moves to the end slot.
+    let idle = HitStatus { compact: true, ..HitStatus::default() };
+    assert_eq!(hit(idle, 278, 18), NotchHit::Mic);
+    // Compact output drawer: Hide claims only while the drawer is open.
+    let mut drawer = motion;
+    drawer.drawer.value = 40.0;
+    let with_out = HitStatus { compact: true, compact_out: true, ..HitStatus::default() };
+    assert_eq!(
+        hit_test_expanded_geom(drawer, 1.0, None, false, with_out, 269, 51),
+        NotchHit::HideOutput
+    );
+    // Detailed passive: Stop at its detailed bounds, body is drag-only.
+    let detailed = HitStatus { running: true, ..HitStatus::default() };
+    let mut detailed_motion = motion;
+    detailed_motion.detail.value = 1.0;
+    assert_eq!(
+        hit_test_expanded_geom(detailed_motion, 1.0, None, false, detailed, 422, 20),
+        NotchHit::Stop
+    );
+    // Mid-animation is inert however the projection looks.
+    let mut mid = motion;
+    mid.open.value = 0.5;
+    assert_eq!(
+        hit_test_expanded_geom(mid, 1.0, None, false, running_compact, 280, 18),
+        NotchHit::None
+    );
 }
 
 #[test]
@@ -1085,32 +1890,63 @@ fn reveal(progress: f32, start: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+/// The snapshots one animation frame is sized and painted from.
+/// Tick and render share them: each used to clone its own
+/// `LiveStatus` and `VoiceUiState` (five heap strings apiece), so a
+/// frame paid twice and could paint state the tick never sized for.
+struct FrameSnapshot {
+    live: LiveStatus,
+    voice: buadive_voice::VoiceUiState,
+    /// Provider startup label and compact preference as the tick
+    /// read them; render used to re-clone/re-read both per frame.
+    provider_startup: Option<String>,
+    pref_compact: bool,
+}
+
 fn tick_notch_animation(hwnd: Window) {
-    {
+    let frame = {
         let mut guard = state_slot().lock();
         let Some(st) = guard.as_mut() else { return };
         let dt = st.last_tick.elapsed().as_secs_f32().min(0.05);
         st.last_tick = Instant::now();
-        let voice = st.shared.voice.ui_state();
+        st.shared.voice.ui_state_into(&mut st.voice_buf);
+        let voice = std::mem::take(&mut st.voice_buf);
+        let raw_live = st.shared.harness.status();
         #[cfg(unix)]
-        update_caption(st);
-        let live = live_status(st);
-        if live.running
-            && !buadive_cursor::is_synthetic_escape_active()
-            && escape_down()
-        {
+        update_caption(st, &raw_live);
+        let live = notch_live(st, raw_live);
+        // Edge-triggered: a held Esc cancels once, not on every animation tick
+        // (each repeat bumped cancel epochs and re-broadcast Stop).
+        let (esc_edge, esc_prev) = esc_edge(
+            st.esc_prev,
+            escape_down(),
+            buadive_cursor::is_synthetic_escape_active(),
+        );
+        st.esc_prev = esc_prev;
+        let listening = st.shared.voice.is_listening();
+        if esc_stops(esc_edge, live.running, listening, st.typing_active) {
+            if live.running {
+                st.shared.hub.request_cancel_once();
+            }
             let _ = buadive_cursor::emergency_release_all_inputs();
             st.shared.harness.lens.clear();
-            st.shared.hub.request_cancel();
+            if listening {
+                st.shared.voice.stop_listening();
+            }
+            st.stop_flash_until = Some(Instant::now() + Duration::from_millis(240));
         }
-        let listening = st.shared.voice.is_listening();
         let active_provider = st.shared.config.read().provider.clone();
         let cli_startup = st
             .shared
             .harness
             .providers
             .startup_status_for(&active_provider);
-        let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
+        // Same definition the render paints with (speech-model
+        // reloading included), so tick sizing, paint and hit-test
+        // cannot disagree about compactness during a reload.
+        let cli_booting = cli_startup.is_some()
+            || voice.reloading
+            || live.activity == Activity::StartingCli;
         let compact_output_visible = is_compact_output_visible(
             &live.output_text,
             live.output_updated_at,
@@ -1189,8 +2025,14 @@ fn tick_notch_animation(hwnd: Window) {
                 ensure_timer(hwnd, st, false);
             }
         }
-    }
-    render_and_present(hwnd);
+        FrameSnapshot {
+            live,
+            voice,
+            provider_startup: cli_startup,
+            pref_compact,
+        }
+    };
+    render_and_present_live(hwnd, Some(frame));
 }
 
 fn resolve_speech_text(
@@ -1222,30 +2064,79 @@ fn flash_strength(since_start: f32, since_last: f32) -> f32 {
 }
 
 fn render_and_present(hwnd: Window) {
+    render_and_present_live(hwnd, None);
+}
+
+/// `frame` is the animation tick's snapshot, reused so a frame
+/// clones `LiveStatus`/`VoiceUiState` once; standalone renders
+/// (mouse, tray, wake) pass `None` and clone fresh as before.
+fn render_and_present_live(hwnd: Window, frame: Option<FrameSnapshot>) {
     let mut guard = state_slot().lock();
     let Some(st) = guard.as_mut() else { return };
     // Presenting would show the window again. The animation tick still runs while hidden,
     // because it is also what watches for Esc during a task.
     if st.shared.config.read().hide_notch {
+        if let Some(frame) = frame {
+            st.voice_buf = frame.voice;
+        }
+        #[cfg(windows)]
+        clear_interactive_cache();
+        // No transient input survives hiding: a stale right-press or
+        // drag would fire on the next release, and a typing session
+        // left active would swallow Esc (the hidden kill switch)
+        // into an invisible draft.
         st.press_origin = None;
+        st.right_press = None;
+        st.pending_surrogate = None;
+        st.drag = None;
+        let was_typing = std::mem::replace(&mut st.typing_active, false);
         st.motion.pressed = false;
         st.tracking_mouse = false;
         st.hovered_row = None;
         st.hovered_stop = false;
         st.hovered_hide = false;
         drop(guard);
+        #[cfg(windows)]
+        {
+            if was_typing {
+                platform::deactivate_focus(hwnd);
+            }
+            // A press/drag in flight when the notch hides must not
+            // keep mouse capture on a hidden window: capture would
+            // swallow clicks meant for the app underneath until the
+            // button happened to be released over it.
+            platform::release_capture(hwnd);
+        }
+        let _ = was_typing;
         hide(hwnd);
         return;
     }
-    let voice = st.shared.voice.ui_state();
-    let live = live_status(st);
+    let (live, voice, provider_startup, pref_compact) = match frame {
+        Some(frame) => (
+            frame.live,
+            frame.voice,
+            frame.provider_startup,
+            frame.pref_compact,
+        ),
+        None => {
+            let active_provider = st.shared.config.read().provider.clone();
+            let provider_startup = st
+                .shared
+                .harness
+                .providers
+                .startup_status_for(&active_provider);
+            let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
+            st.shared.voice.ui_state_into(&mut st.voice_buf);
+            (
+                live_status(st),
+                std::mem::take(&mut st.voice_buf),
+                provider_startup,
+                pref_compact,
+            )
+        }
+    };
     let listening = st.shared.voice.is_listening();
-    let active_provider = st.shared.config.read().provider.clone();
-    let cli_startup = st
-        .shared
-        .harness
-        .providers
-        .startup_status_for(&active_provider)
+    let cli_startup = provider_startup
         .or_else(|| voice.reloading.then(|| "Loading speech model…".to_string()));
     let cli_booting = cli_startup.is_some() || live.activity == Activity::StartingCli;
     let compact_output_visible = is_compact_output_visible(
@@ -1258,7 +2149,6 @@ fn render_and_present(hwnd: Window) {
             && !live.output_text.trim().is_empty()
             && at.elapsed() < Duration::from_secs(OUTPUT_HOLD_SECS)
     });
-    let pref_compact = st.shared.config.read().notch_mode == NotchMode::Compact;
     let output_active = if pref_compact {
         compact_output_visible
     } else {
@@ -1270,6 +2160,21 @@ fn render_and_present(hwnd: Window) {
     } else {
         is_effective_compact(st, live.running, listening, output_active, cli_booting)
     };
+    // Refresh the hit-test projection from this frame's values:
+    // the mouse path then answers from four Copy booleans instead
+    // of cloning LiveStatus per WM_NCHITTEST/WM_SETCURSOR/hover.
+    st.hit_status = HitStatus::project(
+        live.running,
+        listening,
+        compact,
+        compact_output_visible,
+    );
+    // The state lock is held for the whole paint+present below, which
+    // is exactly when WM_NCHITTEST contends: publish this frame's
+    // interactive zones first so contention never claims the whole
+    // rect.
+    #[cfg(windows)]
+    publish_interactive_cache(st);
     #[cfg(target_os = "linux")]
     let speaking = listening && voice.last_voice_frame.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
     #[cfg(not(target_os = "linux"))]
@@ -1325,6 +2230,8 @@ fn render_and_present(hwnd: Window) {
     ) {
         present(hwnd, &frame, st.scale, if st.motion.open.value < 0.01 { 0.0 } else { st.motion.lift.value }, st.anchor);
     }
+    // Hand the snapshot buffer back for the next frame.
+    st.voice_buf = voice;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2592,14 +3499,18 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
 fn tray_menu_opens_or_quits_and_ignores_dismissal() {
     let run = |id| {
         let (open, quit) = (AtomicBool::new(false), AtomicBool::new(false));
+        let hub = SteeringHub::new();
         if let Some(command) = TrayCommand::from_id(id) {
-            command.signal(&open, &quit);
+            command.signal(&open, &quit, &hub);
         }
-        (open.into_inner(), quit.into_inner())
+        (open.into_inner(), quit.into_inner(), hub.is_cancelled())
     };
-    assert_eq!(run(TrayCommand::Open.id()), (true, false));
-    assert_eq!(run(TrayCommand::Quit.id()), (false, true));
-    assert_eq!(run(0), (false, false), "0 means the menu was dismissed");
+    assert_eq!(run(TrayCommand::Open.id()), (true, false, false));
+    assert_eq!(run(TrayCommand::Quit.id()), (false, true, true),
+        "quit cancels the run at the signal site");
+    assert_eq!(run(0), (false, false, false), "0 means the menu was dismissed");
+    assert!(TrayCommand::ResetPos.restores_focus());
+    assert!(!TrayCommand::Open.restores_focus());
 }
 
 pub fn preview(path: &str) -> Result<()> {

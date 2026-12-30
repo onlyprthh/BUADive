@@ -10,6 +10,7 @@ mod companion;
 mod instance;
 mod mcp;
 mod notch;
+mod speech_feedback;
 mod startup;
 #[cfg(target_os = "linux")]
 mod voice_route;
@@ -17,11 +18,11 @@ mod voice_route;
 use anyhow::Result;
 use buadive_agent::{
     run_dive_arena, run_sandbox_deterministic_tests, run_sandbox_window_process, run_test_case,
-    AgentHarness, TestMode, ToolExecutor,
+    AgentHarness, ConfirmCancel, TestMode, ToolExecutor,
 };
 use buadive_core::{
-    AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SteerEvent, SteerSignal, SteeringHub,
-    TraceStore,
+    AppConfig, NetworkMonitor, ProviderKind, ReasoningEffort, SteerEvent, SteerSignal, SteerSource,
+    SteeringHub, TraceStore,
 };
 use buadive_cursor::{AppCatalog, CursorAnimator};
 use buadive_providers::{probe_all_providers, ProviderEngine};
@@ -29,8 +30,9 @@ use buadive_uia::{UiaEngine, UiaEventWatcher};
 use buadive_voice::{TranscribeEngine, VoiceEngine};
 use clap::{Parser, Subcommand};
 use parking_lot::RwLock;
+use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -58,6 +60,9 @@ enum Commands {
         /// Start silently in the system tray with Dynamic Notch active (used for login startup)
         #[arg(long)]
         background: bool,
+        /// Internal: launched by an update restart; wait for the old copy to exit
+        #[arg(long, hide = true)]
+        update_successor: bool,
     },
     /// Run a live desktop task and print the full observability trace + timings
     Run {
@@ -226,7 +231,7 @@ fn main() -> Result<()> {
     if cli.command.is_none() {
         let path = std::env::current_exe()?;
         if package::is_setup(&path) {
-            let result = package::setup(&path, true);
+            let result = package::setup(&path, true, false);
             if let Err(e) = &result { package::report_error(e); }
             return result;
         }
@@ -244,10 +249,10 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    match cli.command.unwrap_or(Commands::Gui { background: false }) {
+    match cli.command.unwrap_or(Commands::Gui { background: false, update_successor: false }) {
         #[cfg(target_os = "linux")]
         Commands::Control { action } => notch::control(&action),
-        Commands::Gui { background } => run_gui(rt, background),
+        Commands::Gui { background, update_successor } => run_gui(rt, background, update_successor),
         Commands::Run {
             goal,
             provider,
@@ -306,13 +311,15 @@ fn main() -> Result<()> {
                 let uia = UiaEngine::start()?;
                 let apps = AppCatalog::new_indexed();
                 let exec = ToolExecutor::new(uia, None, apps);
+                let cfg = AppConfig::load();
+                let arena_hub = SteeringHub::new();
                 let harness = AgentHarness::new(
                     ProviderEngine::new(),
                     exec,
                     TraceStore::new(),
-                    SteeringHub::new(),
-                );
-                let cfg = AppConfig::load();
+                    arena_hub.clone(),
+                )
+                .with_confirm_handler(confirm_handler_detached(Some(arena_hub)));
                 let results = rt.block_on(run_sandbox_deterministic_tests(&harness, &cfg));
                 let mut all_ok = true;
                 for r in &results {
@@ -417,8 +424,331 @@ fn run_desktop_task(
     rt.block_on(waiter)??
 }
 
-fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()> {
-    let Some(instance) = instance::claim(&AppConfig::config_path()).map(Arc::new) else {
+/// The confirmation handler for every harness built in main. A harness
+/// without a handler must never be the reason a consequential action runs:
+/// GUI, CLI, test-suite and arena harnesses all install one, and the card
+/// itself denies on timeout / no decision (see confirm::CONFIRM_TIMEOUT).
+fn ask_confirmation(
+    action: &str,
+    target: &str,
+    detail: &str,
+    voice: Option<VoiceEngine>,
+    hub: Option<SteeringHub>,
+    cancel: &ConfirmCancel,
+) -> confirm::ConfirmOutcome {
+    confirm::request_human_confirmation_live(
+        &confirm::ConfirmRequest {
+            action: action.to_string(),
+            target: target.to_string(),
+            detail: detail.to_string(),
+        },
+        voice,
+        hub,
+        Some(cancel.clone()),
+    )
+}
+
+/// Bypass-all applied to a freshly loaded config, so a detached
+/// (CLI/arena/test) handler never saves its stale startup snapshot
+/// over settings the GUI changed in the meantime (notch position,
+/// mode, provider, keys).
+fn apply_bypass(mut fresh: AppConfig) -> AppConfig {
+    fresh.confirm_dialog_enabled = false;
+    fresh
+}
+
+/// GUI handler: reads and writes the live shared config.
+fn confirm_handler(
+    cfg: Arc<RwLock<AppConfig>>,
+    voice: Option<VoiceEngine>,
+    hub: Option<SteeringHub>,
+) -> impl Fn(&str, &str, &str, &ConfirmCancel) -> bool + Send + Sync {
+    move |action, target, detail, cancel| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        // Respect live config toggle even if flipped mid-run via "Bypass all"
+        if !cfg.read().confirm_dialog_enabled {
+            return true;
+        }
+        match ask_confirmation(action, target, detail, voice.clone(), hub.clone(), cancel) {
+            confirm::ConfirmOutcome::Approved => !cancel.is_cancelled(),
+            // A Bypass-all click that lands after Stop must not
+            // persist: the commit is fenced against cancellation.
+            confirm::ConfirmOutcome::BypassAll => cancel.commit_if_live(|| {
+                let mut c = cfg.write();
+                c.confirm_dialog_enabled = false;
+                // Serialized with other processes' whole-config
+                // saves; a contended lock leaves the in-memory
+                // bypass in force and the disk value for the next
+                // save, never a clobbered config.
+                let saved = instance::with_config_save_lock(
+                    &AppConfig::config_path(),
+                    Duration::from_secs(5),
+                    || c.save(),
+                );
+                if saved.is_none() {
+                    tracing::warn!("Bypass-all not saved: config save lock contended");
+                }
+            }),
+            confirm::ConfirmOutcome::Denied => false,
+        }
+    }
+}
+
+/// Detached handler for harnesses with no live config (CLI, arena,
+/// test suite): the toggle is re-read from disk per request and
+/// Bypass-all is saved onto a fresh load, never a startup snapshot.
+fn confirm_handler_detached(
+    hub: Option<SteeringHub>,
+) -> impl Fn(&str, &str, &str, &ConfirmCancel) -> bool + Send + Sync {
+    move |action, target, detail, cancel| {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        if !AppConfig::load().confirm_dialog_enabled {
+            return true;
+        }
+        match ask_confirmation(action, target, detail, None, hub.clone(), cancel) {
+            confirm::ConfirmOutcome::Approved => !cancel.is_cancelled(),
+            confirm::ConfirmOutcome::BypassAll => cancel.commit_if_live(|| {
+                // Load-modify-save under the cross-process save
+                // lock: a GUI commit landing between the load and
+                // the save would otherwise be reverted wholesale.
+                let saved = instance::with_config_save_lock(
+                    &AppConfig::config_path(),
+                    Duration::from_secs(5),
+                    || apply_bypass(AppConfig::load()).save(),
+                );
+                if saved.is_none() {
+                    tracing::warn!("Bypass-all not saved: config save lock contended");
+                }
+            }),
+            confirm::ConfirmOutcome::Denied => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchGate {
+    Run,
+    Hold,
+    Drop,
+}
+
+/// User intent arriving while a run is active is held, never dropped;
+/// a cancel epoch change while held makes it stale.
+fn dispatch_gate(running: bool, epoch_changed: bool) -> DispatchGate {
+    if epoch_changed {
+        DispatchGate::Drop
+    } else if running {
+        DispatchGate::Hold
+    } else {
+        DispatchGate::Run
+    }
+}
+
+/// Distinct user intents held while a run started outside dispatch
+/// (companion test) owns the harness. Bounded so a long external run
+/// cannot turn the 256-slot steering broadcast into the queue: the
+/// dispatch receiver keeps draining into here instead of blocking
+/// head-of-line, where later speech lagged out of the broadcast or
+/// surfaced as steering for the held run once it finally started.
+const MAX_HELD_INTENTS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldPush {
+    Queued,
+    /// A newer revision of an already-held utterance replaced it in
+    /// place: partials are cumulative, so queueing every revision
+    /// would replay stale drafts as separate runs.
+    Coalesced,
+    /// Queue was full of distinct intents; the oldest was dropped.
+    /// FIFO, not latest-wins: each distinct utterance is a command
+    /// the user actually gave, and silently keeping only the newest
+    /// would lose the rest. Overflow drops the stalest command and
+    /// is surfaced by the caller, never silent.
+    DroppedOldest,
+}
+
+#[derive(Default)]
+struct HeldIntents {
+    /// (cancel epoch at receipt, intent) in arrival order.
+    queue: VecDeque<(u64, SteerEvent)>,
+}
+
+impl HeldIntents {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn push(&mut self, ev: SteerEvent, epoch: u64) -> HeldPush {
+        // Same utterance still being revised (voice partial -> final,
+        // typed draft partial -> final): latest revision wins, queue
+        // position kept. A held final is never revised: the next
+        // final in the same session is a new command.
+        if let Some(slot) = self.queue.iter_mut().find(|(_, held)| {
+            !held.is_final
+                && held.session.is_some()
+                && held.session == ev.session
+                && held.utterance == ev.utterance
+                && (held.utterance.is_some()
+                    || matches!(held.source, SteerSource::TextPartial | SteerSource::TextFinal))
+        }) {
+            *slot = (epoch, ev);
+            return HeldPush::Coalesced;
+        }
+        let overflow = self.queue.len() >= MAX_HELD_INTENTS;
+        if overflow {
+            self.queue.pop_front();
+        }
+        self.queue.push_back((epoch, ev));
+        if overflow {
+            HeldPush::DroppedOldest
+        } else {
+            HeldPush::Queued
+        }
+    }
+
+    /// A cancel epoch change while held makes earlier intent stale:
+    /// Stop means the speech before it must not run afterwards.
+    /// Speech received after the cancel carries the new epoch and
+    /// survives. Returns how many were dropped.
+    fn drop_stale(&mut self, epoch: u64) -> usize {
+        let before = self.queue.len();
+        self.queue.retain(|(held_epoch, _)| *held_epoch == epoch);
+        before - self.queue.len()
+    }
+
+    fn pop_front(&mut self, epoch: u64) -> Option<SteerEvent> {
+        self.drop_stale(epoch);
+        self.queue.pop_front().map(|(_, ev)| ev)
+    }
+}
+
+/// Runs started outside dispatch (companion tests — the only GUI
+/// starters besides dispatch itself) announce themselves here, so
+/// dispatch waits on a notification instead of polling
+/// `harness.status()` — a full `LiveStatus` clone — every 50 ms
+/// while holding an intent. The guard is acquired before the run
+/// is spawned, so the gate is active before `running` can flip.
+#[derive(Clone, Default)]
+pub(crate) struct ExternalRunGate {
+    active: Arc<AtomicUsize>,
+    idle: Arc<tokio::sync::Notify>,
+}
+
+pub(crate) struct ExternalRunGuard {
+    gate: ExternalRunGate,
+}
+
+impl ExternalRunGate {
+    pub(crate) fn acquire(&self) -> ExternalRunGuard {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        ExternalRunGuard { gate: self.clone() }
+    }
+
+    fn active(&self) -> bool {
+        self.active.load(Ordering::SeqCst) > 0
+    }
+
+    /// Resolves once no external run is active. Registering the
+    /// waiter before re-checking the count closes the race where
+    /// the last guard drops between the check and the await.
+    async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.active() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for ExternalRunGuard {
+    fn drop(&mut self) {
+        if self.gate.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.gate.idle.notify_waiters();
+        }
+    }
+}
+
+/// Run one dispatched intent (fresh or held) in the continuous
+/// session. Steering during the run arrives on `events`, which the
+/// harness drains itself.
+async fn run_dispatch_intent(
+    runner: &AgentHarness,
+    settings: &Arc<RwLock<AppConfig>>,
+    new_session_bg: &Arc<AtomicBool>,
+    active_session: &mut Option<buadive_agent::AgentRunOutcome>,
+    events: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    speaker: &speech_feedback::FeedbackSpeaker,
+    ev: SteerEvent,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let enabled = settings.read().jev_voice_filter;
+        if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text))
+            .await
+        {
+            return;
+        }
+    }
+    if new_session_bg.swap(false, Ordering::SeqCst) {
+        *active_session = None;
+    }
+    notch::wake();
+    let config = settings.read().clone();
+    let run_started = std::time::Instant::now();
+    match runner
+        .run_with_events(ev, config, None, active_session.as_ref(), events)
+        .await
+    {
+        Ok(outcome) => {
+            *active_session = Some(outcome);
+            // Spoken feedback (Silent by default): speak this
+            // run's final reply through the guard the voice
+            // worker echo-suppresses against. The status clone
+            // is one per finished run, never per frame.
+            let status = runner.status();
+            speaker.offer_final_reply(
+                &status.output_text,
+                status.output_updated_at,
+                run_started,
+                status.running,
+            );
+            notch::wake();
+        }
+        Err(e) => {
+            speaker.offer_message(&format!("Error. {e}"));
+            runner.set_status_text(format!("Error: {e:#}"));
+            notch::wake();
+        }
+    }
+}
+
+/// Wire the voice worker's navigation allowlists on every platform.
+/// The predicates themselves are platform-scoped (workspace/launcher
+/// commands only parse on Linux; complete scroll commands and the
+/// allowlisted home pages are shared), so gating the wiring on Linux
+/// only withheld the short end-pause and early dispatch from Windows
+/// voice for no safety gain. The voice crate still decides whether
+/// to consult them per platform.
+fn voice_hub(hub: SteeringHub) -> SteeringHub {
+    hub.with_short_pause(buadive_agent::controller::short_navigation_request)
+        .with_early_navigation(buadive_agent::controller::early_navigation_request)
+}
+
+fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool, update_successor: bool) -> Result<()> {
+    let Some(instance) = instance::claim_for_launch(&AppConfig::config_path(), update_successor, start_in_background).map(Arc::new) else {
         return Ok(());
     };
     updates::cleanup_stale();
@@ -447,40 +777,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     if let Some(ref w) = watcher {
         executor = executor.with_uia_signal(w.change_signal());
     }
-    let voice_hub = hub.clone();
-    #[cfg(target_os = "linux")]
-    let voice_hub = voice_hub
-        .with_short_pause(buadive_agent::controller::short_navigation_request)
-        .with_early_navigation(buadive_agent::controller::early_navigation_request);
+    let voice_hub = voice_hub(hub.clone());
     let voice = VoiceEngine::start(cfg.read().voice.clone(), voice_hub);
-    let confirm_cfg = Arc::clone(&cfg);
-    let confirm_voice = voice.clone();
-    let confirm_hub = hub.clone();
     let mut harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
-        .with_confirm_handler(move |action, target, detail| {
-            // Respect live config toggle even if flipped mid-run via "Bypass all"
-            if !confirm_cfg.read().confirm_dialog_enabled {
-                return true;
-            }
-            match confirm::request_human_confirmation_live(
-                &confirm::ConfirmRequest {
-                    action: action.to_string(),
-                    target: target.to_string(),
-                    detail: detail.to_string(),
-                },
-                Some(confirm_voice.clone()),
-                Some(confirm_hub.clone()),
-            ) {
-                confirm::ConfirmOutcome::Approved => true,
-                confirm::ConfirmOutcome::BypassAll => {
-                    let mut c = confirm_cfg.write();
-                    c.confirm_dialog_enabled = false;
-                    let _ = c.save();
-                    true
-                }
-                confirm::ConfirmOutcome::Denied => false,
-            }
-        });
+        .with_confirm_handler(confirm_handler(
+            Arc::clone(&cfg),
+            Some(voice.clone()),
+            Some(hub.clone()),
+        ));
     if let Some(ref w) = watcher {
         harness = harness.with_dom_watch_flag(w.active_flag());
         let _guard = rt.enter();
@@ -572,6 +876,14 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                     Ok(ev) if ev.signal == SteerSignal::Stop && stop_hub.is_cancelled() => {
                         let _ = buadive_cursor::emergency_release_all_inputs();
                     }
+                    // Lagged may have swallowed the Stop itself: surface it and
+                    // recover from the hub's cancelled state, never silently skip.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!("Stop watcher lagged, {skipped} steering events skipped");
+                        if stop_hub.is_cancelled() {
+                            let _ = buadive_cursor::emergency_release_all_inputs();
+                        }
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     _ => {}
                 }
@@ -579,17 +891,63 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         });
     }
     let runner = harness.clone();
+    let speaker = speech_feedback::FeedbackSpeaker::new(voice.speech_guard().clone());
     let settings = Arc::clone(&cfg);
     let new_session_signal = Arc::new(AtomicBool::new(false));
     let new_session_bg = Arc::clone(&new_session_signal);
+    let external_runs = ExternalRunGate::default();
+    let dispatch_gate_runs = external_runs.clone();
     rt.spawn(async move {
         let mut active_session: Option<buadive_agent::AgentRunOutcome> = None;
+        // Intent held while an external run owns the harness. The
+        // receiver keeps draining into this queue (see HeldIntents):
+        // blocking on the first held intent used to strand every
+        // later utterance in the 256-slot broadcast, where it lagged
+        // out or became steering for the held run once it started.
+        let mut held = HeldIntents::default();
         loop {
-            let ev = match events.recv().await {
-                #[cfg(target_os = "linux")]
+            // Run the oldest held intent once the external run ends.
+            // The gate wakes us; `status()` is cloned once per pop
+            // attempt as a safety net for a run that somehow started
+            // without the gate, never polled on a timer. Such a run
+            // re-triggers the attempt on the next drained event.
+            if !held.is_empty() && !dispatch_gate_runs.active() {
+                if runner.status().running {
+                    // Unannounced external run still going: fall
+                    // through and keep draining until it ends.
+                } else if let Some(ev) = held.pop_front(runner.hub.cancel_epoch()) {
+                    run_dispatch_intent(
+                        &runner,
+                        &settings,
+                        &new_session_bg,
+                        &mut active_session,
+                        &mut events,
+                        &speaker,
+                        ev,
+                    )
+                    .await;
+                    continue;
+                }
+            }
+            // While holding, also wake when the external run ends so
+            // the held intent runs even if no further speech arrives.
+            // Only select on the gate while it is actually active:
+            // wait_idle resolves immediately when idle, which would
+            // spin this loop (and its status clone) if an unannounced
+            // run were the thing holding us.
+            let received = if held.is_empty() || !dispatch_gate_runs.active() {
+                events.recv().await
+            } else {
+                tokio::select! {
+                    biased;
+                    received = events.recv() => received,
+                    _ = dispatch_gate_runs.wait_idle() => continue,
+                }
+            };
+            let ev = match received {
                 Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
-                    if !runner.status().running {
+                    if held.is_empty() && !dispatch_gate_runs.active() && !runner.status().running {
                         let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
                         tokio::spawn(async move {
@@ -600,31 +958,69 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 }
                 Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
                 Ok(ev) if ev.is_user_intent() => ev,
+                // Stop (or any cancel) invalidates held speech from
+                // before it; purge now instead of at pop time so the
+                // queue bound is spent on live intent.
+                Ok(ev) if ev.signal == SteerSignal::Stop => {
+                    let dropped = held.drop_stale(runner.hub.cancel_epoch());
+                    if dropped > 0 {
+                        tracing::info!("Dropped {dropped} held intent(s) after Stop");
+                    }
+                    continue;
+                }
+                // A lagged receiver silently dropped steering (possibly a Stop):
+                // surface it in status/log instead of pretending nothing was lost.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!("Steering dispatch lagged, {skipped} events skipped");
+                    held.drop_stale(runner.hub.cancel_epoch());
+                    runner.set_status_text(format!(
+                        "Missed {skipped} steering events — resynced"
+                    ));
+                    notch::wake();
+                    continue;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 _ => continue,
             };
-            if runner.status().running { continue; }
-            #[cfg(target_os = "linux")]
-            {
-                let enabled = settings.read().jev_voice_filter;
-                if voice_route::skip(&ev, &runner.hub, enabled, buadive_providers::jev::is_aside(&ev.text)).await {
-                    continue;
+            // A run started outside dispatch (companion test) must
+            // not swallow this utterance: hold it until the run ends,
+            // unless a cancel in between makes it stale. Dropping it
+            // here was speech the user said that simply never ran.
+            // Held intent also queues behind earlier held intent so
+            // commands keep their order.
+            // Gate first: while an announced external run is active
+            // this short-circuits, so draining speech clones no
+            // status at all. The status check is one clone per
+            // arriving intent, only when the gate is idle.
+            let externally_running = !held.is_empty()
+                || dispatch_gate_runs.active()
+                || runner.status().running;
+            match dispatch_gate(externally_running, false) {
+                DispatchGate::Hold => {
+                    let epoch = runner.hub.cancel_epoch();
+                    if held.push(ev, epoch) == HeldPush::DroppedOldest {
+                        tracing::warn!(
+                            "Held-intent queue full ({MAX_HELD_INTENTS}); oldest held command dropped"
+                        );
+                        runner.set_status_text(
+                            "Too many queued commands — oldest dropped".to_string(),
+                        );
+                        notch::wake();
+                    }
                 }
-            }
-            if new_session_bg.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                active_session = None;
-            }
-            notch::wake();
-            let config = settings.read().clone();
-            match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
-                Ok(outcome) => {
-                    active_session = Some(outcome);
-                    notch::wake();
+                DispatchGate::Run => {
+                    run_dispatch_intent(
+                        &runner,
+                        &settings,
+                        &new_session_bg,
+                        &mut active_session,
+                        &mut events,
+                        &speaker,
+                        ev,
+                    )
+                    .await;
                 }
-                Err(e) => {
-                    runner.set_status_text(format!("Error: {e:#}"));
-                    notch::wake();
-                }
+                DispatchGate::Drop => unreachable!("epoch checked at pop time"),
             }
         }
     });
@@ -642,7 +1038,11 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
 
+    // Tray Quit cancels and releases held inputs at the signal site
+    // (TrayCommand::signal); no polling thread wakes 40x/s for the
+    // process lifetime just to notice it.
     let harness_shutdown = harness.clone();
+    let hub_exit = hub.clone();
     let deps = Arc::new(companion::AppDeps {
         harness,
         voice: voice.clone(),
@@ -653,14 +1053,31 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         quit_signal: quit,
         instance: Arc::clone(&instance),
         new_session_signal,
+        external_runs,
         start_in_background,
     });
 
     companion::run_rune_companion(deps);
+    // FIRST on every exit path (tray quit, window close, companion error):
+    // cancel any run and release held keys/buttons before touching shortcuts,
+    // instance, voice or providers — nothing may keep driving the desktop
+    // while shutdown unwinds.
+    hub_exit.request_cancel_once();
+    let _ = buadive_cursor::emergency_release_all_inputs();
     tracing::info!("Companion exited cleanly; running shutdown and pending update finish");
 
     notch::release_shortcut();
-    instance.release();
+    // Instance handover: on an update restart, hold the slot
+    // until `updates::finish` has launched the successor (which
+    // waits for the slot), so no manual launch in the shutdown
+    // gap can claim it with the old binary and strand the
+    // successor signalling it. On an ordinary quit there is no
+    // successor coming, so release now: an instant relaunch
+    // claims instead of signalling this dying copy and exiting
+    // with no copy running.
+    if !updates::restart_requested() {
+        instance.release();
+    }
     voice.shutdown();
     let _ = rt.block_on(async {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -672,6 +1089,10 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     });
     rt.shutdown_timeout(Duration::from_secs(1));
     let result = updates::finish();
+    // Successor (if any) is launched and waiting on the slot;
+    // releasing now hands it over without waiting for process
+    // teardown. Idempotent after the early ordinary-quit release.
+    instance.release();
     if let Err(e) = &result {
         tracing::error!("Update finish failed: {e:#}");
         package::report_error(e);
@@ -822,7 +1243,8 @@ async fn run_cli_task(
         executor = executor.with_uia_signal(w.change_signal());
         w.set_task_active(true);
     }
-    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+    let harness = AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone())
+        .with_confirm_handler(confirm_handler_detached(Some(hub.clone())));
 
     let mut events = hub.subscribe();
     let initial_event = if let Some(extra_steer) = steer_after {
@@ -1111,7 +1533,8 @@ async fn run_test_suite(
     let cursor = CursorAnimator::start(hub.clone(), false).ok();
     let providers = ProviderEngine::new();
     let executor = ToolExecutor::new(uia, cursor, apps);
-    let harness = AgentHarness::new(providers.clone(), executor, traces, hub);
+    let harness = AgentHarness::new(providers.clone(), executor, traces, hub.clone())
+        .with_confirm_handler(confirm_handler_detached(Some(hub)));
 
     let mut results = Vec::new();
     if matches!(mode.as_str(), "native" | "sandbox" | "all") {
@@ -1163,4 +1586,131 @@ async fn run_test_suite(
         anyhow::bail!("One or more test suite cases failed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn intent_while_running_is_held_not_dropped() {
+        assert_eq!(dispatch_gate(false, false), DispatchGate::Run);
+        assert_eq!(dispatch_gate(true, false), DispatchGate::Hold);
+        assert_eq!(dispatch_gate(true, true), DispatchGate::Drop);
+        assert_eq!(dispatch_gate(false, true), DispatchGate::Drop);
+    }
+
+    fn intent(text: &str, session: u64, utterance: u64, is_final: bool) -> SteerEvent {
+        let words = text.split_whitespace().count();
+        let ev = if is_final {
+            SteerEvent::voice_final(text, words)
+        } else {
+            SteerEvent::voice_partial(text, text, words)
+        };
+        ev.in_session(session).in_utterance(utterance)
+    }
+
+    #[test]
+    fn held_queue_coalesces_revisions_and_keeps_fifo_order() {
+        let mut held = HeldIntents::default();
+        assert_eq!(held.push(intent("open you", 1, 1, false), 7), HeldPush::Queued);
+        assert_eq!(held.push(intent("open youtube", 1, 1, false), 7), HeldPush::Coalesced);
+        assert_eq!(held.push(intent("open youtube", 1, 1, true), 7), HeldPush::Coalesced);
+        assert_eq!(held.push(intent("then search cats", 1, 2, true), 7), HeldPush::Queued);
+        // A final followed by a new final in the same session is a new
+        // command, never a revision of the finished one.
+        assert_eq!(held.push(intent("close it", 1, 2, true), 7), HeldPush::Queued);
+        let texts: Vec<String> = std::iter::from_fn(|| held.pop_front(7))
+            .map(|ev| ev.text)
+            .collect();
+        assert_eq!(texts, ["open youtube", "then search cats", "close it"]);
+    }
+
+    #[test]
+    fn held_queue_is_bounded_and_drops_oldest_distinct_intent() {
+        let mut held = HeldIntents::default();
+        for i in 0..MAX_HELD_INTENTS {
+            let text = format!("task {i}");
+            assert_eq!(
+                held.push(intent(&text, 1, i as u64, true), 3),
+                HeldPush::Queued
+            );
+        }
+        assert_eq!(
+            held.push(intent("newest", 1, 99, true), 3),
+            HeldPush::DroppedOldest
+        );
+        assert_eq!(held.len(), MAX_HELD_INTENTS);
+        assert_eq!(held.pop_front(3).unwrap().text, "task 1");
+    }
+
+    #[test]
+    fn cancel_epoch_drops_held_intents_but_keeps_post_cancel_speech() {
+        let mut held = HeldIntents::default();
+        held.push(intent("before stop", 1, 1, true), 4);
+        held.push(intent("also before", 1, 2, true), 4);
+        // Stop bumps the epoch to 5; speech after it is fresh intent.
+        held.push(intent("after stop", 1, 3, true), 5);
+        assert_eq!(held.drop_stale(5), 2);
+        assert_eq!(held.pop_front(5).unwrap().text, "after stop");
+        assert!(held.is_empty());
+        // Even without an explicit purge, a stale head never pops.
+        held.push(intent("stale", 1, 4, true), 5);
+        assert!(held.pop_front(6).is_none());
+        assert!(held.is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_run_gate_wakes_dispatch_when_last_run_ends() {
+        let gate = ExternalRunGate::default();
+        assert!(!gate.active());
+        let first = gate.acquire();
+        let second = gate.acquire();
+        assert!(gate.active());
+        let waiter = {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.wait_idle().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "one external run still active");
+        drop(second);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("gate must wake dispatch, not leave it polling")
+            .unwrap();
+        assert!(!gate.active());
+    }
+
+    #[test]
+    fn voice_hub_wires_navigation_allowlists_on_every_platform() {
+        // The controller allowlists are platform-scoped internally
+        // (workspace/launcher Linux-only; scroll + allowlisted home
+        // pages shared), so the hub wiring must not be Linux-gated:
+        // gating it left Windows voice with the full end pause for
+        // "scroll down" and no early "open youtube" dispatch.
+        let hub = voice_hub(SteeringHub::new());
+        assert!(hub.accepts_short_pause("scroll down"));
+        assert!(hub.accepts_early_navigation("open youtube"));
+        assert!(!hub.accepts_short_pause("type hello"));
+        assert!(!hub.accepts_early_navigation("open example.com"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!hub.accepts_short_pause("go to workspace 2"));
+            assert!(!hub.accepts_early_navigation("go to workspace 2"));
+        }
+    }
+
+    #[test]
+    fn detached_bypass_preserves_fresh_config_fields() {
+        let mut fresh = AppConfig::default();
+        fresh.notch_pos = Some((900, 40));
+        fresh.confirm_dialog_enabled = true;
+        let saved = apply_bypass(fresh);
+        assert!(!saved.confirm_dialog_enabled);
+        assert_eq!(saved.notch_pos, Some((900, 40)),
+            "bypass save must not revert the dragged notch position");
+    }
 }

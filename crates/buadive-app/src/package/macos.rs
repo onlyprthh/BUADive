@@ -48,8 +48,16 @@ fn swap(target: &Path, archive: &Path, stage: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn launch(bundle: &Path) -> Result<()> {
-    let status = Command::new("/usr/bin/open").arg("-n").arg(bundle).status()?;
+/// `successor` marks the copy an update restart launches: it
+/// waits for this process to release the instance slot instead
+/// of signalling it and exiting (`gui --update-successor`).
+pub fn launch(bundle: &Path, successor: bool) -> Result<()> {
+    let mut command = Command::new("/usr/bin/open");
+    command.arg("-n").arg(bundle);
+    if successor {
+        command.args(["--args", "gui", "--update-successor"]);
+    }
+    let status = command.status()?;
     ensure!(status.success(), "BUA Dive was updated. Open it again.");
     Ok(())
 }

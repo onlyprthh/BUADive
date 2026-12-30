@@ -152,7 +152,7 @@ fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     Some(screen)
 }
 
-fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>) {
+fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>, hub: SteeringHub) {
     if let Some(screen) = pointer_screen(mtm) {
         BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
     }
@@ -186,7 +186,7 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
         TrayEvent::Activate { .. } => send(Input::Toggle),
         TrayEvent::Menu(id) => {
             if let Some(command) = id.parse().ok().and_then(TrayCommand::from_id) {
-                command.signal(&open_companion, &quit);
+                command.signal(&open_companion, &quit, &hub);
             }
         }
         _ => {}
@@ -201,8 +201,12 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     let (tx, rx) = channel();
     INPUT.set(tx).map_err(|_| anyhow!("The notch is already running"))?;
-    let (open_companion, quit) = (Arc::clone(&shared.open_companion), Arc::clone(&shared.quit));
-    on_main(move |mtm| create(mtm, open_companion, quit));
+    let (open_companion, quit, hub) = (
+        Arc::clone(&shared.open_companion),
+        Arc::clone(&shared.quit),
+        shared.hub.clone(),
+    );
+    on_main(move |mtm| create(mtm, open_companion, quit, hub));
     wake();
 
     let mut next_frame = Instant::now();
