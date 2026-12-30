@@ -689,7 +689,13 @@ fn replay_dive3_cheap_model_accuracy_and_safety() -> ArenaScenarioOutcome {
         verify_step_postcondition(&step_click, Some(&base_snap), &modal_snap, false),
         PlanStepVerdict::Halt { .. }
     );
-    let quick_click_ok = can_quick_click_next(&step_click, &step_next, None);
+    // Quick-click pipelining requires both targets observed in a
+    // snapshot (e2 in base_snap is the protected password field).
+    let mut quick_snap = base_snap.clone();
+    quick_snap.nodes[0].name = "Seven".into();
+    quick_snap.nodes[1].name = "Plus".into();
+    quick_snap.nodes[1].is_protected = false;
+    let quick_click_ok = can_quick_click_next(&step_click, &step_next, Some(&quick_snap));
 
     // 4. Clock-ignoring settle detector ignores 12:34 -> 12:35 tick
     let mut clk_a = base_snap.clone();

@@ -159,6 +159,7 @@ pub(crate) fn strip_mid_sentence_reversal(raw_text: &str) -> Option<String> {
     let raw = clean(raw_text);
     let english = buadive_core::russian::interpret(&raw)
         .or_else(|| buadive_core::arabic::interpret(&raw))
+        .or_else(|| buadive_core::hindi::interpret(&raw))
         .or_else(|| buadive_core::romanian::interpret(&raw));
     let text = english.as_deref().unwrap_or(&raw);
     for marker in [
@@ -225,6 +226,7 @@ fn clean(s: &str) -> String {
 pub(crate) fn unfinished_request(s: &str) -> bool {
     if buadive_core::russian::is_unfinished(s)
         || buadive_core::arabic::is_unfinished(s)
+        || buadive_core::hindi::is_unfinished(s)
         || buadive_core::romanian::is_unfinished(s)
     {
         return true;
@@ -253,7 +255,8 @@ pub(crate) enum SpeechRouteKind {
 /// `"Draft a reply saying thank you"` return `false` because they carry an action verb & payload.
 pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
     let raw = clean(raw_text);
-    let english = buadive_core::russian::interpret(&raw);
+    let english = buadive_core::russian::interpret(&raw)
+        .or_else(|| buadive_core::hindi::interpret(&raw));
     let mut text = english.as_deref().unwrap_or(&raw).trim();
     loop {
         let before = text;
@@ -307,6 +310,14 @@ pub(crate) fn is_standalone_acknowledgment(raw_text: &str) -> bool {
             | "foarte bine"
             | "excelent"
             | "perfect, mulțumesc"
+            | "dhanyavaad"
+            | "dhanyavad"
+            | "shukriya"
+            | "bahut shukriya"
+            | "badhiya"
+            | "धन्यवाद"
+            | "शुक्रिया"
+            | "बढ़िया"
     )
 }
 
@@ -470,12 +481,20 @@ fn suffix_changes_target_or_negates(prev_words: &[String], added_suffix: &[Strin
         "nevermind",
         "actually ",
         "wait no",
+        // Hindi negation trails the verb: "message bhejo" -> "...bhejo mat".
+        "mat",
+        "nahi",
+        "nahin",
+        "मत",
+        "नहीं",
     ]
     .iter()
     .any(|m| {
-        suffix_joined == m.trim()
-            || suffix_joined.starts_with(m)
-            || suffix_joined.contains(&format!(" {m}"))
+        let m = m.trim();
+        suffix_joined == m
+            || suffix_joined.starts_with(&format!("{m} "))
+            || suffix_joined.contains(&format!(" {m} "))
+            || suffix_joined.ends_with(&format!(" {m}"))
     })
 }
 
@@ -532,6 +551,34 @@ pub(crate) fn revises_plan(planned_for: &SteerEvent, ev: &SteerEvent) -> bool {
         || text.contains("not click")
         || text.contains("don't click")
         || text.contains("do not click")
+        // Hindi prohibition the translator leaves in the user's words:
+        // "bhejo mat" (don't send), "click mat karo", "मत भेजो".
+        // "mat" alone is also the English noun; only the Hindi
+        // prohibition shapes (verb + mat, mat + karo, Devanagari) revise.
+        // Token pairs, never substrings: "for**mat karo**line" is not a
+        // prohibition, and "bhejo, mat!" still is one.
+        || {
+            let toks: Vec<&str> = raw
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            // Negation + verb in either order ("nahi bhejo", "bhejna
+            // mat", "band mat karo", "नहीं भेजो"). English verbs only
+            // count after the negation, so "click mat" (the noun)
+            // stays a click, while "mat click karo" revises.
+            const NEG: &[&str] = &["mat", "nahi", "nahin", "मत", "नहीं"];
+            const HINDI_VERB: &[&str] = &[
+                "karo", "kar", "bhejo", "bhejna", "kholo", "kholna", "dabao", "band",
+                "भेजो", "करो", "खोलो", "बंद", "दबाओ",
+            ];
+            toks.iter().any(|w| matches!(*w, "मत" | "नहीं"))
+                || toks.windows(2).any(|w| {
+                    (NEG.contains(&w[0])
+                        && (HINDI_VERB.contains(&w[1])
+                            || matches!(w[1], "click" | "send" | "open" | "close")))
+                        || (HINDI_VERB.contains(&w[0]) && NEG.contains(&w[1]))
+                })
+        }
 }
 
 /// Extracts an explicit abandonment / pivot transition like
@@ -721,6 +768,17 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     let raw = clean(&ev.text);
     let english = buadive_core::to_english(&raw);
     let mut text = english.as_deref().unwrap_or(&raw);
+    // Capture the correction opening BEFORE the filler stripper below
+    // erases it, and judge it on the translated text: "Nahi, chrome
+    // kholo" is the same correction as "No, open Chrome" and must
+    // replace the active task, not stack it as a detour that resumes
+    // after the tab/app it was working in has been closed.
+    let correction_lead = [
+        "actually ", "actually, ", "no ", "no, ", "i said ", "i meant ", "i mean ",
+        "wait, ", "wait ",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix) || raw.starts_with(prefix));
     loop {
         let before = text;
         for lead in [
@@ -921,9 +979,7 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
     }
     // A self-contained correction replaces the earlier request. A new
     // attribute or constraint belongs to that request, never a detour.
-    if ["actually ", "actually, ", "no ", "no, ", "i said ", "i meant ", "i mean ", "wait, ", "wait "]
-        .iter().any(|prefix| raw.starts_with(prefix))
-    {
+    if correction_lead {
         let request = ["i said ", "i meant ", "i mean "].iter()
             .find_map(|prefix| text.strip_prefix(prefix)).unwrap_or(text);
         if ["open ", "launch ", "switch ", "go to ", "close ", "find ", "search ", "navigate "]
@@ -935,6 +991,8 @@ pub(crate) fn route(active: &SteerEvent, ev: &SteerEvent) -> Option<Change> {
             && !raw.starts_with("no, not ")
             && !raw.starts_with("no not ")
             && !text.starts_with("not the ")
+            && !text.starts_with("no, not ")
+            && !text.starts_with("no not ")
         {
             return None;
         }
@@ -1104,6 +1162,26 @@ mod tests {
         assert!(!revises_plan(&part, &voice(1, "use the pencil and draw a house")));
         assert!(!revises_plan(&first, &SteerEvent::voice_partial("make it", "make it", 2).in_session(8).in_utterance(2)));
         assert!(revises_plan(&first, &SteerEvent::text_final("make it red", 3)));
+        // English "mat" is a noun, not the Hindi prohibition.
+        assert!(!revises_plan(&first, &voice(2, "click the mat")));
+        assert!(revises_plan(&first, &voice(2, "bhejo mat")));
+        assert!(revises_plan(&first, &voice(2, "click mat karo")));
+        // Substring lookalikes are not prohibitions either: "for**mat
+        // karo**line" must not throw away the in-flight plan.
+        assert!(!revises_plan(&first, &voice(2, "open the format karoline page")));
+        // Punctuation between the words still counts.
+        assert!(revises_plan(&first, &voice(2, "bhejo, mat!")));
+        assert!(revises_plan(&first, &voice(2, "मत।")));
+        // Every Hindi prohibition shape revises, not just mat+karo:
+        // a missed one lets the in-flight send/click run anyway.
+        for text in [
+            "nahi bhejo", "bhejna mat", "band mat karo", "click nahi karo",
+            "mat click karo", "नहीं भेजो", "खोलो मत",
+        ] {
+            assert!(revises_plan(&first, &voice(2, text)), "{text}");
+        }
+        assert!(!revises_plan(&first, &voice(2, "click mat")));
+        assert!(!revises_plan(&first, &voice(2, "nahi, theek hai")));
     }
 
     #[test]
@@ -1181,6 +1259,42 @@ mod tests {
         let Some(Change::Replace(ev)) = route(&first, &voice(2, "Lasă asta, deschide Paint")) else { panic!() };
         assert_eq!(ev.text, "deschide Paint");
         assert!(route(&voice(1, "Desenează o"), &voice(2, "casă lângă lac")).is_none());
+    }
+
+    #[test]
+    fn hindi_follow_ups_reach_the_right_task() {
+        let first = voice(1, "Ek ghar banao");
+        for text in ["Haan", "Theek hai", "Aage badho", "Shukriya", "धन्यवाद"] {
+            assert!(route(&first, &voice(2, text)).is_none(), "{text}");
+        }
+        assert!(is_standalone_acknowledgment("Shukriya"));
+        assert!(matches!(route(&first, &voice(2, "Calculator kholo")), Some(Change::Interrupt(_))));
+        // A Hindi correction replaces like its English twin; it must not
+        // pause the old task as a detour that resumes afterwards.
+        for text in ["Nahi, chrome kholo", "Arre nahi, tab band karo", "Mera matlab tha paint kholo", "नहीं, क्रोम खोलो"] {
+            assert!(
+                matches!(route(&first, &voice(2, text)), Some(Change::Replace(_))),
+                "expected Replace for: {text}"
+            );
+        }
+        // A correction with no new destination stays attached.
+        assert!(route(&first, &voice(2, "Nahi dusra wala")).is_none());
+        for text in ["Chhod do", "Rehne do"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Discard)), "{text}");
+        }
+        assert!(matches!(route(&first, &voice(2, "Pichla kaam band karo")), Some(Change::DropPrevious)));
+        for text in ["Ruko", "Sab band karo", "रुको"] {
+            assert!(matches!(route(&first, &voice(2, text)), Some(Change::Stop)), "{text}");
+        }
+        let Some(Change::Replace(ev)) = route(&first, &voice(2, "Chhod do, paint kholo")) else { panic!() };
+        assert_eq!(ev.text, "open paint");
+        // hindi::interpret feeds the mid-sentence reversal stripper too.
+        assert_eq!(strip_mid_sentence_reversal("uske baad rehne do").as_deref(), Some(""));
+        // Verb-final Hindi pauses before the object: not a new task yet.
+        assert!(unfinished_request("zara kholo"));
+        assert!(unfinished_request("chrome par"));
+        assert!(!unfinished_request("youtube kholo"));
+        assert!(route(&voice(1, "zara kholo"), &voice(2, "youtube")).is_none());
     }
 
     #[test]

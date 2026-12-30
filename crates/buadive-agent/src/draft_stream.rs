@@ -42,6 +42,9 @@ pub enum DraftStreamHalt {
     WindowOrEditorChanged,
     UserEditedField { expected_chars: usize, actual_chars: usize },
     GenerationInvalidated { expected: u64, got: u64 },
+    /// A single chunk (or an endless combining-mark tail that never
+    /// completes a grapheme) exceeded the pending-buffer bound.
+    BufferOverflow,
 }
 
 /// Validates and buffers streaming draft text chunks into a bound local scratch editor.
@@ -91,6 +94,15 @@ impl GuardedDraftStreamer {
         }
         if chunk.is_empty() {
             return DraftChunkDecision::Buffering;
+        }
+        // Bound the pending buffer: a huge chunk, or an endless tail of
+        // combining marks/ZWJ that never completes a grapheme, would
+        // otherwise grow it without limit (and rescan it every push).
+        const MAX_PENDING_BYTES: usize = 16_384;
+        if self.pending_buf.len() + chunk.len() > MAX_PENDING_BYTES {
+            self.halted = true;
+            self.pending_buf.clear();
+            return DraftChunkDecision::Halt(DraftStreamHalt::BufferOverflow);
         }
         self.pending_buf.push_str(chunk);
 
@@ -168,29 +180,25 @@ fn is_regional_indicator(c: char) -> bool {
 /// Returns a byte index guaranteed to lie on a safe grapheme boundary strictly before any
 /// potentially-continuing trailing character (combining accent, ZWJ, or regional indicator pair).
 fn safe_grapheme_prefix_split(s: &str) -> usize {
-    let indices: Vec<(usize, char)> = s.char_indices().collect();
-    if indices.len() <= 1 {
+    // Walk only the tail (reverse char indices): collecting every index
+    // per push made a long combining sequence quadratic.
+    let mut tail = s.char_indices().rev();
+    let Some((mut cut, mut ch)) = tail.next() else {
         return 0;
-    }
-    let mut cut = indices.len() - 1;
+    };
     // Walk back over any combining marks / ZWJ sequences / regional indicators at the tail.
-    while cut > 0 {
-        let (_, ch) = indices[cut];
-        let (_, prev) = indices[cut - 1];
+    for (prev_idx, prev) in tail {
         if is_combining_or_joiner(ch)
             || prev == '\u{200D}'
             || (is_regional_indicator(ch) && is_regional_indicator(prev))
         {
-            cut -= 1;
+            cut = prev_idx;
+            ch = prev;
         } else {
-            break;
+            return cut;
         }
     }
-    if cut == 0 {
-        0
-    } else {
-        indices[cut].0
-    }
+    0
 }
 
 #[cfg(test)]
@@ -239,6 +247,33 @@ mod tests {
         live.has_focus = false;
         let d3 = st.flush(&live);
         assert_eq!(d3, DraftChunkDecision::Halt(DraftStreamHalt::FocusChanged));
+        assert!(st.is_halted());
+    }
+
+    #[test]
+    fn endless_combining_tail_halts_instead_of_growing_forever() {
+        let mut st = GuardedDraftStreamer::try_new(
+            DraftSurfaceKind::LocalScratchEditor,
+            100,
+            "e1",
+            0,
+            0,
+        )
+        .unwrap();
+        let live = LiveEditorCheck {
+            hwnd: 100,
+            editor_id: "e1".into(),
+            has_focus: true,
+            intent_generation: 0,
+            current_text_len_chars: 0,
+        };
+        // One base char + a combining-mark flood: never a complete
+        // grapheme, so without a bound the buffer grows forever.
+        let flood = format!("e{}", "\u{0301}".repeat(20_000));
+        assert_eq!(
+            st.push_chunk(&flood, &live),
+            DraftChunkDecision::Halt(DraftStreamHalt::BufferOverflow)
+        );
         assert!(st.is_halted());
     }
 }

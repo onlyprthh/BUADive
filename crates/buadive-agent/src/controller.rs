@@ -85,25 +85,31 @@ pub enum CandidateIntent {
 
 /// Only complete, reversible navigation commands may use a shorter end pause.
 /// In particular, keep the full pause for free text, window moves and shortcuts.
-#[cfg(target_os = "linux")]
 pub fn short_navigation_request(text: &str) -> bool {
     match crate::local::launch_with_catalog_state(text, true, None) {
         Some(("scroll", _)) => true,
-        Some(("window_control", args)) => matches!(args["action"].as_str(),
-            Some("workspace" | "previous_workspace" | "next_workspace" | "launcher")),
+        // Workspace/launcher switching is a Linux desktop command.
+        // Guard here as well as in the parser, so this allowlist can
+        // never claim it on Windows even if the parser changes.
+        Some(("window_control", args)) => cfg!(target_os = "linux")
+            && matches!(args["action"].as_str(),
+                Some("workspace" | "previous_workspace" | "next_workspace" | "launcher")),
         _ => false,
     }
 }
 
-#[cfg(target_os = "linux")]
 pub fn early_navigation_request(text: &str) -> bool {
-    crate::local::absolute_workspace(text).is_some()
-        || matches!(crate::local::launch_with_catalog_state(text, false, None),
-            Some(("open_url", args)) if matches!(args["url"].as_str(),
-                Some("https://www.youtube.com/" | "https://github.com/")))
+    // Workspace switching is a Linux desktop command; off Linux only the
+    // allowlisted home pages may dispatch before the utterance ends.
+    #[cfg(target_os = "linux")]
+    if crate::local::absolute_workspace(text).is_some() {
+        return true;
+    }
+    matches!(crate::local::launch_with_catalog_state(text, false, None),
+        Some(("open_url", args)) if matches!(args["url"].as_str(),
+            Some("https://www.youtube.com/" | "https://github.com/")))
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn early_sites_must_resolve_to_an_allowlisted_home_page() {
     for head in ["open youtube", "launch github"] {
@@ -120,12 +126,24 @@ fn early_sites_must_resolve_to_an_allowlisted_home_page() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn short_pauses_are_limited_to_complete_navigation() {
     assert!(short_navigation_request("Scroll down."));
     for text in ["Scroll", "I told him to scroll down", "Scroll down and click send", "Close tab", "Type hello"] {
         assert!(!short_navigation_request(text), "{text}");
+    }
+    // Workspace/launcher navigation is a Linux desktop command: off Linux
+    // neither allowlist may claim it, while scroll stays shared.
+    #[cfg(target_os = "linux")]
+    {
+        assert!(short_navigation_request("go to workspace 2"));
+        assert!(short_navigation_request("open app launcher"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(!short_navigation_request("go to workspace 2"));
+        assert!(!short_navigation_request("open app launcher"));
+        assert!(!early_navigation_request("go to workspace 2"));
     }
 }
 
