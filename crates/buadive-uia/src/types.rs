@@ -396,7 +396,27 @@ pub fn dedup_colocated_nodes(nodes: Vec<UiNode>) -> Vec<UiNode> {
                 return false;
             }
             if !name.is_empty() {
-                return kept_names[i] == name;
+                if kept_names[i] != name {
+                    return false;
+                }
+                // Same label at the same point is one control only
+                // when the actionable identity matches too: a checked
+                // toggle under a plain button, opposite-state twins,
+                // or two automation ids stacked at one centre are
+                // distinct controls, and collapsing them hid the
+                // role/state the planner must act on. A non-interactive
+                // twin (text/container wrapper) carries no identity
+                // of its own and still collapses into the control.
+                if !k.is_interactive() || !node.is_interactive() {
+                    return true;
+                }
+                return k.role == node.role
+                    && k.state == node.state
+                    && k.is_protected == node.is_protected
+                    && (k.automation_id.is_empty()
+                        || node.automation_id.is_empty()
+                        || k.automation_id.eq_ignore_ascii_case(&node.automation_id))
+                    && (k.value.is_none() || node.value.is_none() || k.value == node.value);
             }
             // Unnamed: only an exact twin (same role and rect, or the
             // same automation id) is a duplicate, never a neighbour.
@@ -980,7 +1000,11 @@ impl UiSnapshot {
                     Some(first) if far(first, node) => contains_any_dup = true,
                     _ => {}
                 }
-                if node.is_interactive() {
+                // Enabled only, like the exact tier: a disabled loose
+                // twin cannot be clicked and must not refuse the one
+                // actionable match. A lone disabled match still
+                // surfaces via `contains_any` below.
+                if node.is_interactive() && node.is_enabled {
                     match contains_interactive {
                         None => contains_interactive = Some(node),
                         Some(first) if far(first, node) => contains_interactive_dup = true,
@@ -1883,6 +1907,72 @@ mod tests {
         let kept = dedup_colocated_nodes(vec![container, button]);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "e2", "the actionable twin survives");
+    }
+
+    #[test]
+    fn loose_match_ignores_a_disabled_twin_like_the_exact_tier() {
+        // Exact tier already refuses to let a disabled twin make the
+        // enabled control ambiguous; the loose contains tier counted
+        // the disabled twin, so "Download" refused although only one
+        // Download control could actually be clicked.
+        let node = |id: &str, name: &str, x: i32, enabled: bool| UiNode {
+            id: id.into(),
+            role: "btn".into(),
+            name: name.into(),
+            rect: Rect { left: x, top: 0, right: x + 80, bottom: 24 },
+            actions: vec![UiAction::Invoke],
+            is_enabled: enabled,
+            ..Default::default()
+        };
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "Download DOCX", 0, false),
+                node("e2", "Download PDF", 200, true),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(snap.find_node(None, Some("Download")).map(|n| n.id.as_str()), Some("e2"));
+        // A lone disabled loose match still surfaces, so press-time
+        // verification can report it disabled instead of "not found".
+        let snap = UiSnapshot {
+            nodes: vec![node("e1", "Download DOCX", 0, false)],
+            ..Default::default()
+        };
+        assert_eq!(snap.find_node(None, Some("Download")).map(|n| n.id.as_str()), Some("e1"));
+    }
+
+    #[test]
+    fn dedup_keeps_colocated_controls_with_different_role_or_state() {
+        // Same label, same centre, but different actionable identity:
+        // a checked toggle and a plain button (or checked vs
+        // unchecked twins) are not one control. Collapsing them hid
+        // the toggle state/role the planner must act on.
+        let node = |id: &str, role: &str, state: Option<&str>| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: "Wi-Fi".into(),
+            rect: Rect { left: 100, top: 0, right: 180, bottom: 24 },
+            actions: vec![UiAction::Invoke],
+            state: state.map(str::to_string),
+            is_enabled: true,
+            ..Default::default()
+        };
+        let kept = dedup_colocated_nodes(vec![
+            node("e1", "chk", Some("checked")),
+            node("e2", "btn", None),
+        ]);
+        assert_eq!(kept.len(), 2, "chk and btn twins both survive: {kept:?}");
+        let kept = dedup_colocated_nodes(vec![
+            node("e1", "chk", Some("checked")),
+            node("e2", "chk", Some("unchecked")),
+        ]);
+        assert_eq!(kept.len(), 2, "opposite-state twins both survive");
+        // True twins (same role and state) still collapse.
+        let kept = dedup_colocated_nodes(vec![
+            node("e1", "chk", Some("checked")),
+            node("e2", "chk", Some("checked")),
+        ]);
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

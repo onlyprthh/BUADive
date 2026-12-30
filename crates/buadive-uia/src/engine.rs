@@ -84,6 +84,27 @@ impl UiaActionResult {
     }
 }
 
+/// One activating pattern's place in an invoke chain: absent (never
+/// dispatched) or refused (dispatched, returned an error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum PatternAttempt {
+    Absent,
+    Refused,
+}
+
+/// Whether a non-idempotent fallback (Toggle, LegacyIAccessible
+/// DoDefaultAction) may run after earlier patterns in the chain.
+/// A refused pattern was dispatched and errored: providers can fire
+/// and then error, so a second non-idempotent activation double-acts
+/// (toggle flips back, submit fires twice). Only a chain where every
+/// prior pattern was absent may fall through. Idempotent SelectionItem
+/// Select is exempt and stays allowed after a refused Invoke.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn non_idempotent_fallback_may_run(prior: &[PatternAttempt]) -> bool {
+    prior.iter().all(|a| *a == PatternAttempt::Absent)
+}
+
 /// Hard cap on windows reported per snapshot / list call. Beyond this the
 /// model only pays tokens for windows it will never target.
 pub(crate) const MAX_OPEN_WINDOWS: usize = 24;
@@ -588,8 +609,12 @@ fn plan_batch(cmds: Vec<UiaCommand>) -> Vec<Planned> {
 fn prune_dead(planned: Planned) -> Option<Planned> {
     match planned {
         Planned::Single(cmd) => (!cmd.reply_closed()).then_some(Planned::Single(cmd)),
-        Planned::SnapshotGroup { observe_only, max_nodes, goal, mut replies } => {
+        Planned::SnapshotGroup { max_nodes, goal, mut replies, .. } => {
             replies.retain(|(_, reply)| !reply.is_closed());
+            // Recompute from the survivors: if the only bound waiter
+            // died, the capture must become observe-only, or it
+            // replaces live eN bindings nobody bound asked for.
+            let observe_only = replies.iter().all(|(observe, _)| *observe);
             (!replies.is_empty()).then_some(Planned::SnapshotGroup {
                 observe_only,
                 max_nodes,
@@ -1933,6 +1958,34 @@ mod tests {
         let planned = plan_batch(vec![snap_a]);
         drop(rx_a);
         assert!(prune_dead(planned.into_iter().next().unwrap()).is_none());
+
+        // Mixed group whose only bound waiter died: the survivors are
+        // observe-only, so the capture must become observe-only too.
+        // Keeping the group's bound flag replaced live eN bindings
+        // for a capture nobody bound asked for — the next invoke by
+        // an old id then acted on the observe snapshot's element.
+        let (snap_obs, _rx_obs) = snapshot_cmd(true, 55);
+        let (snap_bound, rx_bound) = snapshot_cmd(false, 90);
+        let planned = plan_batch(vec![snap_obs, snap_bound]);
+        drop(rx_bound);
+        match prune_dead(planned.into_iter().next().unwrap()) {
+            Some(Planned::SnapshotGroup { observe_only, replies, .. }) => {
+                assert!(observe_only, "bound waiter gone: capture must not replace bindings");
+                assert_eq!(replies.len(), 1);
+            }
+            _ => panic!("observe waiter must survive"),
+        }
+        // Converse: observe waiter dies, bound survives — still bound.
+        let (snap_obs, rx_obs) = snapshot_cmd(true, 55);
+        let (snap_bound, _rx_bound) = snapshot_cmd(false, 90);
+        let planned = plan_batch(vec![snap_obs, snap_bound]);
+        drop(rx_obs);
+        match prune_dead(planned.into_iter().next().unwrap()) {
+            Some(Planned::SnapshotGroup { observe_only, .. }) => {
+                assert!(!observe_only, "live bound waiter still needs bindings");
+            }
+            _ => panic!("bound waiter must survive"),
+        }
     }
 
     #[test]
@@ -1942,6 +1995,21 @@ mod tests {
         let goal = (0..500).map(|i| format!("keyword{i}")).collect::<Vec<_>>().join(" ");
         assert!(goal_keywords(&goal).len() <= 32);
         assert_eq!(goal_keywords("download the invoice"), ["download", "invoice"]);
+    }
+
+    #[test]
+    fn legacy_fallback_never_runs_after_a_refused_activation() {
+        // LegacyIAccessible.DoDefaultAction is the same non-idempotent
+        // activation as Invoke/Toggle. Running it after Invoke or
+        // Toggle returned an error double-acts when the provider
+        // fired and then errored (toggle flips back, submit twice).
+        // It may only run when every prior pattern was absent.
+        use PatternAttempt::{Absent, Refused};
+        assert!(non_idempotent_fallback_may_run(&[]));
+        assert!(non_idempotent_fallback_may_run(&[Absent, Absent, Absent]));
+        assert!(!non_idempotent_fallback_may_run(&[Refused]));
+        assert!(!non_idempotent_fallback_may_run(&[Absent, Refused]));
+        assert!(!non_idempotent_fallback_may_run(&[Refused, Absent]));
     }
 
     #[test]

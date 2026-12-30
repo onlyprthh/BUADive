@@ -8,6 +8,26 @@ fn words(raw: &str) -> String {
     // partial across the audience gates.
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
+        // Format controls carry no word boundary: ZWJ/ZWNJ inside a
+        // conjunct ("रु\u{200c}को") must vanish, not split the word
+        // in two -- hindi::normalize defines that identity, and
+        // shredding here routed the realtime partial as an aside
+        // while the final on raw text worked. Fullwidth IME forms
+        // and Devanagari digits fold to ASCII the same way.
+        if matches!(
+            c,
+            '\u{00ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{fe0e}' | '\u{fe0f}'
+                | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        ) {
+            continue;
+        }
+        let c = match c {
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+            '\u{0966}'..='\u{096f}' => {
+                char::from_u32('0' as u32 + c as u32 - 0x0966).unwrap_or(c)
+            }
+            other => other,
+        };
         if c.is_alphanumeric()
             || matches!(c, '\'' | '’')
             || (matches!(c, '\u{0900}'..='\u{097F}') && !matches!(c, '\u{0964}' | '\u{0965}'))
@@ -39,6 +59,10 @@ fn follow_up_line(line: &str) -> bool {
     if !instruction(line) {
         return false;
     }
+    // A vocative before the correction marker ("yaar matlab ...",
+    // "भाई मतलब ...") is the same follow-up as the bare marker;
+    // checking the raw line only recognised hand-listed pairs.
+    let line = strip_vocative_lead(line);
     [
         "actually ",
         "i meant ",
@@ -64,6 +88,13 @@ fn follow_up_line(line: &str) -> bool {
         "ek minute ",
         "zara ruko ",
         "mera matlab ",
+        "arre matlab ",
+        "arey matlab ",
+        "acha matlab ",
+        "bhai matlab ",
+        "matlab ",
+        "अरे मतलब ",
+        "मतलब ",
         "uske baad ",
         "dusra wala ",
         "नहीं ",
@@ -121,11 +152,52 @@ pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
     !side_conversation_line(&line, raw) && instruction(&line)
 }
 
+/// Vocative-only lead ("bhai ...", "अरे ..."): address filler with
+/// no correction meaning of its own, unlike "matlab".
+fn strip_vocative_lead(mut line: &str) -> &str {
+    while let Some(rest) = [
+        "arre ", "arey ", "aray ", "bhai ", "yaar ", "dekho ", "suno ",
+        "achha ", "accha ", "acha ",
+        "अरे ", "भाई ", "यार ", "देखो ", "सुनो ", "अच्छा ",
+    ]
+    .iter()
+    .find_map(|prefix| line.strip_prefix(prefix))
+    {
+        line = rest;
+    }
+    line
+}
+
+/// Hinglish preparatory lead ("arre matlab youtube kholo" = "I mean,
+/// open YouTube"): the payload after it decides. Stripping it cannot
+/// turn an aside into an instruction -- "arre sam open youtube" and
+/// "arre matlab woh kal aayega" still fail every check below. The
+/// vocative run is the same one hindi::command strips before a
+/// verb-final payload ("bhai youtube kholo"), in either script, so
+/// "bhai open youtube" and "अरे मतलब youtube kholo" decide by the
+/// same payload instead of falling out of every gate.
+fn strip_preparatory_lead(mut line: &str) -> &str {
+    // "mera matlab" is not stripped: hindi::lead already maps it to
+    // "i mean", including the bare correction "mera matlab tha".
+    loop {
+        let stripped = strip_vocative_lead(line);
+        if stripped != line {
+            line = stripped;
+            continue;
+        }
+        match line.strip_prefix("matlab ").or_else(|| line.strip_prefix("मतलब ")) {
+            Some(rest) => line = rest,
+            None => return line,
+        }
+    }
+}
+
 fn instruction(mut line: &str) -> bool {
     // A complete Hindi/Hinglish command ("youtube kholo", "tab band karo",
     // "ruko") is an instruction, as is a Hindi correction/hold opening
     // ("nahi dusra wala …", "ek minute …"). A bare dependency lead
     // ("phir milte hain") is not.
+    line = strip_preparatory_lead(line);
     if buadive_core::hindi::command(line).is_some() {
         return true;
     }
@@ -218,11 +290,19 @@ pub fn direct_request(raw: &str) -> bool {
     if side_conversation_line(&line, raw) {
         return false;
     }
-    if imperative(&line) {
+    let line = strip_preparatory_lead(&line);
+    if imperative(line) {
+        return true;
+    }
+    // A site clause whose next clause is a search ("youtube kholo
+    // aur mrbeast search karo") is the same clear imperative with a
+    // clause attached; without this the idle ack/navigation gate
+    // blocked the Hindi form that can_steer_early already allowed.
+    if site_clause(line).is_some() {
         return true;
     }
     // Verb-final Hindi imperative: "youtube kholo" / "tab band karo".
-    buadive_core::hindi::command(raw).is_some_and(|english| imperative(&english))
+    buadive_core::hindi::command(line).is_some_and(|english| imperative(&english))
 }
 
 // Two-word, fixed destinations only. In particular, "Open YouTube" alone
@@ -248,12 +328,16 @@ fn site_clause(line: &str) -> Option<&str> {
         return Some(head);
     }
     let tail = rest.strip_prefix(' ')?;
-    let tail = tail.strip_prefix("then ").unwrap_or(tail);
+    let tail = tail
+        .strip_prefix("then ")
+        .or_else(|| tail.strip_prefix("phir "))
+        .or_else(|| tail.strip_prefix("फिर "))
+        .unwrap_or(tail);
     // Only the clause immediately after the head decides: a search verb
     // in a later clause ("aur delete karo and search karo") does not
     // make the next clause a search, and the head must not dispatch
     // before that clause is understood.
-    let clause_end = [" and ", " then ", " aur ", " phir "]
+    let clause_end = [" and ", " then ", " aur ", " phir ", " और ", " फिर "]
         .iter()
         .filter_map(|joiner| tail.find(joiner))
         .min()
@@ -262,7 +346,7 @@ fn site_clause(line: &str) -> Option<&str> {
     // Hindi puts the search verb last: "aur mrbeast search karo". The
     // verb must be a whole word, not a suffix ("research karo" is not a
     // search clause).
-    let verb_final = ["search karo", "khojo", "dhoondho"].iter().any(|verb| {
+    let verb_final = ["search karo", "search करो", "khojo", "dhoondho", "खोजो", "ढूंढो", "ढूँढो"].iter().any(|verb| {
         clause == *verb
             || clause
                 .strip_suffix(verb)
@@ -270,7 +354,7 @@ fn site_clause(line: &str) -> Option<&str> {
     });
     (matches!(
         tail.split_whitespace().next(),
-        Some("search" | "find" | "show" | "khojo" | "dhoondho")
+        Some("search" | "find" | "show" | "khojo" | "dhoondho" | "खोजो" | "ढूंढो" | "ढूँढो")
     ) || verb_final)
         .then_some(head)
 }
@@ -435,6 +519,22 @@ fn side_conversation_line(text: &str, raw: &str) -> bool {
                 | "first"
                 | "instead"
                 | "sure"
+                | "arre"
+                | "arey"
+                | "aray"
+                | "bhai"
+                | "yaar"
+                | "dekho"
+                | "suno"
+                | "achha"
+                | "accha"
+                | "acha"
+                | "अरे"
+                | "भाई"
+                | "यार"
+                | "देखो"
+                | "सुनो"
+                | "अच्छा"
                 | "nej"
                 | "vent"
                 | "og"
@@ -508,6 +608,17 @@ mod tests {
         }
         assert!(direct_request("YouTube kholo"));
         assert!(direct_request("Tab band karo"));
+        // Preparatory Hinglish lead: payload decides, in both the
+        // active-task gate and the idle direct-request gate. The
+        // filler alone acked but its payload never steered early.
+        assert!(can_steer_early("Arre matlab youtube kholo", true));
+        assert!(direct_request("Arre matlab youtube kholo"));
+        assert!(follow_up("Arre matlab youtube kholo"));
+        assert!(can_steer_early("Mera matlab tha", true));
+        // Stripping the lead never promotes an aside or a report.
+        assert!(!instruction(&words("Arre matlab woh kal aayega")));
+        assert!(!can_steer_early("Arre Sam, open YouTube", true));
+        assert!(!direct_request("Arre matlab youtube mat kholo"));
         // Hindi site clauses stream early exactly like English ones.
         assert!(can_steer_early("YouTube kholo aur search karo", false));
         assert_eq!(
@@ -521,6 +632,42 @@ mod tests {
         // Side talk and bare dependency leads stay out.
         assert!(!instruction(&words("Phir milte hain kal")));
         assert!(!direct_request("Band practice kal hai"));
+    }
+
+    #[test]
+    fn idle_hindi_site_clause_and_preparatory_variants_are_direct() {
+        // Idle capture gates ack/navigation on direct_request: the
+        // Hindi site clause streamed early in can_steer_early but was
+        // not "direct", so it got no ack and no navigation head until
+        // final silence -- English "open youtube and search" did.
+        assert!(direct_request("YouTube kholo aur"));
+        assert!(direct_request("YouTube kholo aur mrbeast search karo"));
+        assert!(direct_request("यूट्यूब खोलो और mrbeast search karo"));
+        assert!(!direct_request("YouTube kholo aur delete karo"));
+        // Preparatory lead variants people actually say: the payload
+        // decides, in either script, whatever vocative opens it.
+        for text in [
+            "Arey matlab youtube kholo",
+            "Acha matlab youtube kholo",
+            "Bhai matlab youtube kholo",
+            "अरे मतलब youtube kholo",
+            "मतलब youtube kholo",
+            "Bhai open youtube",
+        ] {
+            assert!(can_steer_early(text, true), "{text}");
+            assert!(direct_request(text), "{text}");
+        }
+        assert!(follow_up("अरे मतलब youtube kholo"));
+        // Stripping wider leads never promotes an aside/report/negation.
+        for text in [
+            "Bhai matlab woh kal aayega",
+            "अरे मतलब youtube mat kholo",
+            "Bhai Sam, open YouTube",
+            "Arey matlab usne kaha youtube kholo",
+        ] {
+            assert!(!can_steer_early(text, true), "{text}");
+            assert!(!direct_request(text), "{text}");
+        }
     }
 
     #[test]
@@ -675,5 +822,70 @@ mod tests {
         assert!(!can_steer_early("Hey Sky Dive, stop", true));
         assert!(!can_steer_early("Open the first link", false));
         assert!(can_steer_early("Hey Skydive, open Firefox", false));
+    }
+
+    #[test]
+    fn hindi_vocative_comma_and_devanagari_clauses_route_like_roman() {
+        // ASR punctuates a vocative with a comma: "Bhai, youtube
+        // kholo" is the same address as "Bhai youtube kholo", not
+        // speech to another person named Bhai.
+        for text in [
+            "Bhai, youtube kholo",
+            "Arre, tab band karo",
+            "Yaar, open youtube",
+            "अरे, यूट्यूब खोलो",
+            "भाई, यूट्यूब खोलो",
+        ] {
+            assert!(!side_conversation(text), "{text}");
+            assert!(can_steer_early(text, true), "{text}");
+        }
+        assert!(direct_request("Bhai, youtube kholo"));
+        assert!(direct_request("अरे, यूट्यूब खोलो"));
+        // A real addressee after the vocative still stays out.
+        assert!(!direct_request("Bhai Sam, open YouTube"));
+        // Every vocative + matlab is a correction follow-up, in
+        // either script, not only the hand-listed few.
+        for text in [
+            "Yaar matlab youtube kholo",
+            "Dekho matlab youtube kholo",
+            "भाई मतलब youtube kholo",
+            "सुनो मतलब youtube kholo",
+        ] {
+            assert!(follow_up(text), "{text}");
+        }
+        assert!(!follow_up("Bhai youtube kholo"), "bare vocative is not a correction");
+        // The search must be the clause right after the head in
+        // Devanagari too: a delete clause first must not dispatch.
+        assert!(!can_steer_early(
+            "यूट्यूब खोलो और delete करो और search करो",
+            false
+        ));
+        assert!(can_steer_early(
+            "यूट्यूब खोलो और mrbeast search करो और delete करो",
+            false
+        ));
+        assert!(can_steer_early("Open YouTube and phir search cats", false));
+    }
+
+    #[test]
+    fn format_controls_inside_hindi_words_do_not_shred_realtime_routing() {
+        // hindi::normalize drops ZWJ/ZWNJ/ZWSP inside words (ASR and
+        // keyboards emit them in conjuncts), but the audience
+        // normalizer turned them into word breaks first: the same
+        // Hindi command routed as an aside in realtime partials and
+        // only worked at final dispatch on the raw text.
+        for text in [
+            "रु\u{200c}को",
+            "यूट्यूब खो\u{200c}लो",
+            "नहीं दूसरा वाला खो\u{200d}लो",
+            "यूट्यूब खोलो और mrbeast search करो",
+        ] {
+            assert!(can_steer_early(text, true), "partial: {text:?}");
+            assert!(accept_final(text, true), "final: {text:?}");
+            assert!(!side_conversation(text), "aside: {text:?}");
+        }
+        assert!(direct_request("यूट्यूब खो\u{200c}लो"));
+        // Fullwidth IME output is the same clause, not a new language.
+        assert!(can_steer_early("ｏｐｅｎ ｙｏｕｔｕｂｅ ａｎｄ search cats", false));
     }
 }

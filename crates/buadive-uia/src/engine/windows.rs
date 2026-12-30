@@ -2,8 +2,8 @@
 use super::{
     bind_element, is_browser_process, is_document_or_download_node, is_self_window,
     is_worth_showing, is_zero_uia_gpu_process, rect_intersects_viewport, score_browser_tab_match,
-    BrowserTabsCache, NegativeCache, NodeFilter, ProcessNameCache, UiaActionResult,
-    MAX_OPEN_WINDOWS,
+    non_idempotent_fallback_may_run, BrowserTabsCache, NegativeCache, NodeFilter,
+    PatternAttempt, ProcessNameCache, UiaActionResult, MAX_OPEN_WINDOWS,
 };
 use crate::chromium::wake_chromium_accessibility;
 use crate::types::{
@@ -787,13 +787,18 @@ fn exec_invoke(
     // worker hangs it behind a modal until the executor's reply timeout,
     // which then double-acts with a hardware click. An Unknown from any
     // pattern stops the chain — no second activation is ever attempted.
-    // Toggle is only a fallback when Invoke is *absent*: toggling after
-    // an invoke that may have fired would flip the state back.
-    let mut invoke_present = false;
+    // Non-idempotent fallbacks (Toggle, LegacyIAccessible) run only
+    // when every prior pattern was *absent*: a dispatched pattern that
+    // errored may already have fired, and DoDefaultAction after it
+    // double-acts (toggle flips back, submit twice). SelectionItem
+    // Select is idempotent and stays allowed after a refused Invoke.
+    let mut invoke_attempt = PatternAttempt::Absent;
+    let mut select_attempt = PatternAttempt::Absent;
+    let mut toggle_attempt = PatternAttempt::Absent;
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_InvokePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
-                invoke_present = true;
+                invoke_attempt = PatternAttempt::Refused;
                 let wrapped = SendPattern(pat);
                 match bounded_call("invoke", id, move || {
                     let w = wrapped;
@@ -814,6 +819,7 @@ fn exec_invoke(
         }
         if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
+                select_attempt = PatternAttempt::Refused;
                 let wrapped = SendPattern(pat);
                 match bounded_call("select", id, move || {
                     let w = wrapped;
@@ -832,9 +838,10 @@ fn exec_invoke(
                 }
             }
         }
-        if !invoke_present {
+        if non_idempotent_fallback_may_run(&[invoke_attempt, select_attempt]) {
             if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
                 if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
+                    toggle_attempt = PatternAttempt::Refused;
                     let wrapped = SendPattern(pat);
                     match bounded_call("toggle", id, move || {
                         let w = wrapped;
@@ -854,23 +861,31 @@ fn exec_invoke(
                 }
             }
         }
-        if let Ok(unk) = elem.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) {
-            if let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>() {
-                let wrapped = SendPattern(pat);
-                match bounded_call("legacy", id, move || {
-                    let w = wrapped;
-                    w.0.DoDefaultAction()
-                }) {
-                    Bounded::Done(()) => {
-                        return Ok(UiaActionResult::invoked(
-                            format!("Activated {} via LegacyIAccessible.DoDefaultAction", id),
-                            Some(rect.center()),
-                        ));
+        if non_idempotent_fallback_may_run(&[invoke_attempt, select_attempt, toggle_attempt]) {
+            if let Ok(unk) = elem.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) {
+                if let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>() {
+                    let wrapped = SendPattern(pat);
+                    match bounded_call("legacy", id, move || {
+                        let w = wrapped;
+                        w.0.DoDefaultAction()
+                    }) {
+                        Bounded::Done(()) => {
+                            return Ok(UiaActionResult::invoked(
+                                format!(
+                                    "Activated {} via LegacyIAccessible.DoDefaultAction",
+                                    id
+                                ),
+                                Some(rect.center()),
+                            ));
+                        }
+                        Bounded::Unknown(message) => {
+                            return Ok(UiaActionResult::unknown(
+                                message,
+                                Some(rect.center()),
+                            ));
+                        }
+                        Bounded::Refused(_) => {}
                     }
-                    Bounded::Unknown(message) => {
-                        return Ok(UiaActionResult::unknown(message, Some(rect.center())));
-                    }
-                    Bounded::Refused(_) => {}
                 }
             }
         }
