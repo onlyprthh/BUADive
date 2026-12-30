@@ -91,7 +91,9 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
-            .child(toggle_row(
+            // Hidden on macOS: registration there is not implemented
+            // (set_launch_at_startup is a no-op), so the toggle would lie.
+            .children((!cfg!(target_os = "macos")).then(|| toggle_row(
                 if cfg!(target_os = "linux") { "Start at login" } else { "Start with Windows" },
                 if cfg!(target_os = "linux") { "Launch quietly in the background (notch + tray) when you sign in." } else { "Launch quietly in the background (notch + tray) when you sign in to Windows." },
                 s.cfg_snapshot.launch_at_startup,
@@ -100,7 +102,11 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     let next = !s.cfg_snapshot.launch_at_startup;
                     match crate::startup::set_launch_at_startup(next) {
                         Ok(()) => {
-                            s.cfg_snapshot.launch_at_startup = next;
+                            // Re-read the OS registration: the toggle
+                            // shows what actually stuck, not intent.
+                            s.cfg_snapshot.launch_at_startup =
+                                crate::startup::is_launch_at_startup_enabled();
+                            let next = s.cfg_snapshot.launch_at_startup;
                             s.commit_config(true);
                             s.toast = Some(if next {
                                 (if cfg!(target_os = "linux") { "Will launch quietly in the background at login" } else { "Will launch quietly in the background when Windows starts" }).into()
@@ -114,7 +120,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     }
                 },
                 k,
-            )),
+            ))),
     );
     let tasks = section_card("Task execution", col().w_full().gap(10.)
             .child(toggle_row("Live typing", "Start after three words while typing", s.live_word_steer,
@@ -224,7 +230,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                         )
                         .font(inter_style(11.5, 450.0).lh(15.0))
                         .color(if s.live_status.network_badge.is_some() {
-                            Color::srgb(0xFBBF24)
+                            warning_color()
                         } else {
                             text_muted()
                         }),
@@ -264,6 +270,13 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     s.cfg_snapshot.voice.contextual_correction =
                         !s.cfg_snapshot.voice.contextual_correction;
                     s.commit_config(true);
+                    // The voice worker captured this flag at start;
+                    // without a reload the toggle showed the new
+                    // value while correction kept the old one
+                    // until restart.
+                    if let Some(ref deps) = s.deps {
+                        deps.voice.reload(s.cfg_snapshot.voice.clone());
+                    }
                 },
                 k,
             ))

@@ -151,11 +151,13 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                     )
                     .child({
                         const IDLE_SECS: [u64; 5] = [0, 60, 300, 900, 1800];
+                        // None for a hand-set value between the
+                        // presets: highlighting "5m" for a 2m
+                        // setting showed a value not in force.
                         let idle_idx = IDLE_SECS
                             .iter()
-                            .position(|&v| v == s.cfg_snapshot.voice.idle_unload_secs)
-                            .unwrap_or(2);
-                        SegmentedControl::new(&["Never", "1m", "5m", "15m", "30m"], Some(idle_idx))
+                            .position(|&v| v == s.cfg_snapshot.voice.idle_unload_secs);
+                        SegmentedControl::new(&["Never", "1m", "5m", "15m", "30m"], idle_idx)
                             .key("seg-voice-idle-unload")
                             .fit()
                             .on_pick(|s: &mut CompanionState, idx: usize, _| {
@@ -170,6 +172,52 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             ),
     );
 
+    let voice_card = voice_card.child(
+        line()
+            .child(
+                label_column()
+                    .gap(2.0)
+                    .child(
+                        text("Spoken feedback")
+                            .font(inter_style(13.0, 500.0).lh(16.0))
+                            .color(text_primary()),
+                    )
+                    .child(
+                        text("Speak the final reply aloud. Your voice interrupts it, and the app never treats its own voice as a command.")
+                            .font(inter_style(11.5, 400.0).lh(15.0))
+                            .color(text_dim())
+                            .wrap(),
+                    ),
+            )
+            .child({
+                let feedback_idx = match s.cfg_snapshot.voice.feedback_mode {
+                    VoiceFeedbackMode::Silent => 0,
+                    VoiceFeedbackMode::Brief => 1,
+                    VoiceFeedbackMode::Conversational => 2,
+                };
+                SegmentedControl::new(&["Silent", "Brief", "Conversational"], Some(feedback_idx))
+                    .key("seg-voice-feedback")
+                    .fit()
+                    .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                        s.cfg_snapshot.voice.feedback_mode = match idx {
+                            1 => VoiceFeedbackMode::Brief,
+                            2 => VoiceFeedbackMode::Conversational,
+                            _ => VoiceFeedbackMode::Silent,
+                        };
+                        s.commit_config(true);
+                        // Apply to the live guard immediately (also
+                        // stops speech in flight when switched to
+                        // Silent) instead of reloading speech
+                        // recognition for a feedback-only change.
+                        if let Some(ref deps) = s.deps {
+                            deps.voice
+                                .speech_guard()
+                                .set_mode(s.cfg_snapshot.voice.feedback_mode);
+                        }
+                    })
+                    .build(k)
+            }),
+    );
     #[cfg(target_os = "linux")]
     let voice_card = voice_card.child(toggle_row(
         "Filter side conversations with Jev",

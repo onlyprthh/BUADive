@@ -108,7 +108,7 @@ pub(super) fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 .child(
                     text(badge.to_string())
                         .font(inter_style(11.5, 650.))
-                        .color(Color::srgb(0xFBBF24)),
+                        .color(warning_color()),
                 )
                 .child(
                     text(net_msg.clone())

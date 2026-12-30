@@ -97,12 +97,31 @@ pub fn upsert_mcp_config(path: &Path, exe_path: &Path, dry_run: bool) -> Result<
 
     let formatted = serde_json::to_string_pretty(&root)?;
     if !dry_run {
-        if let Some(parent) = path.parent() {
+        // Write through a symlinked config (dotfiles setups) to its
+        // target: renaming over the link would silently replace it
+        // with a regular file and fork the user's config.
+        let target = if std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        } else {
+            path.to_path_buf()
+        };
+        if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let tmp = target.with_extension(format!("{}.tmp", std::process::id()));
         std::fs::write(&tmp, format!("{formatted}\n"))?;
-        std::fs::rename(&tmp, path)?;
+        // MCP configs routinely hold other servers' API keys in
+        // env blocks. The temp file is created with default
+        // permissions, so renaming it over a 0600 config would
+        // silently widen access to those secrets: carry the
+        // existing file's permissions onto the replacement.
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(&target) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, &target)?;
     }
     Ok(formatted)
 }
@@ -168,6 +187,32 @@ mod tests {
         assert_eq!(written["mcpServers"]["other"]["command"], "node");
         assert_eq!(written["mcpServers"]["buadive"]["args"], json!(["mcp"]));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upsert_preserves_config_permissions_and_symlink_target() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("bua-connect-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.json");
+        std::fs::write(&real, "{\"mcpServers\":{\"other\":{\"env\":{\"KEY\":\"x\"}}}}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("mcp.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        upsert_mcp_config(&link, Path::new("/opt/buadive"), false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(),
+            "symlink not replaced by a regular file"
+        );
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().mode() & 0o777,
+            0o600,
+            "0600 config (other servers' keys) not widened by the rename"
+        );
+        assert!(std::fs::read_to_string(&real).unwrap().contains("buadive"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

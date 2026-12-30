@@ -160,8 +160,7 @@ pub async fn ensure_llama_server() -> Result<()> {
     {
         install_package("--formula llama.cpp").await?;
     }
-    #[cfg(target_os = "linux")]
-    {
+    if cfg!(target_os = "linux") {
         anyhow::bail!("Install llama.cpp (`llama-server`) with your system package manager, then retry.");
     }
     ensure!(

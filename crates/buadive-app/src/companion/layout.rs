@@ -76,9 +76,7 @@ impl Layout {
                         meter = meter.child(
                             el().size(4., 4.)
                                 .radius(2.)
-                                .fill(Color::srgb(
-                                    [0xAE91EF, 0xD39DDC, 0xFFC391, 0xAFD5C7, 0x7FE3D4][i],
-                                ))
+                                .fill(meter_dot(i))
                                 .scale(0.65 + 0.65 * amplitude)
                                 .scale_motion(rune::Spring::new(0.16, 0.)),
                         );

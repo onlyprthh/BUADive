@@ -11,7 +11,7 @@ use buadive_agent::{
 };
 use buadive_core::{
     AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
-    SteerEvent, SteeringHub, TraceEventKind,
+    SteerEvent, SteeringHub, TraceEventKind, VoiceFeedbackMode,
 };
 use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
@@ -145,6 +145,17 @@ fn text_dim() -> Color { Color::srgb(0x94949D) }
 fn accent() -> Color { Color::srgb(0xE4E4E7) }
 fn success_color() -> Color { Color::srgb(0x81D7BC) }
 fn warning_color() -> Color { Color::srgb(0xF3AB9E) }
+/// Destructive-action fill (window close hover): the one deliberate
+/// non-grey besides the semantic success/warning pair.
+fn danger_color() -> Color { Color::srgb(0xB91C1C) }
+fn track_on_color() -> Color { Color::srgb(0x96969E) }
+fn bg_layer04() -> Color { Color::srgb(0x3F4047) }
+fn text_contrast() -> Color { Color::srgb(0x0A0A0A) }
+/// Voice-meter dots: a grey ramp (was a rainbow leftover that broke
+/// the black-grey theme).
+fn meter_dot(i: usize) -> Color {
+    Color::srgb([0x8E8E96, 0xA6A6AE, 0xBEBEC6, 0xD6D6DC, 0xEDEDF0][i.min(4)])
+}
 
 fn run_color(success: Option<bool>) -> Color {
     match success {
@@ -178,6 +189,10 @@ pub struct AppDeps {
     pub quit_signal: Arc<AtomicBool>,
     pub instance: Arc<crate::instance::Instance>,
     pub new_session_signal: Arc<AtomicBool>,
+    /// Announced to dispatch while a companion-started run owns the
+    /// harness, so speech during it is held (and drained) instead of
+    /// blocking the steering receiver.
+    pub external_runs: crate::ExternalRunGate,
     pub start_in_background: bool,
 }
 
@@ -195,6 +210,20 @@ fn capture_state(mut state: VoiceUiState, enabled: bool) -> VoiceUiState {
 impl AppDeps {
     fn companion_voice(&self) -> VoiceUiState {
         capture_state(self.voice.ui_state(), self.voice.is_listening())
+    }
+
+    /// Same snapshot into a recycled buffer: the 120 ms pulse reuses
+    /// one buffer instead of cloning five heap strings per tick even
+    /// while completely idle.
+    fn companion_voice_into(&self, out: &mut VoiceUiState) {
+        self.voice.ui_state_into(out);
+        let enabled = self.voice.is_listening();
+        out.listening &= enabled;
+        if !out.listening {
+            out.partial_transcript.clear();
+            out.rms_level = 0.;
+            out.waveform.fill(0.);
+        }
     }
 }
 
@@ -267,20 +296,64 @@ pub struct CompanionState {
 
     // Cached snapshots updated from background events / sync tick
     cfg_snapshot: AppConfig,
+    /// Externally-mutable fields as last synced with live config, so a
+    /// commit can tell a settings toggle from a stale snapshot:
+    /// confirmations (Bypass-all), notch mode (notch click) and
+    /// hide_notch (voice command) all change outside this window.
+    cfg_confirm_baseline: bool,
+    cfg_notch_mode_baseline: NotchMode,
+    cfg_hide_notch_baseline: bool,
     live_status: LiveStatus,
     voice_ui: VoiceUiState,
     input_devices: Vec<String>,
     runs: Vec<RunTrace>,
+    /// Version stamps from the last trace sync; unchanged runs keep their
+    /// existing clone instead of being deep-cloned on every trace event.
+    runs_versions: Vec<u64>,
     providers: Vec<ProviderStatus>,
     discovering_providers: bool,
     test_results: Vec<TestCaseResult>,
     test_running: bool,
 }
 
+/// One live-owned setting, reconciled between the companion
+/// snapshot and the live config. Unchanged since the last sync
+/// (`snapshot == baseline`): live wins. Changed here: the edit
+/// wins. `commit` (publishing the snapshot) resets the baseline
+/// to the published value; a passive adopt must not, or an
+/// uncommitted edit would become the baseline and the next adopt
+/// would overwrite it. A passive adopt does sync the baseline
+/// once snapshot and live already agree, so a later external
+/// change is adoptable again.
+fn reconcile_live<T: Copy + PartialEq>(
+    snapshot: &mut T,
+    baseline: &mut T,
+    live: T,
+    commit: bool,
+) {
+    if *snapshot == *baseline {
+        *snapshot = live;
+    }
+    if commit || *snapshot == live {
+        *baseline = *snapshot;
+    }
+}
+
 impl CompanionState {
     fn from_deps(deps: Arc<AppDeps>, handle: Option<AppHandle<CompanionState>>) -> Self {
-        let cfg = deps.config.read().clone();
+        let mut cfg = deps.config.read().clone();
+        // The OS registration is the truth, not the config file: the
+        // entry can be removed outside the app (Windows Settings
+        // startup apps, registry cleanup, deleted .desktop), and a
+        // stale snapshot would show the toggle on and make the first
+        // click do the opposite of what the user intends.
+        cfg.launch_at_startup = crate::startup::is_launch_at_startup_enabled();
+        let cfg_confirm_baseline = cfg.confirm_dialog_enabled;
+        let cfg_notch_mode_baseline = cfg.notch_mode;
+        let cfg_hide_notch_baseline = cfg.hide_notch;
         let stride = cfg.voice.steer_word_stride;
+        let (mut runs, mut runs_versions) = (Vec::new(), Vec::new());
+        deps.harness.traces.sync_runs_into(&mut runs, &mut runs_versions);
         Self {
             tab: ActiveTab::Timeline,
             menu_open: false,
@@ -344,12 +417,16 @@ impl CompanionState {
             live_status: deps.harness.status(),
             voice_ui: deps.companion_voice(),
             input_devices: list_input_devices(),
-            runs: deps.harness.traces.runs(),
+            runs,
+            runs_versions,
             providers: Vec::new(),
             discovering_providers: true,
             test_results: Vec::new(),
             test_running: false,
             cfg_snapshot: cfg,
+            cfg_confirm_baseline,
+            cfg_notch_mode_baseline,
+            cfg_hide_notch_baseline,
             deps: Some(deps),
             app_handle: handle,
         }
@@ -358,6 +435,9 @@ impl CompanionState {
     /// Demo / preview state used for headless `--snap` visual verification.
     pub fn preview_demo() -> Self {
         let cfg = AppConfig::default();
+        let cfg_confirm_baseline = cfg.confirm_dialog_enabled;
+        let cfg_notch_mode_baseline = cfg.notch_mode;
+        let cfg_hide_notch_baseline = cfg.hide_notch;
         let mut demo_run = RunTrace::new(
             "open youtube and go to mrbeast",
             "antigravity",
@@ -515,6 +595,7 @@ impl CompanionState {
                 "Microphone Array (Intel Smart Sound Technology)".into(),
             ],
             runs: vec![demo_run],
+            runs_versions: Vec::new(),
             providers: vec![
                 ProviderStatus {
                     kind: ProviderKind::Antigravity,
@@ -626,6 +707,9 @@ impl CompanionState {
             ],
             test_running: false,
             cfg_snapshot: cfg,
+            cfg_confirm_baseline,
+            cfg_notch_mode_baseline,
+            cfg_hide_notch_baseline,
         }
     }
 
@@ -640,12 +724,50 @@ impl CompanionState {
         }
     }
 
+    /// Re-read the OS startup registration into the snapshot (called
+    /// when the Controls page opens, so external changes show up
+    /// without restarting the app).
+    fn refresh_launch_at_startup(&mut self) {
+        if self.deps.is_some() {
+            self.cfg_snapshot.launch_at_startup =
+                crate::startup::is_launch_at_startup_enabled();
+            self.adopt_disk_confirm();
+        }
+    }
+
+    /// Bypass-all granted from another process (MCP/CLI card)
+    /// persists to disk only; this window's live config never
+    /// hears about it, so the safety toggle kept showing "ask"
+    /// and the next settings commit silently re-enabled
+    /// confirmations on disk. Adopt the disk value passively
+    /// (an uncommitted edit here still wins), on page open and
+    /// before every commit — never by polling the file.
+    fn adopt_disk_confirm(&mut self) {
+        let disk = AppConfig::load().confirm_dialog_enabled;
+        reconcile_live(
+            &mut self.cfg_snapshot.confirm_dialog_enabled,
+            &mut self.cfg_confirm_baseline,
+            disk,
+            false,
+        );
+        // Keep live memory in step too, or the pulse adopt would
+        // flip the snapshot back to the stale in-memory value.
+        if let Some(deps) = &self.deps {
+            let mut live = deps.config.write();
+            if live.confirm_dialog_enabled != disk
+                && self.cfg_snapshot.confirm_dialog_enabled == disk
+            {
+                live.confirm_dialog_enabled = disk;
+            }
+        }
+    }
+
     fn sync_from_live(&mut self) {
         let Some(ref deps) = self.deps else { return };
         let prior = self.runs.last().map(|r| r.run_id.clone());
         self.live_status = deps.harness.status();
         self.voice_ui = deps.companion_voice();
-        self.runs = deps.harness.traces.runs();
+        deps.harness.traces.sync_runs_into(&mut self.runs, &mut self.runs_versions);
         self.active_lens_label = deps.harness.lens.current().map(|sel| {
             let win = if sel.window_title.is_empty() {
                 "selected region".to_string()
@@ -1110,9 +1232,10 @@ impl CompanionState {
 
     fn stop_active(&mut self) {
         if let Some(ref deps) = self.deps {
+            // Cancel before releasing (see notch Stop / tray Quit).
+            deps.hub.request_cancel();
             let _ = buadive_cursor::emergency_release_all_inputs();
             deps.harness.lens.clear();
-            deps.hub.request_cancel();
             deps.voice.stop_listening();
             self.voice_ui = deps.companion_voice();
             crate::notch::wake();
@@ -1187,6 +1310,63 @@ impl CompanionState {
         true
     }
 
+    /// Fields owned outside the companion must survive a commit: the
+    /// snapshot is taken when the window opens, so writing it back
+    /// wholesale used to revert a notch dragged (or a confirmation
+    /// bypass granted) while the window was open. `notch_pos` is
+    /// never edited here, so live always wins; confirmations, notch
+    /// mode and hide_notch are edited here AND outside (Bypass-all,
+    /// notch click, voice command), so the snapshot wins only when
+    /// the user actually changed it since the last sync.
+    fn merge_live_owned(&mut self, live: &AppConfig) {
+        self.cfg_snapshot.notch_pos = live.notch_pos;
+        reconcile_live(
+            &mut self.cfg_snapshot.confirm_dialog_enabled,
+            &mut self.cfg_confirm_baseline,
+            live.confirm_dialog_enabled,
+            true,
+        );
+        reconcile_live(
+            &mut self.cfg_snapshot.notch_mode,
+            &mut self.cfg_notch_mode_baseline,
+            live.notch_mode,
+            true,
+        );
+        reconcile_live(
+            &mut self.cfg_snapshot.hide_notch,
+            &mut self.cfg_hide_notch_baseline,
+            live.hide_notch,
+            true,
+        );
+    }
+
+    /// Adopts live values changed outside this window (Bypass-all
+    /// on a card, notch click, voice hide) so the toggles shown
+    /// match what is actually in force — merge-on-commit alone
+    /// protected the values but left the UI lying until the next
+    /// unrelated commit. A field the user edited here and has not
+    /// committed yet is never adopted over.
+    fn adopt_live_owned(&mut self, confirm: bool, mode: NotchMode, hide: bool) {
+        reconcile_live(
+            &mut self.cfg_snapshot.confirm_dialog_enabled,
+            &mut self.cfg_confirm_baseline,
+            confirm,
+            false,
+        );
+        reconcile_live(
+            &mut self.cfg_snapshot.notch_mode,
+            &mut self.cfg_notch_mode_baseline,
+            mode,
+            false,
+        );
+        reconcile_live(
+            &mut self.cfg_snapshot.hide_notch,
+            &mut self.cfg_hide_notch_baseline,
+            hide,
+            false,
+        );
+    }
+
     fn commit_config(&mut self, save_to_disk: bool) {
         self.cfg_snapshot.model = self.model_edit.text.trim().to_string();
         self.cfg_snapshot.normalize_model_variant();
@@ -1205,21 +1385,46 @@ api.nvidia_base_url = self.nvidia_url_edit.text.trim().to_string();
         api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
 
-        if let Some(ref deps) = self.deps {
+        if self.deps.is_some() && save_to_disk {
+            self.adopt_disk_confirm();
+        }
+        if let Some(deps) = self.deps.clone() {
             let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
             deps.harness
                 .providers
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
-            *deps.config.write() = self.cfg_snapshot.clone();
-            crate::notch::wake();
-        }
-        // Headless previews exercise real switches without a live profile.
-        if save_to_disk && self.deps.is_some() {
-            match self.cfg_snapshot.save() {
-                Ok(_) => self.toast = None,
-                Err(e) => self.toast = Some(format!("Save error: {}", e)),
+            // Merge, publish and save under the one write lock. Reading
+            // live, dropping the lock, then writing the snapshot back
+            // (and saving it after) let a notch drag, mode toggle or
+            // Bypass-all landing in between be overwritten in memory
+            // and on disk by the stale snapshot.
+            let save_result = {
+                let mut live = deps.config.write();
+                self.merge_live_owned(&live);
+                *live = self.cfg_snapshot.clone();
+                // Headless previews exercise real switches without a live profile.
+                // The disk write is serialized against other
+                // processes' whole-config saves; contention is a
+                // save error the toast shows, not a silent clobber.
+                save_to_disk.then(|| {
+                    crate::instance::with_config_save_lock(
+                        &AppConfig::config_path(),
+                        std::time::Duration::from_secs(5),
+                        || live.save(),
+                    )
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("config save lock contended by another copy")
+                    })?
+                })
+            };
+            if let Some(result) = save_result {
+                match result {
+                    Ok(_) => self.toast = None,
+                    Err(e) => self.toast = Some(format!("Save error: {}", e)),
+                }
             }
+            crate::notch::wake();
         }
     }
 
@@ -1293,10 +1498,14 @@ api.nvidia_base_url = self.nvidia_url_edit.text.trim().to_string();
         self.test_running = true;
         let cfg = deps.config.read().clone();
         let rt = deps.runtime.clone();
+        // Acquired before spawning so dispatch holds speech from the
+        // click, not from whenever the task first polls.
+        let external_run = deps.external_runs.acquire();
         rt.spawn(async move {
+            let _external_run = external_run;
             let res = run_sandbox_deterministic_tests(&deps.harness, &cfg).await;
             handle.update(move |s, _| {
-                s.test_results.extend(res);
+                push_test_results(&mut s.test_results, res);
                 s.test_running = false;
             });
         });
@@ -1311,10 +1520,12 @@ api.nvidia_base_url = self.nvidia_url_edit.text.trim().to_string();
         self.test_running = true;
         let cfg = deps.config.read().clone();
         let rt = deps.runtime.clone();
+        let external_run = deps.external_runs.acquire();
         rt.spawn(async move {
+            let _external_run = external_run;
             let res = run_test_case(&deps.harness, &cfg, name, goal, mode).await;
             handle.update(move |s, _| {
-                s.test_results.push(res);
+                push_test_results(&mut s.test_results, [res]);
                 s.test_running = false;
                 s.sync_from_live();
             });
@@ -1328,6 +1539,23 @@ const FAMILIES: (&str, &str) = ("Inter", "Inter");
 
 fn inter_style(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).tracking(-0.06 * size)
+}
+
+/// Long-session bound: test results accumulated without limit
+/// (every sandbox/live run appended), growing memory and the
+/// Tests pane render for the life of the process. Keep the
+/// newest results; the pane shows newest first.
+const MAX_TEST_RESULTS: usize = 200;
+
+fn push_test_results(
+    results: &mut Vec<TestCaseResult>,
+    new: impl IntoIterator<Item = TestCaseResult>,
+) {
+    results.extend(new);
+    if results.len() > MAX_TEST_RESULTS {
+        let excess = results.len() - MAX_TEST_RESULTS;
+        results.drain(..excess);
+    }
 }
 
 fn companion_kit() -> Kit {
@@ -1344,11 +1572,11 @@ fn companion_kit() -> Kit {
     k.c.layer_01 = bg_surface();
     k.c.layer_02 = bg_elevated();
     k.c.layer_03 = bg_hover();
-    k.c.layer_04 = Color::srgb(0x3F4047);
+    k.c.layer_04 = bg_layer04();
     k.c.bg_button_neutral = bg_elevated();
     k.c.bg_contrast = accent();
-    k.c.text_contrast = Color::srgb(0x0A0A0A);
-    k.c.icon_contrast = Color::srgb(0x0A0A0A);
+    k.c.text_contrast = text_contrast();
+    k.c.icon_contrast = text_contrast();
     k.c.border_muted = border_subtle();
     k.c.border_base = border_subtle();
     k.c.border_strong = border_strong();
@@ -1455,7 +1683,7 @@ fn toggle_row(
             .child(text(subtitle.to_owned()).w_full().wrap()
                 .font(inter_style(12.5, 420.).lh(18.)).color(text_dim())))
         .child(Switch::new(checked).key(key).label(title).hide_label()
-            .track_on_color(Color::srgb(0x96969E)).on_toggle(on_toggle).build(k))
+            .track_on_color(track_on_color()).on_toggle(on_toggle).build(k))
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1720,10 +1948,14 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             pulse_rt.spawn(async move {
                 let mut was_active = false;
                 let mut was_running = false;
-                let mut voice_state = None;
+                let mut voice_state: Option<(bool, bool, Option<String>)> = None;
+                let mut pulse_voice = VoiceUiState::default();
                 #[cfg(target_os = "linux")]
                 let mut last_meter = (0u8, String::new(), false, false);
-                let mut notch_hidden = pulse_deps.config.read().hide_notch;
+                let mut live_owned = {
+                    let c = pulse_deps.config.read();
+                    (c.hide_notch, c.confirm_dialog_enabled, c.notch_mode)
+                };
                 loop {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     if pulse_deps.quit_signal.load(Ordering::SeqCst) {
@@ -1739,14 +1971,33 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
 
                     if open_req { pulse_handle.open(); }
                     if (running || listening) && !was_active { crate::notch::wake(); }
-                    let pulse_voice = pulse_deps.companion_voice();
-                    let next = (pulse_voice.ready, pulse_voice.listening, pulse_voice.last_error.clone());
-                    let voice_changed = voice_state.as_ref() != Some(&next);
-                    voice_state = Some(next);
-                    // Voice can change this setting. Without this, the next save here would undo it.
-                    let hidden = pulse_deps.config.read().hide_notch;
-                    if std::mem::replace(&mut notch_hidden, hidden) != hidden {
-                        pulse_handle.update(move |s, _| s.cfg_snapshot.hide_notch = hidden);
+                    pulse_deps.companion_voice_into(&mut pulse_voice);
+                    let voice_changed = voice_state.as_ref().is_none_or(|(ready, listening, err)| {
+                        *ready != pulse_voice.ready
+                            || *listening != pulse_voice.listening
+                            || err.as_deref() != pulse_voice.last_error.as_deref()
+                    });
+                    if voice_changed {
+                        voice_state = Some((
+                            pulse_voice.ready,
+                            pulse_voice.listening,
+                            pulse_voice.last_error.clone(),
+                        ));
+                    }
+                    // Voice, a Bypass-all card and notch clicks can
+                    // change these outside this window. Adopt them
+                    // so the toggles shown match what is in force
+                    // (and the next save here cannot undo them);
+                    // an uncommitted edit here is never adopted over.
+                    let now_owned = {
+                        let c = pulse_deps.config.read();
+                        (c.hide_notch, c.confirm_dialog_enabled, c.notch_mode)
+                    };
+                    if std::mem::replace(&mut live_owned, now_owned) != now_owned {
+                        let (hide, confirm, mode) = now_owned;
+                        pulse_handle.update(move |s, _| {
+                            s.adopt_live_owned(confirm, mode, hide);
+                        });
                     }
                     #[cfg(target_os = "linux")]
                     let needs_pulse = {
@@ -1761,6 +2012,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     let needs_pulse = running || listening || was_active;
                     if needs_pulse || open_req || voice_changed {
                         let pulse_deps_status = pulse_deps.harness.status();
+                        let pulse_voice = pulse_voice.clone();
                         pulse_handle.update(move |s, _| {
                             s.live_status = pulse_deps_status;
                             // A queued frame must not relight the mic after Stop.
@@ -2027,6 +2279,73 @@ mod tests {
     }
 
     #[test]
+    fn commit_merge_preserves_live_notch_pos_and_confirmation_bypass() {
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.notch_pos = Some((100, 0));
+        state.cfg_snapshot.confirm_dialog_enabled = true;
+        state.cfg_confirm_baseline = true;
+        // While the window was open: notch dragged elsewhere and the
+        // user granted Bypass-all on a confirmation card.
+        let mut live = AppConfig::default();
+        live.notch_pos = Some((900, 40));
+        live.confirm_dialog_enabled = false;
+        state.merge_live_owned(&live);
+        assert_eq!(state.cfg_snapshot.notch_pos, Some((900, 40)),
+            "dragged position is not reverted by a settings commit");
+        assert!(!state.cfg_snapshot.confirm_dialog_enabled,
+            "stale snapshot does not silently re-enable confirmations");
+        // But a deliberate settings toggle since the last sync wins.
+        state.cfg_snapshot.confirm_dialog_enabled = true;
+        state.merge_live_owned(&live);
+        assert!(state.cfg_snapshot.confirm_dialog_enabled,
+            "user re-enabling confirmations in settings sticks");
+    }
+
+    #[test]
+    fn passive_adopt_shows_live_value_without_eating_an_uncommitted_edit() {
+        // Bypass-all granted on a card while settings are open:
+        // the toggle must show bypass in force, not stale "ask".
+        let (mut snap, mut base) = (true, true);
+        reconcile_live(&mut snap, &mut base, false, false);
+        assert_eq!((snap, base), (false, false));
+        // An edit made here but not yet committed is not adopted
+        // over, and does not become the baseline either.
+        snap = true;
+        reconcile_live(&mut snap, &mut base, false, false);
+        assert_eq!((snap, base), (true, false), "uncommitted edit survives adopt");
+        // Committing publishes it and resets the baseline…
+        reconcile_live(&mut snap, &mut base, false, true);
+        assert_eq!((snap, base), (true, true));
+        // …so the next external change is adoptable again.
+        reconcile_live(&mut snap, &mut base, false, false);
+        assert_eq!((snap, base), (false, false));
+    }
+
+    #[test]
+    fn commit_merge_preserves_live_notch_mode_and_hide_notch() {
+        // notch_mode is toggled by clicking/right-clicking the notch and
+        // hide_notch by voice command, both while this window is open.
+        // A settings commit that never touched them must not revert them.
+        let mut state = CompanionState::preview_demo();
+        assert_eq!(state.cfg_snapshot.notch_mode, NotchMode::Compact);
+        assert!(!state.cfg_snapshot.hide_notch);
+        let mut live = AppConfig::default();
+        live.notch_mode = NotchMode::Detailed;
+        live.hide_notch = true;
+        state.merge_live_owned(&live);
+        assert_eq!(state.cfg_snapshot.notch_mode, NotchMode::Detailed,
+            "notch click toggle is not reverted by a settings commit");
+        assert!(state.cfg_snapshot.hide_notch,
+            "voice hide-notch is not reverted by a settings commit");
+        // Deliberate settings changes since the last sync still win.
+        state.cfg_snapshot.notch_mode = NotchMode::Compact;
+        state.cfg_snapshot.hide_notch = false;
+        state.merge_live_owned(&live);
+        assert_eq!(state.cfg_snapshot.notch_mode, NotchMode::Compact);
+        assert!(!state.cfg_snapshot.hide_notch);
+    }
+
+    #[test]
     fn deepinfra_and_opencode_go_are_openai_compatible_presets() {
         for (label, host, path) in [
             ("DeepInfra", "api.deepinfra.com", "/v1/openai"),
@@ -2099,6 +2418,29 @@ mod tests {
         assert_eq!(cfg.byok.openai_api_key, "test-key");
         assert_eq!(cfg.model, "google/gemini-3.1-flash-lite");
         assert_eq!(cfg.provider, ProviderKind::OpenAiByok);
+    }
+
+    #[test]
+    fn test_results_are_capped_to_the_newest() {
+        let result = |i: usize| TestCaseResult {
+            name: format!("case-{i}"),
+            mode: TestMode::Sandbox,
+            passed: true,
+            steps: 0,
+            duration_ms: 0,
+            details: String::new(),
+            run_id: None,
+        };
+        let mut results = Vec::new();
+        for i in 0..(MAX_TEST_RESULTS + 50) {
+            push_test_results(&mut results, [result(i)]);
+        }
+        assert_eq!(results.len(), MAX_TEST_RESULTS);
+        assert_eq!(results.first().unwrap().name, "case-50");
+        assert_eq!(
+            results.last().unwrap().name,
+            format!("case-{}", MAX_TEST_RESULTS + 49)
+        );
     }
 
     #[test]

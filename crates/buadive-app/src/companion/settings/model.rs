@@ -30,7 +30,12 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
             .px(if stack { 7. } else { 10. }).h(39.).center()
             .hover(text_primary().alpha(0.045))
             .border_sides([0., 0., 2., 0.], if active { accent() } else { Color::TRANSPARENT })
-            .on_press(move |s: &mut CompanionState| s.settings_page = idx)
+            .on_press(move |s: &mut CompanionState| {
+                s.settings_page = idx;
+                if idx == 2 {
+                    s.refresh_launch_at_startup();
+                }
+            })
             .child(text(label).font(inter_style(if stack { 12.5 } else { 14. }, if active { 560. } else { 450. }))
                 .color(if active { accent() } else { text_muted() })));
     }
@@ -134,14 +139,25 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 })
         }
     };
-    if !supported_efforts.is_empty() && !supported_efforts.contains(&ReasoningEffort::None) {
+    // Offer "Off" only where the provider can actually send it:
+    // Antigravity/OpenCode floor None at Low on the wire, so inserting
+    // None here would re-claim an Off the core/discovery lists removed.
+    if !supported_efforts.is_empty()
+        && !supported_efforts.contains(&ReasoningEffort::None)
+        && s.cfg_snapshot
+            .provider
+            .supported_efforts()
+            .contains(&ReasoningEffort::None)
+    {
         supported_efforts.insert(0, ReasoningEffort::None);
     }
     let effort_labels: Vec<&'static str> = supported_efforts.iter().map(|e| e.label()).collect();
+    // None when the configured effort is not in this provider's
+    // list: defaulting to index 0 highlighted e.g. "Off" while a
+    // different effort was actually in force.
     let effort_idx = supported_efforts
         .iter()
-        .position(|e| *e == s.cfg_snapshot.reasoning_effort)
-        .unwrap_or(0);
+        .position(|e| *e == s.cfg_snapshot.reasoning_effort);
 
     let providers = Select::options("provider-picker", ProviderKind::all().iter()
         .map(|p| SelectOption::new(p.id(), p.short_name())))
@@ -494,13 +510,13 @@ pub(super) fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                                 let mut buttons = row().key("seg-effort").w_full().gap(5.).flex_wrap();
                                 for (idx, &effort) in choices.iter().enumerate() {
                                     buttons = buttons.child(Button::new(effort.label())
-                                        .variant(if idx == effort_idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
+                                        .variant(if Some(idx) == effort_idx { ButtonVariant::Contrast } else { ButtonVariant::Neutral })
                                         .on_press(move |s: &mut CompanionState| s.select_effort(effort))
                                         .build(k).key(format!("effort-{idx}")));
                                 }
                                 buttons
                             } else {
-                                SegmentedControl::new(&effort_labels, Some(effort_idx))
+                                SegmentedControl::new(&effort_labels, effort_idx)
                                     .key("seg-effort").fit()
                                     .on_pick(move |s: &mut CompanionState, idx: usize, _| {
                                         if let Some(&effort) = choices.get(idx) { s.select_effort(effort); }

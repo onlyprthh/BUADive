@@ -8,10 +8,12 @@
 //! - Listens to live local speech via `VoiceEngine::set_confirm_intercept(true)` so saying
 //!   **"Yes" / "Allow" / "Go ahead"** approves, **"No" / "Cancel" / "Stop"** denies, and
 //!   **"Bypass all" / "Always allow"** disables future popups automatically
-//! - Also responds to mouse clicks (**Allow**, **Deny**, **Bypass all**) and keyboard
-//!   (`Y` = Allow, `N` / `Esc` = Deny)
+//! - Also responds to mouse clicks (**Allow**, **Deny**, **Bypass all**) and keyboard:
+//!   `Alt+Y` = Allow, `Alt+N` / `Esc` = Deny from anywhere (the card never takes
+//!   focus, so plain `Y`/`N` only work after clicking the card itself)
 
-use buadive_core::SteeringHub;
+use buadive_agent::ConfirmCancel;
+use buadive_core::{AppConfig, SteeringHub};
 use buadive_cursor::set_confirm_dialog_hwnd;
 use buadive_cursor::typography::{draw_text, inter, measure_text};
 use buadive_voice::VoiceEngine;
@@ -36,18 +38,253 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetTimer, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetSystemMetrics, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetCursor, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HC_ACTION, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, MSG, SM_CXSCREEN,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, ULW_ALPHA, WH_KEYBOARD_LL, WM_APP,
+    WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+
+/// A confirmation nobody answers must not block the agent forever: after this
+/// bound the card denies (never approves) and closes on every platform.
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn confirm_timed_out(started: Instant, now: Instant) -> bool {
+    now.duration_since(started) >= CONFIRM_TIMEOUT
+}
+
+/// No recorded decision (timeout, window failure, handler absent) is a denial.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn outcome_or_deny(outcome: Option<ConfirmOutcome>) -> ConfirmOutcome {
+    outcome.unwrap_or(ConfirmOutcome::Denied)
+}
+
+/// One confirmation dialog at a time, across every caller (harness, MCP,
+/// CLI): the card, voice intercept and dialog hwnd are shared state, so
+/// overlapping requests would race them and an answer could land on the
+/// wrong action. The mutex serializes this process; the file lock in
+/// `crate::instance` serializes across processes (GUI + MCP servers
+/// coexist by design, so an in-process lock alone stacked cards).
+static CONFIRM_SERIALIZE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Longest a request may queue behind another card. A holder's card
+/// lives at most `CONFIRM_TIMEOUT`, so a waiter that cannot start
+/// within that plus teardown grace is queued behind more than one
+/// card (or a wedged holder): deny it unshown rather than surface a
+/// stale approval minutes after its caller gave up. The old blocking
+/// mutex wait was unbounded.
+pub const CONFIRM_QUEUE_WAIT: Duration = Duration::from_secs(125);
+
+/// Both consent slots, held for the card's whole lifetime. Dropping
+/// releases in-process first by field order is irrelevant — the next
+/// card needs both, in the same acquisition order everywhere.
+struct ConsentArbiter {
+    _in_process: std::sync::MutexGuard<'static, ()>,
+    _cross_process: crate::instance::ConsentGuard,
+}
+
+/// Acquires the in-process slot, then the cross-process slot, under
+/// one shared deadline, abandoning the wait as soon as `stale`
+/// reports the request's run died. `None` means deny without
+/// showing a card — queue expiry, staleness, and lock failure all
+/// fail closed, never approve.
+fn acquire_consent_at(
+    lock_path: &std::path::Path,
+    wait: Duration,
+    stale: &mut dyn FnMut() -> bool,
+) -> Option<ConsentArbiter> {
+    let deadline = Instant::now() + wait;
+    let in_process = loop {
+        match CONFIRM_SERIALIZE.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if stale() || remaining.is_zero() {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25).min(remaining));
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let cross_process = crate::instance::acquire_consent_lock_at(lock_path, remaining, stale)?;
+    Some(ConsentArbiter {
+        _in_process: in_process,
+        _cross_process: cross_process,
+    })
+}
+
+fn acquire_consent(
+    entry_epoch: Option<u64>,
+    hub: Option<&SteeringHub>,
+    cancel: Option<&ConfirmCancel>,
+) -> Option<ConsentArbiter> {
+    let lock_path = crate::instance::consent_lock_path(&AppConfig::config_path());
+    acquire_consent_at(&lock_path, CONFIRM_QUEUE_WAIT, &mut || {
+        confirm_stale(entry_epoch, hub, cancel)
+    })
+}
+
+/// Epoch captured before queueing for the serialize lock, plus the
+/// per-request cancel token minted before queueing for the harness
+/// lock. A request that waited behind another card while its task
+/// was cancelled (and a new run reset the hub) is stale: showing it
+/// would let an approval land on an action from the dead run. The
+/// same check runs on every dialog poll, not just at entry: a card
+/// already up when Stop lands must close even if the next run
+/// resets the hub's cancelled flag before the next poll tick, and
+/// a dropped consent future (token cancelled, hub untouched) must
+/// close it too. Deny without showing / close as denied.
+fn confirm_stale(
+    entry_epoch: Option<u64>,
+    hub: Option<&SteeringHub>,
+    cancel: Option<&ConfirmCancel>,
+) -> bool {
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return true;
+    }
+    match (entry_epoch, hub) {
+        (Some(epoch), Some(hub)) => epoch != hub.cancel_epoch() || hub.is_cancelled(),
+        _ => false,
+    }
+}
+
+/// Rising edge of the physical Esc key. A synthetic Esc (the agent
+/// pressing Esc in the app underneath) never denies, and the previous
+/// level tracks the physical key through the synthetic window so a
+/// key still held when it ends does not fire late.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn esc_edge(prev_down: bool, down: bool, synthetic: bool) -> (bool, bool) {
+    (down && !prev_down && !synthetic, down)
+}
+
+/// How long after the card appears keyboard answers stay disarmed.
+/// The card deliberately never takes focus (the user's app keeps
+/// it), so a plain `Y` typed into that app must never approve —
+/// that was the old dead path's trap: `WM_KEYDOWN` Y/N could only
+/// arrive after clicking the card, yet the hint promised them.
+/// The working keyboard path is a chord, `Alt+Y` / `Alt+N`,
+/// caught by a low-level hook while the card is up. The delay
+/// (plus requiring the answer keys to be seen released) means a
+/// chord already in flight when the card appears — meant for the
+/// app underneath — cannot answer it.
+#[cfg_attr(not(windows), allow(dead_code))]
+const KEY_ARM_DELAY: Duration = Duration::from_millis(500);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy)]
+struct ConfirmKeyGate {
+    opened: Instant,
+    armed: bool,
+}
+
+/// Mouse answers arm on the same delay as keyboard chords. The
+/// card appears top-center, over browser tabs and page content,
+/// without taking focus: a click already in flight toward the
+/// app underneath (press started before the card existed, release
+/// lands on it) must not approve — or grant Bypass-all — before
+/// the user has seen the card. Keyboard and voice answers were
+/// gated; the mouse was the ungated path.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn click_armed(opened: Instant, now: Instant) -> bool {
+    now.duration_since(opened) >= KEY_ARM_DELAY
+}
+
+/// A mouse answer is a click that both starts and ends on the
+/// same button, with the press after the arm delay. The delay
+/// alone still let a press that began before the card existed
+/// (a drag, a held button aimed at the app underneath) approve
+/// by merely releasing over Allow/Bypass-all once 500 ms had
+/// passed — the release was gated, the press origin was not.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Default)]
+struct ConfirmClickGate {
+    pressed: Option<HitBtn>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ConfirmClickGate {
+    fn press(&mut self, btn: HitBtn, armed: bool) {
+        self.pressed = (armed && btn != HitBtn::None).then_some(btn);
+    }
+
+    fn release(&mut self, btn: HitBtn) -> Option<ConfirmOutcome> {
+        match self.pressed.take() {
+            Some(pressed) if pressed == btn => match btn {
+                HitBtn::Allow => Some(ConfirmOutcome::Approved),
+                HitBtn::Deny => Some(ConfirmOutcome::Denied),
+                HitBtn::BypassAll => Some(ConfirmOutcome::BypassAll),
+                HitBtn::None => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ConfirmKeyGate {
+    fn new(opened: Instant) -> Self {
+        Self { opened, armed: false }
+    }
+
+    /// Poll from the card timer: arms once the delay has passed
+    /// and neither answer key is down, so a key held from before
+    /// the card appeared (auto-repeat included) never answers it.
+    fn poll(&mut self, now: Instant, answer_key_down: bool) -> bool {
+        if !self.armed
+            && !answer_key_down
+            && now.duration_since(self.opened) >= KEY_ARM_DELAY
+        {
+            self.armed = true;
+        }
+        self.armed
+    }
+
+    fn armed(&self) -> bool {
+        self.armed
+    }
+}
+
+/// The global chord, as seen by the low-level keyboard hook.
+/// Injected (synthetic) keys never answer: the agent must not be
+/// able to approve its own confirmation by sending Alt+Y at the
+/// app underneath, which the synthetic-input guard permits while
+/// the card is not foreground.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn chord_outcome(vk: u32, alt_down: bool, injected: bool) -> Option<ConfirmOutcome> {
+    if injected || !alt_down {
+        return None;
+    }
+    match vk {
+        v if v == 'Y' as u32 => Some(ConfirmOutcome::Approved),
+        v if v == 'N' as u32 => Some(ConfirmOutcome::Denied),
+        _ => None,
+    }
+}
+
+/// Plain keys, only reachable when the card itself has focus
+/// (the user clicked its body). Esc is handled by the global
+/// rising-edge poll as well; both deny.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn key_outcome(vk: u32) -> Option<ConfirmOutcome> {
+    match vk {
+        v if v == 'Y' as u32 => Some(ConfirmOutcome::Approved),
+        v if v == 'N' as u32 => Some(ConfirmOutcome::Denied),
+        _ => None,
+    }
+}
 
 const CARD_W: i32 = 432;
 const CARD_H: i32 = 164;
 #[cfg(windows)]
 const TIMER_POLL_ID: usize = 0xC0F1;
+/// Posted by the keyboard hook to the card: wparam is the answer vk.
+#[cfg(windows)]
+const WM_CONFIRM_CHORD: u32 = WM_APP + 41;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmRequest {
@@ -72,21 +309,33 @@ pub enum HitBtn {
     BypassAll,
 }
 
+/// Caps a card field at `max` chars, marking the cut. Card fields
+/// carry caller-controlled text (MCP tool args, window titles, UIA
+/// labels) with no length bound; the dialog only ever shows a
+/// bounded prefix, so the rest is dropped here instead of being
+/// handed unbounded to osascript/GTK or the renderer.
+fn cap_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((byte, _)) => format!("{}… (truncated)", &s[..byte]),
+    }
+}
+
 impl ConfirmRequest {
     #[allow(dead_code)]
     pub fn format_body(&self) -> String {
         let mut s = format!(
             "Action: {}\nTarget: {}",
-            self.action.trim(),
+            cap_chars(self.action.trim(), 512),
             if self.target.trim().is_empty() {
-                "Active window"
+                "Active window".to_string()
             } else {
-                self.target.trim()
+                cap_chars(self.target.trim(), 512)
             }
         );
         if !self.detail.trim().is_empty() {
             s.push_str("\nDetails: ");
-            s.push_str(self.detail.trim());
+            s.push_str(&cap_chars(self.detail.trim(), 2000));
         }
         s
     }
@@ -108,6 +357,12 @@ pub fn classify_voice_approval(transcript: &str) -> Option<ConfirmOutcome> {
     }
     // There is no Romanian phrase for turning confirmations off. That needs the button or the English one.
     if let Some(approved) = buadive_core::romanian::answer(transcript) {
+        return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
+    }
+    // "Haan, kar do" approves, "bilkul nahi" / "mat karo" denies. A Hindi
+    // approval must stand alone, so "haan, bypass all" still reaches the
+    // bypass phrases below.
+    if let Some(approved) = buadive_core::hindi::answer(transcript) {
         return Some(if approved { ConfirmOutcome::Approved } else { ConfirmOutcome::Denied });
     }
     let norm: String = transcript
@@ -209,6 +464,17 @@ struct ActiveConfirm {
     answer: SpokenAnswer,
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
+    entry_epoch: Option<u64>,
+    cancel: Option<ConfirmCancel>,
+    started: Instant,
+    /// Esc level when the card opened / last poll: only a fresh press denies,
+    /// so an Esc already held (e.g. cancelling the task) is not re-read as input.
+    esc_prev: bool,
+    key_gate: ConfirmKeyGate,
+    click_gate: ConfirmClickGate,
+    /// Whether the Alt+Y/Alt+N hook installed; the hint must not
+    /// promise a keyboard path that is not actually live.
+    keyboard_hook_active: bool,
 }
 
 #[cfg(windows)]
@@ -292,11 +558,16 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Pat
 
 #[allow(dead_code)]
 fn truncate_to_width(s: &str, max_px: f32, size: f32, font: Option<&fontdue::Font>) -> String {
-    if measure_text(s, size, font) <= max_px {
-        return s.to_string();
+    // Bound the scan first: the card is ~400px wide, so nothing past
+    // a few hundred chars can ever be visible, and zero-width input
+    // (combining marks from a window title) would otherwise keep the
+    // clone-per-char loop below quadratic in an unbounded string.
+    let bounded: String = s.chars().take(512).collect();
+    if bounded.len() == s.len() && measure_text(&bounded, size, font) <= max_px {
+        return bounded;
     }
     let mut out = String::new();
-    for ch in s.chars() {
+    for ch in bounded.chars() {
         let mut next = out.clone();
         next.push(ch);
         next.push('…');
@@ -318,6 +589,7 @@ pub fn render_confirm_card_pixmap(
     hover: HitBtn,
     voice_listening: bool,
     heard: &str,
+    keyboard_hook_active: bool,
 ) -> Option<Pixmap> {
     let lw = CARD_W as f32;
     let lh = CARD_H as f32;
@@ -382,8 +654,10 @@ pub fn render_confirm_card_pixmap(
         truncate_to_width(&format!("Heard: \"{}\"", heard.trim()), 180.0 * scale, 10.5 * scale, font_reg)
     } else if voice_listening {
         "Say \"Yes\" or \"No\"".to_string()
+    } else if keyboard_hook_active {
+        "Alt+Y Allow · Alt+N Deny".to_string()
     } else {
-        "Y = Allow · Esc = Deny".to_string()
+        "Click Allow · Esc = Deny".to_string()
     };
     let hint_w = (measure_text(&hint_text, 10.5 * scale, font_reg) / scale + 16.0).min(196.0);
     let hint_x = lw - 16.0 - hint_w;
@@ -540,6 +814,7 @@ fn present_confirm_window(hwnd: HWND) {
         st.hover,
         st.voice_listening,
         &st.heard,
+        st.keyboard_hook_active,
     ) else {
         return;
     };
@@ -608,6 +883,72 @@ fn present_confirm_window(hwnd: HWND) {
     }
 }
 
+/// Card window the keyboard hook posts chords to; 0 when no card
+/// is up. Only one card exists at a time, in this process or any
+/// other sharing the profile (`acquire_consent`).
+#[cfg(windows)]
+static CONFIRM_HOOK_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// Mirror of the card's `ConfirmKeyGate` for the hook, which cannot
+/// take the state lock. Until the gate arms, Alt+Y/Alt+N belong to
+/// the app underneath: swallowing a chord the card then ignores
+/// (in-flight when it appeared) eats the user's keystroke for
+/// nothing. The wndproc re-checks the gate itself on receipt, so
+/// this flag only decides swallow-vs-pass-through.
+#[cfg(windows)]
+static CONFIRM_KEY_ARMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Low-level keyboard hook, installed only while the card is up.
+/// It exists because the card never takes focus: plain Y/N typed
+/// into the user's app must not answer, and stealing focus for a
+/// modal card would swallow the user's typing (and risk an
+/// in-flight `y` approving). Alt+Y / Alt+N is deliberate, works
+/// from any app, and the hook can tell physical keys from the
+/// agent's synthetic ones (`LLKHF_INJECTED`), which a hotkey or
+/// `GetAsyncKeyState` poll cannot. The chord is swallowed so the
+/// app underneath does not also act on it. Callback stays trivial
+/// (classify + post) so Windows never times the hook out.
+#[cfg(windows)]
+unsafe extern "system" fn confirm_keyboard_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32
+        && (wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN)
+    {
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let outcome = chord_outcome(
+            info.vkCode,
+            info.flags.contains(LLKHF_ALTDOWN),
+            info.flags.contains(LLKHF_INJECTED),
+        );
+        if outcome.is_some()
+            && CONFIRM_KEY_ARMED.load(std::sync::atomic::Ordering::Acquire)
+        {
+            let raw = CONFIRM_HOOK_HWND.load(std::sync::atomic::Ordering::Acquire);
+            if raw != 0 {
+                // Swallow only when the card actually got the chord;
+                // a failed post must not eat the keystroke silently.
+                let posted = unsafe {
+                    PostMessageW(
+                        HWND(raw as *mut _),
+                        WM_CONFIRM_CHORD,
+                        WPARAM(info.vkCode as usize),
+                        LPARAM(0),
+                    )
+                };
+                if posted.is_ok() {
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn confirm_wnd_proc(
     hwnd: HWND,
@@ -651,25 +992,32 @@ unsafe extern "system" fn confirm_wnd_proc(
             }
             LRESULT(1)
         }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut g = state_slot().lock();
+            if let Some(st) = g.as_mut() {
+                let btn = hit_test(x / st.scale, y / st.scale);
+                let armed = click_armed(st.started, Instant::now());
+                st.click_gate.press(btn, armed);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let picked = {
                 let mut g = state_slot().lock();
-                if let Some(st) = g.as_mut() {
-                    let btn = hit_test(x / st.scale, y / st.scale);
-                    let out = match btn {
-                        HitBtn::Allow => Some(ConfirmOutcome::Approved),
-                        HitBtn::Deny => Some(ConfirmOutcome::Denied),
-                        HitBtn::BypassAll => Some(ConfirmOutcome::BypassAll),
-                        HitBtn::None => None,
-                    };
-                    if out.is_some() {
-                        st.outcome = out;
+                match g.as_mut() {
+                    Some(st) => {
+                        let btn = hit_test(x / st.scale, y / st.scale);
+                        let out = st.click_gate.release(btn);
+                        if out.is_some() {
+                            st.outcome = out;
+                        }
+                        out
                     }
-                    out
-                } else {
-                    None
+                    None => None,
                 }
             };
             if picked.is_some() {
@@ -679,19 +1027,29 @@ unsafe extern "system" fn confirm_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
+        // Plain Y/N reach here only if the user clicked the card
+        // body and gave it focus; Alt+Y/Alt+N arrive as
+        // WM_CONFIRM_CHORD from the hook. Both are gated so a key
+        // already in flight when the card appeared cannot answer
+        // it. Esc denies immediately (also polled globally).
+        WM_KEYDOWN | WM_CONFIRM_CHORD => {
             let vk = wparam.0 as u32;
-            let out = if vk == 'Y' as u32 {
-                Some(ConfirmOutcome::Approved)
-            } else if vk == 'N' as u32 || vk == VK_ESCAPE.0 as u32 {
+            let out = if vk == VK_ESCAPE.0 as u32 && msg == WM_KEYDOWN {
                 Some(ConfirmOutcome::Denied)
             } else {
-                None
+                key_outcome(vk)
             };
-            if let Some(dec) = out {
-                if let Some(st) = state_slot().lock().as_mut() {
-                    st.outcome = Some(dec);
+            let accepted = out.is_some_and(|dec| {
+                let mut g = state_slot().lock();
+                match g.as_mut() {
+                    Some(st) if st.key_gate.armed() => {
+                        st.outcome = Some(dec);
+                        true
+                    }
+                    _ => false,
                 }
+            });
+            if accepted {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -702,12 +1060,27 @@ unsafe extern "system" fn confirm_wnd_proc(
             let mut should_close = false;
             let mut needs_redraw = false;
 
-            // Global Esc cancels immediately even when unfocused
+            // Global Esc cancels immediately even when unfocused (rising edge only)
             let esc_down = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16) & 0x8000 != 0 };
             {
                 let mut g = state_slot().lock();
                 if let Some(st) = g.as_mut() {
-                    if esc_down || st.hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                    let answer_down = unsafe {
+                        (GetAsyncKeyState('Y' as i32) as u16) & 0x8000 != 0
+                            || (GetAsyncKeyState('N' as i32) as u16) & 0x8000 != 0
+                    };
+                    let armed = st.key_gate.poll(Instant::now(), answer_down);
+                    CONFIRM_KEY_ARMED.store(armed, std::sync::atomic::Ordering::Release);
+                    let (esc_edge, esc_prev) = esc_edge(
+                        st.esc_prev,
+                        esc_down,
+                        buadive_cursor::is_synthetic_escape_active(),
+                    );
+                    st.esc_prev = esc_prev;
+                    if esc_edge
+                        || confirm_timed_out(st.started, Instant::now())
+                        || confirm_stale(st.entry_epoch, st.hub.as_ref(), st.cancel.as_ref())
+                    {
                         st.outcome = Some(ConfirmOutcome::Denied);
                         should_close = true;
                     } else if let Some(ref v) = st.voice {
@@ -745,7 +1118,7 @@ unsafe extern "system" fn confirm_wnd_proc(
 
 /// Shows the sleek dark monotone confirmation popup (without voice/hub context, e.g. MCP/CLI).
 pub fn request_human_confirmation(req: &ConfirmRequest) -> ConfirmOutcome {
-    request_human_confirmation_live(req, None, None)
+    request_human_confirmation_live(req, None, None, None)
 }
 
 /// Return answers "Deny", so a key pressed as the dialog appears can't approve anything.
@@ -767,12 +1140,44 @@ fn confirm_script(req: &ConfirmRequest) -> String {
 pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     _voice: Option<VoiceEngine>,
-    _hub: Option<SteeringHub>,
+    hub: Option<SteeringHub>,
+    cancel: Option<ConfirmCancel>,
 ) -> ConfirmOutcome {
+    let entry_epoch = hub.as_ref().map(|h| h.cancel_epoch());
+    let Some(_consent) = acquire_consent(entry_epoch, hub.as_ref(), cancel.as_ref()) else {
+        return ConfirmOutcome::Denied;
+    };
+    if confirm_stale(entry_epoch, hub.as_ref(), cancel.as_ref()) {
+        return ConfirmOutcome::Denied;
+    }
     let script = confirm_script(req);
-    let out = std::process::Command::new("/usr/bin/osascript")
+    // Bounded wait: poll the dialog so timeout / hub cancel deny instead of
+    // blocking the agent on an unanswered osascript forever.
+    let started = Instant::now();
+    let mut child = match std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
-        .output();
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return ConfirmOutcome::Denied,
+    };
+    let out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break child.wait_with_output(),
+            Ok(None) => {
+                if confirm_timed_out(started, Instant::now())
+                    || confirm_stale(entry_epoch, hub.as_ref(), cancel.as_ref())
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return ConfirmOutcome::Denied;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => break Err(e),
+        }
+    };
     match out {
         Ok(o) if o.status.success() => {
             let txt = String::from_utf8_lossy(&o.stdout);
@@ -795,13 +1200,21 @@ pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
+    cancel: Option<ConfirmCancel>,
 ) -> ConfirmOutcome {
+    let entry_epoch = hub.as_ref().map(|h| h.cancel_epoch());
+    let Some(_consent) = acquire_consent(entry_epoch, hub.as_ref(), cancel.as_ref()) else {
+        return ConfirmOutcome::Denied;
+    };
+    if confirm_stale(entry_epoch, hub.as_ref(), cancel.as_ref()) {
+        return ConfirmOutcome::Denied;
+    }
     let mut started_mic_temporarily = false;
     let voice_listening = if let Some(ref v) = voice {
         v.set_confirm_intercept(true);
         if v.is_listening() {
             true
-        } else if v.ui_state().ready {
+        } else if v.is_ready() {
             v.start_listening();
             started_mic_temporarily = true;
             true
@@ -851,8 +1264,25 @@ pub fn request_human_confirmation_live(
 
         set_confirm_dialog_hwnd(hwnd.0 as isize);
 
+        // Alt+Y/Alt+N from any app, without taking focus. If the
+        // hook cannot install, the hint falls back to click/Esc
+        // instead of promising a dead keyboard path.
+        CONFIRM_KEY_ARMED.store(false, std::sync::atomic::Ordering::Release);
+        CONFIRM_HOOK_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+        let keyboard_hook = SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(confirm_keyboard_hook),
+            hinst,
+            0,
+        )
+        .ok();
+        if keyboard_hook.is_none() {
+            CONFIRM_HOOK_HWND.store(0, std::sync::atomic::Ordering::Release);
+        }
+
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) as f32 / 96.0;
         let scale = dpi.clamp(1.0, 2.5);
+        let opened = Instant::now();
         *state_slot().lock() = Some(ActiveConfirm {
             req: req.clone(),
             scale,
@@ -863,6 +1293,13 @@ pub fn request_human_confirmation_live(
             answer: SpokenAnswer::default(),
             voice,
             hub,
+            entry_epoch,
+            cancel,
+            started: opened,
+            esc_prev: (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16) & 0x8000 != 0,
+            key_gate: ConfirmKeyGate::new(opened),
+            click_gate: ConfirmClickGate::default(),
+            keyboard_hook_active: keyboard_hook.is_some(),
         });
 
         present_confirm_window(hwnd);
@@ -877,20 +1314,32 @@ pub fn request_human_confirmation_live(
             SWP_NOACTIVATE | SWP_SHOWWINDOW | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
         );
-        let _ = SetTimer(hwnd, TIMER_POLL_ID, 35, None);
+        if SetTimer(hwnd, TIMER_POLL_ID, 35, None) == 0 {
+            // No poll timer means no timeout/Esc/voice path: deny by
+            // destroying the card, then still run the loop below so
+            // the queued WM_QUIT is consumed here, not by the next
+            // dialog (or the notch) on this thread.
+            if let Some(st) = state_slot().lock().as_mut() {
+                st.outcome = Some(ConfirmOutcome::Denied);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // The hook lives exactly as long as the card: Alt+Y/N go
+        // back to the app underneath the moment it closes.
+        CONFIRM_KEY_ARMED.store(false, std::sync::atomic::Ordering::Release);
+        CONFIRM_HOOK_HWND.store(0, std::sync::atomic::Ordering::Release);
+        if let Some(hook) = keyboard_hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
     }
 
-    state_slot()
-        .lock()
-        .as_ref()
-        .and_then(|st| st.outcome)
-        .unwrap_or(ConfirmOutcome::Denied)
+    outcome_or_deny(state_slot().lock().as_ref().and_then(|st| st.outcome))
 }
 
 #[cfg(test)]
@@ -955,6 +1404,27 @@ mod tests {
     }
 
     #[test]
+    fn hindi_refusals_win_and_only_a_clear_haan_approves() {
+        for no in ["Nahi", "Bilkul nahi", "Mat karo", "Haan nahi", "Okay, nahi", "नहीं", "मत करो"] {
+            assert_eq!(classify_voice_approval(no), Some(ConfirmOutcome::Denied), "{no}");
+        }
+        for yes in ["Haan", "Haan, kar do", "Theek hai", "Bilkul", "हाँ", "ठीक है"] {
+            assert_eq!(classify_voice_approval(yes), Some(ConfirmOutcome::Approved), "{yes}");
+        }
+        // An approval opening a longer sentence is not an answer, and the
+        // English bypass phrases still work after a Hindi yes/no.
+        assert_eq!(classify_voice_approval("Haan, youtube kholo"), None);
+        assert_eq!(classify_voice_approval("Haan, bypass all"), Some(ConfirmOutcome::BypassAll));
+        assert_eq!(classify_voice_approval("Nahi, bypass all"), Some(ConfirmOutcome::Denied));
+        assert_eq!(classify_voice_approval("always allow"), Some(ConfirmOutcome::BypassAll));
+        // Hindi consent fragments never approve; reported consent neither.
+        for unclear in ["Hai", "Kar", "Do", "Theek", "Sahi", "Ha", "Usne kaha haan kar do"] {
+            assert_eq!(classify_voice_approval(unclear), None, "{unclear}");
+        }
+        assert_eq!(classify_voice_approval("Kar do"), Some(ConfirmOutcome::Approved));
+    }
+
+    #[test]
     fn a_spoken_yes_waits_for_the_rest_of_the_sentence() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -992,13 +1462,162 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_confirmation_times_out_to_deny() {
+        let start = Instant::now();
+        assert!(!confirm_timed_out(start, start + CONFIRM_TIMEOUT - Duration::from_millis(1)));
+        assert!(confirm_timed_out(start, start + CONFIRM_TIMEOUT));
+        assert_eq!(outcome_or_deny(None), ConfirmOutcome::Denied);
+        assert_eq!(outcome_or_deny(Some(ConfirmOutcome::Approved)), ConfirmOutcome::Approved);
+    }
+
+    #[test]
+    fn queued_confirmation_from_a_cancelled_run_is_stale() {
+        let hub = SteeringHub::new();
+        let entry = Some(hub.cancel_epoch());
+        assert!(!confirm_stale(entry, Some(&hub), None), "same run, still valid");
+        hub.request_cancel();
+        assert!(confirm_stale(entry, Some(&hub), None), "cancelled while queued");
+        hub.reset_for_run();
+        assert!(confirm_stale(entry, Some(&hub), None),
+            "a new run must not revive the dead run's card");
+        assert!(!confirm_stale(None, Some(&hub), None), "no hub context (MCP/CLI)");
+        assert!(!confirm_stale(entry, None, None));
+    }
+
+    #[test]
+    fn consent_arbiter_blocks_second_card_until_first_releases() {
+        let dir = std::env::temp_dir().join(format!("bua-arbiter-{}", std::process::id()));
+        let lock = crate::instance::consent_lock_path(&dir.join("config.json"));
+        let held = acquire_consent_at(&lock, Duration::from_secs(1), &mut || false)
+            .expect("first card takes both slots");
+        // Same-process second requester queues on the mutex, then
+        // denies at the bound instead of stacking or waiting forever.
+        assert!(
+            acquire_consent_at(&lock, Duration::from_millis(150), &mut || false).is_none(),
+            "second card denied while first is up"
+        );
+        drop(held);
+        // Another process holding only the file lock blocks us too.
+        let foreign =
+            crate::instance::acquire_consent_lock_at(&lock, Duration::from_secs(1), &mut || false)
+                .expect("foreign holder");
+        assert!(
+            acquire_consent_at(&lock, Duration::from_millis(150), &mut || false).is_none(),
+            "foreign process's card blocks ours"
+        );
+        drop(foreign);
+        assert!(acquire_consent_at(&lock, Duration::from_secs(1), &mut || false).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn card_fields_are_capped_before_rendering() {
+        let req = ConfirmRequest {
+            action: "a".repeat(100_000),
+            target: "t".repeat(100_000),
+            detail: "d".repeat(100_000),
+        };
+        let body = req.format_body();
+        assert!(body.chars().count() < 3_200, "dialog body bounded: {}", body.len());
+        assert!(body.contains("(truncated)"));
+        // Zero-width combining marks never exceed the pixel budget;
+        // the char cap is what bounds the scan.
+        let zero_width = "\u{301}".repeat(100_000);
+        assert!(truncate_to_width(&zero_width, 400.0, 12.0, None).chars().count() <= 513);
+        assert_eq!(truncate_to_width("Allow", 400.0, 12.0, None), "Allow");
+    }
+
+    #[test]
+    fn synthetic_escape_never_denies_and_held_key_does_not_fire_late() {
+        // Agent presses Esc in the app underneath while the card is up.
+        let (fire, prev) = esc_edge(false, true, true);
+        assert!(!fire && prev);
+        // Synthetic window ends while the key is still down.
+        let (fire, prev) = esc_edge(prev, true, false);
+        assert!(!fire, "no late fire from a held key");
+        let (fire, prev) = esc_edge(prev, false, false);
+        assert!(!fire && !prev);
+        // A fresh physical press denies.
+        let (fire, _) = esc_edge(prev, true, false);
+        assert!(fire);
+    }
+
+    #[test]
+    fn keyboard_chord_is_physical_alt_y_or_alt_n_only() {
+        let (y, n) = ('Y' as u32, 'N' as u32);
+        assert_eq!(chord_outcome(y, true, false), Some(ConfirmOutcome::Approved));
+        assert_eq!(chord_outcome(n, true, false), Some(ConfirmOutcome::Denied));
+        // Plain Y/N typed into the app underneath never answer: the
+        // card holds no focus, so those keys are the app's.
+        assert_eq!(chord_outcome(y, false, false), None);
+        assert_eq!(chord_outcome(n, false, false), None);
+        // The agent's synthetic Alt+Y must not approve its own card.
+        assert_eq!(chord_outcome(y, true, true), None);
+        assert_eq!(chord_outcome(n, true, true), None);
+        assert_eq!(chord_outcome('B' as u32, true, false), None);
+        // Plain keys are only for a card the user clicked into focus.
+        assert_eq!(key_outcome(y), Some(ConfirmOutcome::Approved));
+        assert_eq!(key_outcome(n), Some(ConfirmOutcome::Denied));
+        assert_eq!(key_outcome('B' as u32), None);
+    }
+
+    #[test]
+    fn keyboard_answers_arm_only_after_delay_and_key_release() {
+        let opened = Instant::now();
+        let at = |ms| opened + Duration::from_millis(ms);
+        let mut gate = ConfirmKeyGate::new(opened);
+        assert!(!gate.poll(at(0), false), "in-flight chord cannot answer");
+        assert!(!gate.poll(at(499), false));
+        assert!(gate.poll(at(500), false), "armed after the delay");
+        assert!(gate.poll(at(600), true), "stays armed while answering");
+
+        // A key held from before the card appeared (auto-repeat)
+        // blocks arming until it is released and seen up.
+        let mut gate = ConfirmKeyGate::new(opened);
+        assert!(!gate.poll(at(500), true));
+        assert!(!gate.poll(at(5_000), true), "held key never arms");
+        assert!(gate.poll(at(5_100), false), "release, then a fresh press");
+    }
+
+    #[test]
+    fn mouse_answer_needs_press_and_release_on_the_same_button() {
+        // Release over Allow with no press on the card (drag or
+        // held button from before it appeared): never approves,
+        // however long the card has been up.
+        let mut gate = ConfirmClickGate::default();
+        assert_eq!(gate.release(HitBtn::Allow), None);
+        // Press before the arm delay, release after it: the press
+        // was aimed at the app underneath.
+        gate.press(HitBtn::Allow, false);
+        assert_eq!(gate.release(HitBtn::Allow), None);
+        // Press on the card body, slide onto Bypass-all, release.
+        gate.press(HitBtn::None, true);
+        assert_eq!(gate.release(HitBtn::BypassAll), None);
+        // Press Allow, release Deny: no answer either way.
+        gate.press(HitBtn::Allow, true);
+        assert_eq!(gate.release(HitBtn::Deny), None);
+        // A real click answers, exactly once.
+        gate.press(HitBtn::BypassAll, true);
+        assert_eq!(gate.release(HitBtn::BypassAll), Some(ConfirmOutcome::BypassAll));
+        assert_eq!(gate.release(HitBtn::BypassAll), None);
+    }
+
+    #[test]
+    fn mouse_answers_arm_on_the_same_delay_as_keyboard() {
+        let opened = Instant::now();
+        assert!(!click_armed(opened, opened), "click in flight as the card appears");
+        assert!(!click_armed(opened, opened + KEY_ARM_DELAY - Duration::from_millis(1)));
+        assert!(click_armed(opened, opened + KEY_ARM_DELAY));
+    }
+
+    #[test]
     fn renders_dark_monotone_confirm_card_and_clears_hwnd_guard() {
         let req = ConfirmRequest {
             action: "Clicking \"Comment\"".into(),
             target: "Avengers: Doomsday — YouTube".into(),
             detail: "".into(),
         };
-        let pm = render_confirm_card_pixmap(&req, 1.5, HitBtn::Allow, true, "").unwrap();
+        let pm = render_confirm_card_pixmap(&req, 1.5, HitBtn::Allow, true, "", true).unwrap();
         assert_eq!(pm.width(), (CARD_W as f32 * 1.5).round() as u32);
         assert_eq!(pm.height(), (CARD_H as f32 * 1.5).round() as u32);
 
@@ -1019,12 +1638,20 @@ pub fn request_human_confirmation_live(
     req: &ConfirmRequest,
     voice: Option<VoiceEngine>,
     hub: Option<SteeringHub>,
+    cancel: Option<ConfirmCancel>,
 ) -> ConfirmOutcome {
     use std::{io::Write, process::Stdio};
+    let entry_epoch = hub.as_ref().map(|h| h.cancel_epoch());
+    let Some(_consent) = acquire_consent(entry_epoch, hub.as_ref(), cancel.as_ref()) else {
+        return ConfirmOutcome::Denied;
+    };
+    if confirm_stale(entry_epoch, hub.as_ref(), cancel.as_ref()) {
+        return ConfirmOutcome::Denied;
+    }
     let mut started_mic_temporarily = false;
     if let Some(v) = &voice {
         v.set_confirm_intercept(true);
-        if !v.is_listening() && v.ui_state().ready {
+        if !v.is_listening() && v.is_ready() {
             v.start_listening();
             started_mic_temporarily = true;
         }
@@ -1059,8 +1686,11 @@ sys.exit(answer if answer in (11, 12) else 10)
             .unwrap()
             .write_all(req.format_body().as_bytes())?;
         let mut answer = SpokenAnswer::default();
+        let started = Instant::now();
         loop {
-            if hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+            if confirm_timed_out(started, Instant::now())
+                || confirm_stale(entry_epoch, hub.as_ref(), cancel.as_ref())
+            {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Ok(10);

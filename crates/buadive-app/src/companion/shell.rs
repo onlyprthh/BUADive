@@ -89,7 +89,7 @@ pub(super) fn build_custom_titlebar(s: &CompanionState, leading: f32, trailing: 
                 .on_press(|_: &mut CompanionState, tx: &mut Tx| tx.toggle_maximized()),
         )
         .child(
-            win_btn("win-close", &ICON_WIN_CLOSE, Color::srgb(0xB91C1C), "Close")
+            win_btn("win-close", &ICON_WIN_CLOSE, danger_color(), "Close")
                 .on_press(|s: &mut CompanionState, tx: &mut Tx| {
                     // `close_window` skips the close-request hook, so check here as well.
                     if !s.hide_to_tray(crate::notch::tray_ready()) {
@@ -291,7 +291,7 @@ pub(super) fn ultra_fast_switch(s: &CompanionState, k: &Kit, key: &'static str) 
         .key(key)
         .label("Ultra-fast mode")
         .hide_label()
-        .track_on_color(Color::srgb(0x96969E))
+        .track_on_color(track_on_color())
         .on_toggle(CompanionState::toggle_ultra_fast)
         .build(k)
 }

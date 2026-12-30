@@ -26,18 +26,33 @@ pub fn spawn(
                 AppCommand::StopListening => {
                     // The model can ask for this while the user is still talking. Hear them out.
                     for _ in 0..150 {
-                        if voice.ui_state().partial_transcript.trim().is_empty() { break; }
+                        if voice.partial_transcript_is_empty() { break; }
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                     voice.stop_listening();
                 }
                 AppCommand::HideNotch | AppCommand::ShowNotch => {
-                    let changed = {
-                        let mut config = config.write();
-                        set_notch(&mut config, command).then(|| config.clone())
-                    };
-                    if let Some(Err(e)) = changed.map(|config| config.save()) {
-                        tracing::warn!("Could not save the notch setting: {e:#}");
+                    // Save the live config under its write lock and
+                    // the cross-process save lock. Cloning, dropping
+                    // the lock, then saving the clone let a newer
+                    // commit land in between and be overwritten on
+                    // disk by this stale copy.
+                    let mut config = config.write();
+                    if set_notch(&mut config, command) {
+                        let saved = crate::instance::with_config_save_lock(
+                            &AppConfig::config_path(),
+                            Duration::from_secs(5),
+                            || config.save(),
+                        );
+                        match saved {
+                            Some(Err(e)) => {
+                                tracing::warn!("Could not save the notch setting: {e:#}")
+                            }
+                            None => tracing::warn!(
+                                "Could not save the notch setting: save lock contended"
+                            ),
+                            Some(Ok(())) => {}
+                        }
                     }
                 }
                 AppCommand::OpenWindow => open_window.store(true, Ordering::SeqCst),
