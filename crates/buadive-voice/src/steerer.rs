@@ -30,6 +30,14 @@ pub struct IncrementalWordSteerer {
     /// Correction prefix already signalled (Hold) for this utterance; the
     /// payload that follows steers normally instead of re-signalling.
     correction_signalled: bool,
+    /// Word index just past the last signalled correction marker, so a
+    /// second correction later in the same utterance ("... no wait,
+    /// firefox") signals Hold again instead of steering silently.
+    last_correction_end: usize,
+    /// Stop already signalled for this utterance: repeats (decoder
+    /// re-emitting "stop", capture re-calling) must not dispatch a
+    /// second cancellation or bump the revision again.
+    stop_signalled: bool,
     /// Hypothesis that just produced a speculative-local or correction signal.
     /// Capture loops re-call with the identical text to drain stride bursts;
     /// that re-call is not a second decoder agreement and must not release
@@ -94,6 +102,8 @@ impl IncrementalWordSteerer {
             prepared_emitted: false,
             speculative_local_emitted: false,
             correction_signalled: false,
+            last_correction_end: 0,
+            stop_signalled: false,
             signalled_hypothesis: Vec::new(),
         }
     }
@@ -107,6 +117,8 @@ impl IncrementalWordSteerer {
         self.prepared_emitted = false;
         self.speculative_local_emitted = false;
         self.correction_signalled = false;
+        self.last_correction_end = 0;
+        self.stop_signalled = false;
         self.signalled_hypothesis.clear();
     }
 
@@ -156,7 +168,15 @@ impl IncrementalWordSteerer {
             && normalized_tokens_eq(&words, &self.signalled_hypothesis)
         {
             self.signalled_hypothesis.clear();
-            return (SteerDecision::None, SteerSignal::Speech);
+            // A correction's payload is already in this hypothesis: a
+            // repeat is decoder agreement on it, so fall through and let
+            // the payload steer now instead of at final silence. (No
+            // caller drain-re-calls after a Hold; capture breaks on it.)
+            // A speculative head already dispatched, so its repeat stays
+            // suppressed below.
+            if !self.correction_signalled {
+                return (SteerDecision::None, SteerSignal::Speech);
+            }
         }
         let has_boundary = raw_text.ends_with(char::is_whitespace)
             || raw_text.ends_with(['.', '!', '?', ',']);
@@ -171,6 +191,10 @@ impl IncrementalWordSteerer {
 
         let signal = classify_speech_signal(trimmed);
         if signal == SteerSignal::Stop {
+            if self.stop_signalled {
+                return (SteerDecision::None, SteerSignal::Stop);
+            }
+            self.stop_signalled = true;
             self.revision += 1;
             return (SteerDecision::Stop { raw: trimmed.to_string() }, SteerSignal::Stop);
         }
@@ -184,9 +208,33 @@ impl IncrementalWordSteerer {
             if let Some(prefix_len) = correction_prefix_len(&words) {
                 if closed_len >= prefix_len || agreed_len >= prefix_len {
                     self.correction_signalled = true;
+                    self.last_correction_end = prefix_len;
                     self.signalled_hypothesis = words.clone();
                     self.prev_hypothesis_words = words.clone();
                     self.stable_prefix_words = words[..agreed_len.max(prefix_len).min(words.len())].to_vec();
+                    self.revision += 1;
+                    return (
+                        SteerDecision::Hold { raw: trimmed.to_string() },
+                        SteerSignal::Hold,
+                    );
+                }
+            }
+        }
+
+        // A second correction later in the same utterance: the marker sits
+        // past the first correction, so the opening check above cannot see
+        // it. Signal Hold once per marker, payload steers after it. Only
+        // once the first payload has actually steered: before that, a
+        // marker like "dusra wala" is the first correction's payload
+        // itself, not a second correction.
+        if self.correction_signalled && self.has_started {
+            if let Some(marker_end) =
+                tail_correction_end(&words, self.last_correction_end.max(1))
+            {
+                if closed_len >= marker_end || agreed_len >= marker_end {
+                    self.last_correction_end = marker_end;
+                    self.signalled_hypothesis = words.clone();
+                    self.prev_hypothesis_words = words.clone();
                     self.revision += 1;
                     return (
                         SteerDecision::Hold { raw: trimmed.to_string() },
@@ -202,6 +250,7 @@ impl IncrementalWordSteerer {
                     // Already signalled; let any payload steer normally.
                 } else {
                     self.correction_signalled = true;
+                    self.last_correction_end = words.len();
                     self.signalled_hypothesis = words.clone();
                     self.prev_hypothesis_words = words.clone();
                     self.revision += 1;
@@ -439,6 +488,7 @@ impl IncrementalWordSteerer {
 
         // Nemotron often releases 2–5 words at once. Keep the stride anchored
         // to the utterance, even when one decoder update crosses two boundaries.
+        let mut stride_target = stride_target;
         let complete_words = if require_word_boundary {
             complete_words
         } else if !self.has_started && !has_actionable_starter(&complete_words[..stride_target]) {
@@ -449,8 +499,29 @@ impl IncrementalWordSteerer {
             }
             complete_words
         } else {
+            // A stride slice whose whole delta is conjunction/filler ("open
+            // youtube" dispatched locally, next slice adds only "and") is a
+            // wasted provider turn: advance to the next stride multiple the
+            // hypothesis has already reached, or wait for more speech.
+            while self.has_started
+                && complete_words[prev_len..stride_target]
+                    .iter()
+                    .all(|w| is_delta_filler(w))
+            {
+                if stride_target >= complete_words.len() {
+                    return SteerDecision::None;
+                }
+                stride_target = (stride_target + self.stride).min(complete_words.len());
+            }
             &complete_words[..stride_target]
         };
+        // Same guard for the un-sliced (typing / initial-filler) paths.
+        if self.has_started
+            && complete_words.len() > prev_len
+            && complete_words[prev_len..].iter().all(|w| is_delta_filler(w))
+        {
+            return SteerDecision::None;
+        }
         let delta_words = &complete_words[prev_len..];
         let delta = delta_words.join(" ");
         let full = complete_words.join(" ");
@@ -479,17 +550,19 @@ impl IncrementalWordSteerer {
         }
         let words: Vec<String> = trimmed.split_whitespace().map(|s| s.to_string()).collect();
         let prev_len = self.last_steered_words.len();
-        let exact_match = words == self.last_steered_words
+        // A stop already signalled makes only a bare-stop final a
+        // confirmation; a command after it in the same utterance
+        // ("ruko chrome kholo") is new work and must finalize.
+        let exact_match = (self.stop_signalled && stop_phrase(trimmed))
+            || words == self.last_steered_words
             || (self.has_started && normalized_tokens_eq(&words, &self.last_steered_words))
-            // "open youtube and" after the speculative head dispatched: a
-            // trailing conjunction/filler alone adds no instruction, so the
-            // final is an utterance-end confirmation, not duplicate work.
-            || (self.speculative_local_emitted
-                && words.len() > prev_len
+            // "open youtube and" / "youtube kholo abhi" after the head (or
+            // any partial) already steered: a trailing conjunction/filler
+            // alone adds no instruction, so the final is an utterance-end
+            // confirmation, not duplicate work.
+            || (words.len() > prev_len
                 && common_normalized_prefix_len(&self.last_steered_words, &words) == prev_len
-                && words[prev_len..]
-                    .iter()
-                    .all(|w| matches!(norm_token(w).as_str(), "and" | "then" | "please")));
+                && words[prev_len..].iter().all(|w| is_delta_filler(w)));
         let final_rev = self.revision + 1;
         let is_initial = !self.has_started;
         let full = words.join(" ");
@@ -532,17 +605,47 @@ impl IncrementalWordSteerer {
 }
 
 fn norm_token(w: &str) -> String {
+    // Apostrophes are dropped entirely: ASR writes "that's"/"thats" and
+    // "don't"/"dont" interchangeably, and keeping them made the
+    // correction pattern ["no", "thats"] unreachable and every such
+    // variant a spurious divergence revision.
     w.trim()
         .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
-        .replace('’', "'")
+        .replace(['’', '\''], "")
         .to_ascii_lowercase()
+}
+
+/// Allocation-free `norm_token(a) == norm_token(b)`: this runs per token
+/// pair on every partial, and the allocating form built two Strings each.
+fn norm_token_eq(a: &str, b: &str) -> bool {
+    fn norm_chars(w: &str) -> impl Iterator<Item = char> + '_ {
+        w.trim()
+            .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | ';' | ':' | '"' | '“' | '”'))
+            .chars()
+            .filter(|c| !matches!(c, '’' | '\''))
+            .map(|c| c.to_ascii_lowercase())
+    }
+    norm_chars(a).eq(norm_chars(b))
 }
 
 fn common_normalized_prefix_len(a: &[String], b: &[String]) -> usize {
     a.iter()
         .zip(b.iter())
-        .take_while(|(x, y)| norm_token(x) == norm_token(y))
+        .take_while(|(x, y)| norm_token_eq(x, y))
         .count()
+}
+
+/// Conjunctions / urging particles / polite fillers that carry no new
+/// instruction on their own, in either language. Confirmations and
+/// copulas are NOT filler: "theek hai" / "okay" answer a question and
+/// "hai" completes one ("yeh kya hai"), so dropping them as a delta
+/// silently eats the end of the utterance.
+fn is_delta_filler(w: &str) -> bool {
+    matches!(
+        norm_token(w).as_str(),
+        "and" | "then" | "please" | "now" | "aur" | "phir" | "na" | "abhi" | "bhai"
+            | "yaar" | "और" | "फिर" | "ना" | "अभी" | "भाई" | "यार"
+    )
 }
 
 fn normalized_tokens_eq(a: &[String], b: &[String]) -> bool {
@@ -552,23 +655,40 @@ fn normalized_tokens_eq(a: &[String], b: &[String]) -> bool {
 /// Initial partial starter check: in addition to skipping filler words, also waits 1 more word
 /// if the ONLY non-filler token so far is a bare transitive verb with no target yet
 /// (e.g. `"Can you open"` -> waits ~250ms for `"Can you open Paint"`!).
-fn has_actionable_starter(words: &[String]) -> bool {
-    let meaningful: Vec<String> = words
-        .iter()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase()
+/// Clean one token for filler/actionable checks, keeping the
+/// Devanagari block whole (vowel signs are not alphanumeric and
+/// filtering on alphanumeric shreds Hindi words, so they never match
+/// the Hindi filler / bare-verb tables). Same rule as audience.
+fn clean_word(w: &str) -> String {
+    w.chars()
+        .filter(|c| {
+            c.is_alphanumeric()
+                || (matches!(c, '\u{0900}'..='\u{097F}') && !matches!(c, '\u{0964}' | '\u{0965}'))
         })
-        .filter(|clean| !clean.is_empty() && !is_filler_word(clean))
-        .collect();
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn has_actionable_starter(words: &[String]) -> bool {
+    // Only 0 / 1 / >=2 meaningful words matters, so stop at the second:
+    // long partials no longer allocate a cleaned copy of every word.
+    let mut meaningful: Vec<String> = Vec::with_capacity(2);
+    for w in words {
+        let clean = clean_word(w);
+        if !clean.is_empty() && !is_filler_word(&clean) {
+            meaningful.push(clean);
+            if meaningful.len() == 2 {
+                return true;
+            }
+        }
+    }
     if meaningful.is_empty() {
         return false;
     }
     if meaningful.len() == 1
         && (buadive_core::russian::is_bare_verb(&meaningful[0])
             || buadive_core::arabic::is_bare_verb(&meaningful[0])
+            || buadive_core::hindi::is_bare_verb(&meaningful[0])
             || buadive_core::romanian::is_bare_verb(&meaningful[0]))
     {
         return false;
@@ -628,6 +748,116 @@ pub fn has_actionable_text(raw: &str) -> bool {
     has_actionable_content(&words)
 }
 
+
+/// True for a complete stop/cancel phrase in English or Hindi/Hinglish,
+/// including the forms people actually shout at a running agent:
+/// repetitions ("ruko ruko", "stop stop stop stop", "band karo band
+/// karo"), Hinglish verb forms the core table does not carry ("stop kar
+/// do", "sab band kar do"), and filler-wrapped forms ("arre ruko na",
+/// "okay stop please"). A stop word inside a longer request ("stop the
+/// music", "tab band karo", "don't stop") is never a stop phrase.
+pub(crate) fn stop_phrase(raw: &str) -> bool {
+    if matches!(
+        buadive_core::hindi::command(raw).as_deref(),
+        Some("stop" | "cancel" | "stop everything")
+    ) {
+        return true;
+    }
+    let norm = buadive_core::hindi::normalize(raw);
+    let mut words: Vec<&str> = norm.split_whitespace().collect();
+    while words.len() > 1
+        && matches!(
+            words[0],
+            "please" | "okay" | "ok" | "hey" | "arre" | "arey" | "bhai" | "yaar" | "acha"
+                | "achha" | "accha" | "just" | "now" | "no" | "wait" | "अरे" | "भाई"
+                | "यार" | "अच्छा"
+        )
+    {
+        words.remove(0);
+    }
+    while words.len() > 1
+        && matches!(
+            words[words.len() - 1],
+            "please" | "na" | "abhi" | "bhai" | "yaar" | "now" | "प्लीज़" | "ना" | "अभी"
+                | "भाई" | "यार"
+        )
+    {
+        words.pop();
+    }
+    let text = words.join(" ");
+    // Exact whole-utterance forms only: a stop word inside a longer
+    // request ("khatam karo homework", "halt the process") is never
+    // a stop phrase, so every addition here is a complete shouted
+    // form, checked after filler stripping above.
+    if matches!(
+        text.as_str(),
+        "stop" | "cancel" | "abort" | "halt" | "stop now" | "stop everything" | "cancel all"
+            | "cancel everything" | "stop immediately" | "immediately stop" | "stop doing it"
+            | "stop it" | "stop that" | "stop this" | "stop right now" | "stop karo"
+            | "stop kar do" | "stop kardo" | "sab band karo" | "sab band kar do"
+            | "sab kuch band karo" | "sab kuch band kar do" | "sab stop karo"
+            | "sab cancel karo" | "sab rok do" | "bandh kar do" | "ruko" | "ruk jao" | "rukjao"
+            | "ruk ja" | "tham jao" | "roko" | "band karo" | "band kar do" | "bas" | "bas karo"
+            | "bas kar do" | "khatam karo" | "khatm karo" | "abhi band karo" | "ise band karo"
+            | "isko band karo" | "band karo ise" | "band karo isko" | "cancel karo"
+            | "cancel kar do" | "रुको" | "रुक जाओ" | "रुक जा" | "थम जाओ" | "रोको" | "बंद करो"
+            | "बंद कर दो" | "बन्द करो" | "बस" | "बस करो" | "बस कर दो" | "खत्म करो"
+            | "अभी बंद करो" | "इसे बंद करो" | "सब बंद करो" | "सब बंद कर दो"
+            | "सब कुछ बंद करो" | "कैंसिल करो" | "रद्द करो"
+    ) {
+        return true;
+    }
+    // Repetition of one stop unit: "ruko ruko", "band karo band karo".
+    if words.len() >= 2 {
+        for unit_len in 1..=3.min(words.len() / 2) {
+            if words.len() % unit_len != 0 {
+                continue;
+            }
+            let unit = words[..unit_len].join(" ");
+            if matches!(
+                unit.as_str(),
+                "stop" | "cancel" | "abort" | "halt" | "ruko" | "ruk" | "ruk ja" | "roko"
+                    | "bas" | "band karo" | "band kar do" | "bas kar do" | "khatam karo"
+                    | "stop karo" | "रुको" | "रुक जा" | "रोको" | "बस" | "बंद करो" | "खत्म करो"
+            ) && words
+                .chunks_exact(unit_len)
+                .all(|chunk| chunk == &words[..unit_len])
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// End index (exclusive) of a strong correction marker that starts at or
+/// after `from`, for a second correction inside one utterance.
+fn tail_correction_end(words: &[String], from: usize) -> Option<usize> {
+    const MARKERS: &[&[&str]] = &[
+        &["no", "i", "said"],
+        &["no", "wait"],
+        &["wait", "no"],
+        &["nahi", "dusra", "wala"],
+        &["nahi", "dusra"],
+        &["dusra", "wala"],
+        &["mera", "matlab"],
+        &["नहीं", "दूसरा"],
+        &["दूसरा", "वाला"],
+    ];
+    let norm: Vec<String> = words.iter().map(|w| norm_token(w)).collect();
+    (from..norm.len()).find_map(|start| {
+        MARKERS.iter().find_map(|marker| {
+            let end = start + marker.len();
+            (end <= norm.len()
+                && norm[start..end]
+                    .iter()
+                    .zip(marker.iter())
+                    .all(|(w, m)| w == m))
+            .then_some(end)
+        })
+    })
+}
+
 /// Classifies an utterance or partial transcript into its Dive 2 steering signal.
 pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     let clean = raw
@@ -639,10 +869,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     let clean = translated.as_deref().unwrap_or(&clean);
     let text = clean.strip_prefix("please ").unwrap_or(clean).trim();
 
-    if matches!(
-        text,
-        "stop" | "cancel" | "abort" | "stop now" | "stop everything" | "cancel all"
-    ) {
+    if stop_phrase(text) || stop_phrase(raw) {
         return SteerSignal::Stop;
     }
 
@@ -696,6 +923,7 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     if is_complete_two_word_local(text)
         && !buadive_core::russian::may_continue(raw)
         && !buadive_core::arabic::may_continue(raw)
+        && !buadive_core::hindi::may_continue(raw)
         && !buadive_core::romanian::may_continue(raw)
     {
         return SteerSignal::DirectLocal;
@@ -731,12 +959,66 @@ fn is_reversible_local_target(target: &str) -> bool {
 
 /// Length of a reversible local-router head at command onset, if any:
 /// "open/launch/start <target>", "scroll <direction>", "pause/play it",
-/// "switch to <target>". The head may be followed by more speech
+/// "switch to <target>", and the Hindi verb-final forms of the same heads
+/// ("youtube kholo", "neeche scroll karo"). Closing a tab is NOT here:
+/// it is not reversible (form state, scroll and session go with it), so
+/// "close tab …" / "tab band karo …" only run as a complete utterance,
+/// never speculatively from a partial head.
+/// The head may be followed by more speech
 /// ("open youtube and go to ..."); only the head is dispatched locally.
 fn speculative_local_head_len(words: &[String]) -> Option<usize> {
+    // Natural speech leads with a filler ("please open youtube", "okay
+    // scroll down"): the reversible head behind it is the same head, and
+    // the local router strips exactly these fillers itself. (Hindi
+    // fillers need no entry: "bhai youtube kholo" already dispatches
+    // through the verb-final branch below.)
+    // Negation/correction openers (no/wait/nahi/actually) are NOT fillers
+    // here -- they change the intent and must never dispatch the head.
+    let filler = words
+        .iter()
+        .take(2)
+        .take_while(|w| {
+            matches!(
+                norm_token(w).as_str(),
+                "please" | "okay" | "ok" | "hey" | "uh" | "um" | "just" | "now"
+            )
+        })
+        .count();
+    if filler > 0 {
+        return speculative_local_head_len(&words[filler..]).map(|len| len + filler);
+    }
     let norm: Vec<String> = words.iter().map(|w| norm_token(w)).collect();
     // A following word that is not a conjunction may modify the destination
     // ("open youtube music", "scroll down menu"): never dispatch the bare head.
+    // Hindi conjunctions/particles close a verb-final head the same way
+    // ("youtube kholo aur …", "tab band karo na").
+    let head_closed = |len: usize| match norm.get(len).map(String::as_str) {
+        None => true,
+        Some("and" | "then" | "please" | "now" | "aur" | "phir" | "na" | "abhi") => true,
+        _ => false,
+    };
+    // Hindi is verb-final: "youtube kholo", "tab band karo", "neeche scroll
+    // karo" (and Devanagari forms). The head is speculative exactly when its
+    // English command is one of the reversible heads below, so the Hindi
+    // table stays the single source for both scripts.
+    for len in 2..=3.min(norm.len()) {
+        if head_closed(len) {
+            if let Some(english) = buadive_core::hindi::command(&norm[..len].join(" ")) {
+                let english_words: Vec<String> =
+                    english.split_whitespace().map(|w| w.to_string()).collect();
+                if english_words.len() <= 3
+                    && speculative_english_head_len(&english_words) == Some(english_words.len())
+                {
+                    return Some(len);
+                }
+            }
+        }
+    }
+    speculative_english_head_len(words)
+}
+
+fn speculative_english_head_len(words: &[String]) -> Option<usize> {
+    let norm: Vec<String> = words.iter().map(|w| norm_token(w)).collect();
     let head_closed = |len: usize| match norm.get(len).map(String::as_str) {
         None => true,
         Some("and" | "then" | "please" | "now") => true,
@@ -779,6 +1061,24 @@ fn correction_prefix_len(words: &[String]) -> Option<usize> {
             && norm.iter().zip(pat).all(|(w, p)| w == p)
     };
     for pat in [
+        &["dont", "do", "that"][..],
+        &["do", "not", "do", "that"][..],
+        &["yeh", "wala", "nahi"][..],
+        &["ye", "wala", "nahi"][..],
+        &["woh", "wala", "nahi"][..],
+        &["wo", "wala", "nahi"][..],
+        &["no", "no"][..],
+        &["wait", "wait"][..],
+        &["hold", "on"][..],
+        &["scratch", "this"][..],
+        &["cancel", "that"][..],
+        &["forget", "this"][..],
+        &["drop", "that"][..],
+        &["galat", "hai"][..],
+        &["गलत", "है"][..],
+        &["ye", "वाला", "नहीं"][..],
+        &["bhai", "nahi"][..],
+        &["yaar", "nahi"][..],
         &["no", "i", "said"][..],
         &["no", "i", "told"][..],
         &["wait", "no"][..],
@@ -793,6 +1093,31 @@ fn correction_prefix_len(words: &[String]) -> Option<usize> {
         &["i", "meant"][..],
         &["actually"][..],
         &["nevermind"][..],
+        // Hindi correction/hold openings: "nahi, dusra wala …" pauses pending
+        // work on the opening, the payload steers as the next revision.
+        &["nahi", "dusra", "wala"][..],
+        &["nahin", "dusra", "wala"][..],
+        &["नहीं", "दूसरा", "वाला"][..],
+        &["nahi", "dusra"][..],
+        &["nahin", "dusra"][..],
+        &["नहीं", "दूसरा"][..],
+        &["dusra", "wala"][..],
+        &["दूसरा", "वाला"][..],
+        &["mera", "matlab"][..],
+        &["मेरा", "मतलब"][..],
+        &["ruko", "nahi"][..],
+        &["arre", "nahi"][..],
+        &["ek", "minute"][..],
+        &["ek", "second"][..],
+        &["एक", "मिनट"][..],
+        &["zara", "ruko"][..],
+        &["ज़रा", "रुको"][..],
+        &["thoda", "ruko"][..],
+        &["थोड़ा", "रुको"][..],
+        &["hold", "karo"][..],
+        &["nahi"][..],
+        &["nahin"][..],
+        &["नहीं"][..],
     ] {
         if head(pat) {
             return Some(pat.len());
@@ -818,11 +1143,7 @@ fn is_complete_two_word_local(text: &str) -> bool {
 
 pub(crate) fn has_actionable_content(words: &[String]) -> bool {
     words.iter().any(|w| {
-        let clean: String = w
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-            .to_ascii_lowercase();
+        let clean = clean_word(w);
         !clean.is_empty() && !is_filler_word(&clean)
     })
 }
@@ -830,6 +1151,7 @@ pub(crate) fn has_actionable_content(words: &[String]) -> bool {
 fn is_filler_word(clean: &str) -> bool {
     buadive_core::russian::is_filler(clean)
         || buadive_core::arabic::is_filler(clean)
+        || buadive_core::hindi::is_filler(clean)
         || buadive_core::romanian::is_filler(clean)
         || matches!(
         clean,
@@ -1196,6 +1518,137 @@ mod tests {
     }
 
     #[test]
+    fn devanagari_filler_and_bare_verbs_are_not_actionable() {
+        // Token cleaning must keep the Devanagari block whole: vowel
+        // signs are not alphanumeric, so filtering on alphanumeric
+        // shredded "अच्छा" -> "अचछ" and "खोलो" -> "खल", neither of
+        // which matches the Hindi filler / bare-verb tables. A Hindi
+        // acknowledgement then read as an actionable command.
+        assert!(!has_actionable_text("अच्छा ठीक है"));
+        assert!(!has_actionable_text("हाँ भाई"));
+        assert!(has_actionable_text("यूट्यूब खोलो"));
+        assert_eq!(classify_speech_signal("खोलो"), SteerSignal::PrepareSession);
+    }
+
+    #[test]
+    fn hindi_speech_follows_the_same_policy() {
+        for (text, signal) in [
+            ("Ruko.", SteerSignal::Stop),
+            ("Band karo!", SteerSignal::Stop),
+            ("रुको।", SteerSignal::Stop),
+            ("बंद करो", SteerSignal::Stop),
+            ("Ek minute", SteerSignal::Hold),
+            ("Zara ruko", SteerSignal::Hold),
+            ("Uske baad youtube kholo", SteerSignal::AppendDependency),
+            ("Arre matlab", SteerSignal::PrepareSession),
+            ("Kholo", SteerSignal::PrepareSession),
+            ("YouTube kholo.", SteerSignal::DirectLocal),
+            // Closing a tab is not reversible: no speculative DirectLocal
+            // head; it runs only as a complete final utterance.
+            ("Tab band karo.", SteerSignal::Speech),
+            ("Close tab.", SteerSignal::Speech),
+            ("Neeche scroll karo.", SteerSignal::DirectLocal),
+            ("यूट्यूब खोलो।", SteerSignal::DirectLocal),
+            ("Settings kholo.", SteerSignal::Speech),
+            ("Ek video dikhao", SteerSignal::Speech),
+            ("Band practice kal hai", SteerSignal::Speech),
+        ] {
+            assert_eq!(classify_speech_signal(text), signal, "{text}");
+        }
+        // Cancel-previous partials are held, never spawned as a discard fragment.
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial("Pichla kaam band karo, ", false), SteerDecision::None);
+        // The model still gets the user's own words.
+        assert!(matches!(s.on_partial("Ek lamba video dikhao ", false),
+            SteerDecision::EmitPartial { full, .. } if full == "Ek lamba video"));
+    }
+
+    #[test]
+    fn hindi_verb_final_heads_dispatch_speculatively() {
+        // "aur" closes the 2-word verb-final head, like "and" closes "open youtube".
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_eq!(s.on_partial_adaptive("youtube kholo", false).0, SteerDecision::None);
+        let (d, sig) = s.on_partial_adaptive("youtube kholo aur", false);
+        assert_eq!(sig, SteerSignal::DirectLocal);
+        assert_eq!(d, SteerDecision::EmitPartial {
+            full: "youtube kholo".into(), delta: "youtube kholo".into(),
+            word_count: 2, is_initial: true,
+        });
+        // Capture's identical re-call is not double-agreement.
+        assert_eq!(s.on_partial_adaptive("youtube kholo aur", false).0, SteerDecision::None);
+        // Final with only the trailing conjunction is an end confirmation.
+        assert!(!s.finalize_utterance("youtube kholo aur").unwrap().text_changed);
+
+        for (text, head) in [
+            ("neeche scroll karo aur", "neeche scroll karo"),
+            ("upar scroll karo phir", "upar scroll karo"),
+            ("chrome par jao aur", "chrome par jao"),
+        ] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (d, sig) = s.on_partial_adaptive(text, false);
+            assert_eq!(sig, SteerSignal::DirectLocal, "{text}");
+            assert!(matches!(d, SteerDecision::EmitPartial { ref full, .. } if full == head),
+                "{text}: {d:?}");
+        }
+        // Closing a tab is not reversible: never a speculative head, in
+        // either language, however the head is closed.
+        for text in ["close tab and", "close tab then", "tab band karo aur", "टैब बंद करो और"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (d, sig) = s.on_partial_adaptive(text, false);
+            assert_ne!(sig, SteerSignal::DirectLocal, "{text}");
+            // A stride EmitPartial to the provider is ordinary speech
+            // steering, not a local dispatch; the head alone never emits.
+            if let SteerDecision::EmitPartial { word_count, .. } = d {
+                assert!(word_count >= 3, "{text}: {d:?}");
+            }
+        }
+        // A following content word may change the destination: no bare head.
+        let mut s = IncrementalWordSteerer::new(3);
+        let (_, sig) = s.on_partial_adaptive("youtube kholo mrbeast", false);
+        assert_ne!(sig, SteerSignal::DirectLocal);
+    }
+
+    #[test]
+    fn hindi_correction_signals_hold_then_payload_steers() {
+        let mut s = IncrementalWordSteerer::new(3);
+        // Opening not yet closed: no Hold yet.
+        assert!(!matches!(s.on_partial_adaptive("nahi dusra", false).0, SteerDecision::Hold { .. }));
+        let (d, sig) = s.on_partial_adaptive("nahi dusra wala kholo", false);
+        assert_eq!(sig, SteerSignal::Hold);
+        assert!(matches!(d, SteerDecision::Hold { .. }));
+        assert!(!s.has_started(), "payload has not steered yet");
+        // Payload follows at the normal stride; Hold is not repeated.
+        let (d2, sig2) = s.on_partial_adaptive("nahi dusra wala kholo chrome please", false);
+        assert_eq!(sig2, SteerSignal::Speech);
+        assert!(matches!(d2, SteerDecision::EmitPartial { .. }), "{d2:?}");
+
+        // Stop and hold bypass the stride immediately.
+        let mut s = IncrementalWordSteerer::new(3);
+        assert!(matches!(s.on_partial_adaptive("ruko", false).0, SteerDecision::Stop { .. }));
+        let mut s = IncrementalWordSteerer::new(3);
+        assert!(matches!(s.on_partial_adaptive("band karo", false).0, SteerDecision::Stop { .. }));
+        let mut s = IncrementalWordSteerer::new(3);
+        let (d, sig) = s.on_partial_adaptive("ek minute chrome kholo", false);
+        assert_eq!(sig, SteerSignal::Hold);
+        assert!(matches!(d, SteerDecision::Hold { .. }));
+    }
+
+    #[test]
+    fn correction_payload_steers_on_decoder_agreement_not_only_at_final() {
+        // The Hold fires on the correction opening; when the next decode
+        // agrees on the same hypothesis (capture's agreement repeat), the
+        // payload in that hypothesis must steer then -- not wait for the
+        // utterance to end or grow.
+        let mut s = IncrementalWordSteerer::new(3);
+        let (d, sig) = s.on_partial_adaptive("nahi chrome kholo", false);
+        assert_eq!(sig, SteerSignal::Hold);
+        assert!(matches!(d, SteerDecision::Hold { .. }));
+        let (d2, sig2) = s.on_partial_adaptive("nahi chrome kholo", false);
+        assert_eq!(sig2, SteerSignal::Speech);
+        assert!(matches!(d2, SteerDecision::EmitPartial { .. }), "{d2:?}");
+    }
+
+    #[test]
     fn romanian_speech_follows_the_same_policy() {
         for (text, signal) in [
             ("Oprește.", SteerSignal::Stop),
@@ -1511,5 +1964,169 @@ mod tests {
             .unwrap();
         assert_eq!(fin2.full, "No, I said switch the account to GameSome.");
         assert!(fin2.text_changed);
+    }
+
+    #[test]
+    fn repeated_and_hinglish_stops_cancel_once() {
+        for text in [
+            "ruko ruko", "band karo band karo", "रुको रुको", "stop kar do",
+            "sab band kar do", "sab band karo", "bas bas", "okay stop",
+            "stop stop stop stop", "arre ruko na",
+        ] {
+            assert_eq!(classify_speech_signal(text), SteerSignal::Stop, "{text}");
+            let mut s = IncrementalWordSteerer::new(3);
+            assert!(
+                matches!(s.on_partial_adaptive(text, false).0, SteerDecision::Stop { .. }),
+                "{text}"
+            );
+            // The same stop re-emitted by the decoder never re-dispatches.
+            assert_eq!(s.on_partial_adaptive(text, false).0, SteerDecision::None, "{text}");
+            let fin = s.finalize_utterance(text).unwrap();
+            assert!(!fin.text_changed && fin.delta.is_none(), "{text}: {fin:?}");
+        }
+        for text in ["stop the music", "tab band karo", "don't stop", "band practice kal hai"] {
+            assert_ne!(classify_speech_signal(text), SteerSignal::Stop, "{text}");
+        }
+    }
+
+    #[test]
+    fn correction_openings_signal_hold_before_the_payload() {
+        for text in [
+            "no no use chrome", "wait wait open chrome", "no, that's wrong use chrome",
+            "scratch this open chrome", "cancel that open chrome",
+            "don't do that use chrome", "galat hai dusra wala kholo",
+            "yeh wala nahi dusra kholo",
+        ] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (d, sig) = s.on_partial_adaptive(text, false);
+            assert_eq!(sig, SteerSignal::Hold, "{text}: {d:?}");
+            assert!(matches!(d, SteerDecision::Hold { .. }), "{text}: {d:?}");
+            assert!(!s.has_started(), "{text}: payload must not steer yet");
+        }
+    }
+
+    #[test]
+    fn second_correction_in_one_utterance_signals_hold_again() {
+        let mut s = IncrementalWordSteerer::new(3);
+        assert!(matches!(
+            s.on_partial_adaptive("no, i said switch", false).0,
+            SteerDecision::Hold { .. }
+        ));
+        let _ = s.on_partial_adaptive("no, i said switch to chrome instead", false);
+        let (d, sig) = s.on_partial_adaptive(
+            "no, i said switch to chrome instead no wait firefox please",
+            false,
+        );
+        assert_eq!(sig, SteerSignal::Hold, "{d:?}");
+        assert!(matches!(d, SteerDecision::Hold { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn filler_led_heads_dispatch_locally() {
+        for (text, head) in [
+            ("please open youtube and", "please open youtube"),
+            ("hey open youtube and", "hey open youtube"),
+            ("okay scroll down and", "okay scroll down"),
+            ("bhai youtube kholo aur", "bhai youtube kholo"),
+        ] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (d, sig) = s.on_partial_adaptive(text, false);
+            assert_eq!(sig, SteerSignal::DirectLocal, "{text}: {d:?}");
+            assert!(
+                matches!(&d, SteerDecision::EmitPartial { full, .. } if full == head),
+                "{text}: {d:?}"
+            );
+        }
+        // A negated head behind a filler still never dispatches.
+        let mut s = IncrementalWordSteerer::new(3);
+        assert_ne!(
+            s.on_partial_adaptive("please youtube mat kholo aur", false).1,
+            SteerSignal::DirectLocal
+        );
+    }
+
+    #[test]
+    fn conjunction_only_delta_is_not_a_provider_turn() {
+        let mut s = IncrementalWordSteerer::new(3);
+        let (d, sig) = s.on_partial_adaptive("open youtube and", false);
+        assert_eq!(sig, SteerSignal::DirectLocal);
+        assert!(matches!(d, SteerDecision::EmitPartial { .. }));
+        // Next hypothesis only closes "and": no wasted provider turn.
+        assert_eq!(s.on_partial_adaptive("open youtube and go", false).0, SteerDecision::None);
+        // Real payload at the next stride boundary steers with full delta.
+        let (d, _) = s.on_partial_adaptive("open youtube and go to mrbeast videos", false);
+        assert!(
+            matches!(&d, SteerDecision::EmitPartial { delta, word_count: 6, .. }
+                if delta == "and go to mrbeast"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn trailing_filler_final_is_an_end_confirmation_not_duplicate_work() {
+        for fin in [
+            "open youtube now", "open youtube abhi", "open youtube bhai",
+            "open youtube please",
+        ] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let _ = s.on_partial_adaptive("open youtube and", false);
+            let fin = s.finalize_utterance(fin).unwrap();
+            assert!(!fin.text_changed && fin.delta.is_none(), "{fin:?}");
+        }
+        let mut s = IncrementalWordSteerer::new(3);
+        let _ = s.on_partial_adaptive("youtube kholo aur", false);
+        let fin = s.finalize_utterance("youtube kholo abhi").unwrap();
+        assert!(!fin.text_changed && fin.delta.is_none(), "{fin:?}");
+    }
+
+    #[test]
+    fn first_correction_payload_is_not_a_second_correction() {
+        // "dusra wala" here is the payload of the first correction; it
+        // must not signal a second Hold before it has even steered.
+        let mut s = IncrementalWordSteerer::new(3);
+        assert!(matches!(
+            s.on_partial_adaptive("no i said dusra wala kholo", false).0,
+            SteerDecision::Hold { .. }
+        ));
+        let (d, _) = s.on_partial_adaptive("no i said dusra wala kholo chrome", false);
+        assert!(!matches!(d, SteerDecision::Hold { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn command_after_a_stop_in_the_same_utterance_still_finalizes() {
+        // "ruko" cancels, then the payload in the same breath is a new
+        // instruction, not an end confirmation of the stop.
+        let mut s = IncrementalWordSteerer::new(3);
+        assert!(matches!(
+            s.on_partial_adaptive("ruko", false).0,
+            SteerDecision::Stop { .. }
+        ));
+        let fin = s.finalize_utterance("ruko chrome kholo").unwrap();
+        assert!(fin.text_changed, "{fin:?}");
+        assert_eq!(fin.delta.as_deref(), Some("ruko chrome kholo"));
+        // The bare stop repeated at final stays a confirmation.
+        let mut s = IncrementalWordSteerer::new(3);
+        let _ = s.on_partial_adaptive("ruko", false);
+        let fin = s.finalize_utterance("ruko").unwrap();
+        assert!(!fin.text_changed && fin.delta.is_none(), "{fin:?}");
+    }
+
+    #[test]
+    fn hindi_copula_and_confirmation_are_not_delta_filler() {
+        // "hai" completes the question; dropping it loses the utterance tail.
+        let mut s = IncrementalWordSteerer::new(3);
+        let _ = s.on_partial_adaptive("yeh video kahan ", false);
+        let fin = s.finalize_utterance("yeh video kahan hai").unwrap();
+        assert!(fin.text_changed, "{fin:?}");
+        assert_eq!(fin.delta.as_deref(), Some("hai"));
+        // "theek hai" / "okay" are confirmations, not conjunctions.
+        for tail in ["theek hai", "okay"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let _ = s.on_partial_adaptive("open youtube and", false);
+            let fin = s
+                .finalize_utterance(&format!("open youtube {tail}"))
+                .unwrap();
+            assert!(fin.text_changed, "{tail}: {fin:?}");
+        }
     }
 }

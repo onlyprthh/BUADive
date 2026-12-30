@@ -1,0 +1,48 @@
+# Skydive-Class Capability Matrix
+
+The bar (owner's words, 29–30 Dec 2026): act in real time as he speaks,
+without waiting for him to finish; mouse moves visibly in real time;
+planning/decision and speech engines both fast and right; performance
+evolves every update, never drops. `DIVE5.md` frames the same bar as
+Skydive/FlashCUA-class: routine actions ≤400 ms on cloud System 1,
+≤200 ms offline on CPU, continuous perception + reasoning + action.
+
+Research inventory: `docs/research/skydive-flashcua-inventory.md`.
+
+Status key: **OWNER-CONFIRMED** (works on Lenovo, Prtha said so) ·
+**IMPLEMENTED-UNPROVEN** (code exists, no Lenovo proof) ·
+**PARTIAL** (works with recorded defects) · **MISSING** ·
+**ROADMAP** (designed in DIVE5 docs, not built).
+Linux test passes never upgrade a row by themselves.
+
+| # | Capability | Status | Evidence / defect on record |
+|---|---|---|---|
+| 1 | Acts while owner is still speaking (partial-transcript steering, ~3-word cadence) | PARTIAL | Upstream steerer + Round 4 speculative local dispatch after two stable words. Owner still judged decision speed too slow after Round 4. Current wave touches steerer/capture — unproven. |
+| 2 | Mid-task interruption & correction ("actually, make it…", scratch that, resume) | IMPLEMENTED-UNPROVEN | Upstream agenda/intent-generation fencing (Dive 4). No owner confirmation on the fork; agenda.rs in current wave. |
+| 3 | Visible real mouse moving in real time | PARTIAL → fix IMPLEMENTED-UNPROVEN | Round 5 root: pointer-independent default meant the real mouse never moved. Visible-pointer default + migration implemented; **Lenovo proof pending**. Owner's Round 4 verdict: flickers/vanishes, cannot click. |
+| 4 | Clicks land on the intended target (no duplicate-control confusion) | PARTIAL → fix IMPLEMENTED-UNPROVEN | Round 4 failure: tab close ✕ vs window close ✕, hover-without-deciding. Round 5: close-tab router (Ctrl+W), never-click-X prompt rule, `find_node` refuses duplicate names. Global duplicate handling beyond close: unproven. |
+| 5 | Speech understanding (English) | PARTIAL | Owner estimate after real use: ~50% understood. Cohere Transcribe 2 Nano is upstream default. Current wave touches capture/FFI/audience — unproven. |
+| 6 | Hindi / Hinglish speech & commands | IMPLEMENTED-UNPROVEN | Round 5 Hindi/Hinglish prompt rule + "tab band karo" router; current wave adds `hindi.rs`. No Lenovo proof. Owner is native Bengali, speaks Hindi/English — this row matters. |
+| 7 | Fast planning / decision (no "thinks too much") | PARTIAL | NVIDIA worked and was fast (Round 2) but thought too much; Rounds 3–5 bounded/defaulted-off thinking, caps, retries. Owner after Round 4: still thinks/decides too slowly. |
+| 8 | NVIDIA as brain (BYOK, model choice, connection test) | PARTIAL | Round 1 provider, Round 2 activation/migration; owner confirmed works+fast once key loaded. Lightning got stuck in real use (owner switched back); Super VL path and current-wave BYOK changes unproven. |
+| 9 | Screen actually seen by the model (vision path) | UNPROVEN | Owner suspected after Round 4 that Nemotron may not be seeing the screen. Text-only Lightning gets images stripped (Round 2, by design); whether the active model receives and uses screenshots on the Lenovo is not yet demonstrated. |
+| 10 | Notch visible in screenshots/recordings | OWNER-CONFIRMED | Round 1 `WDA_NONE`; owner confirmed notch appears in screenshots. Trade-off: agent screenshots include notch; prompt says ignore it. |
+| 11 | Notch draggable, compact, doesn't block tabs | IMPLEMENTED-UNPROVEN | Round 1 defect: large, blocked tab switching. Round 2: draggable anywhere, persisted, smaller; Round 4: passive click-through. Drag feel never owner-confirmed. Lane F: drag anchor clamp unified with paint clamp (R-17), right-click toggle needs matching press (R-18) — still unproven. |
+| 12 | Black-grey theme (not too dark) | IMPLEMENTED-UNPROVEN | Round 1 palette. No explicit owner verdict recorded. |
+| 13 | Modes work exactly as upstream shows | IMPLEMENTED-UNPROVEN | Round 1–2 untouched by design; Rounds 4–5 + current wave touch wide areas under owner's widened order. Needs a mode-by-mode Lenovo pass. |
+| 14 | Confirmation safety (consequential actions gated, routine clicks not blocked) | PARTIAL | Round 5: unlabeled clicks in observed window ungated; send/buy/delete labels still gated. Balance unproven on Lenovo; safety must never regress for speed. |
+| 15 | Stop / Esc instantly halts everything | IMPLEMENTED-UNPROVEN | Upstream always-on Stop; no fork-specific owner test recorded. Lane F: Esc no longer cancels while typing (draft owns it, as in Skydive) and now also stops a listening mic; single-Esc vs Skydive double-Esc divergence recorded in `docs/research/skydive-flashcua-inventory.md`. Mouse-takeover pause (Skydive semantics) not implemented in app/core scope. |
+| 16 | Local reflex layer (Dive-Vision ~0.8B, offline routine actions) | ROADMAP / UNTRIED | Owner wants to try the ~620 MB Dive-Vision himself; told it is a reflex layer beside the cloud brain, not a replacement. Dive-Reflex-0.6B etc. are DIVE5 designs, not shipped. |
+| 17 | Continuous perception (UIA + pixel delta ring, 0 ms observation wait) | PARTIAL | Upstream 48-tile CV watch + UIA watcher; D5.3 observation ring is roadmap. Current wave touches cv_watch/UIA — unproven. |
+| 18 | Speculative pre-glide / pre-verify during model thinking | ROADMAP | D5.1 thought-stream speculation designed, not demonstrated. Round 4 speculative local dispatch is narrower (stable-words local commands). |
+| 19 | Public benchmark proof (Realtime-Bench v1.5, OSWorld-50) | MISSING | D5.4/D5.5 explicitly deferred until local model + D5.0–D5.3 validated. No adapter wired, no score exists. |
+| 20 | One-bundle delivery, no owner build-loop | PARTIAL | Rounds 1–2 cost the owner merge/build loops (recorded in version history). Single-bundle rule now in force; current wave must land as one bundle that installs without a command loop. |
+
+## Reading this matrix honestly
+
+- Exactly **one** row is owner-confirmed today (#10). That is the true
+  state, and this matrix will not pretend otherwise.
+- Rows move up only on Lenovo evidence or a recorded owner verdict —
+  never on test counts, diff size, or effort spent.
+- The current wave touches most rows; until its single bundle is
+  installed and used, every touched row stays at its pre-wave status.

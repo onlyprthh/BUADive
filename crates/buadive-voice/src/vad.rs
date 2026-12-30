@@ -10,6 +10,12 @@ pub struct SimpleVad {
     silence_frames: usize,
     in_speech: bool,
     silence_limit_frames: usize,
+    /// Steady-level tracking for the hum escape: a fan/USB hum above the
+    /// threshold otherwise reads as speech forever (the floor only adapts
+    /// during non-speech, and the threshold clamp sat below loud hum).
+    steady_frames: usize,
+    steady_ref_rms: f32,
+    steady_limit_frames: usize,
 }
 
 impl SimpleVad {
@@ -22,6 +28,11 @@ impl SimpleVad {
             silence_frames: 0,
             in_speech: false,
             silence_limit_frames,
+            steady_frames: 0,
+            steady_ref_rms: 0.0,
+            // ~6 s of level-steady "speech" is ambient hum, not a voice:
+            // real speech amplitude varies syllable to syllable.
+            steady_limit_frames: (6_000 / frame_ms.max(1)).max(60) as usize,
         }
     }
 
@@ -30,6 +41,8 @@ impl SimpleVad {
         self.speech_frames = 0;
         self.silence_frames = 0;
         self.in_speech = false;
+        self.steady_frames = 0;
+        self.steady_ref_rms = 0.0;
     }
 
     pub fn reset(&mut self) {
@@ -54,11 +67,25 @@ impl SimpleVad {
         if samples.is_empty() {
             return (false, 0.0, false);
         }
-        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        // Non-finite samples count as silence: one NaN frame used to
+        // poison noise_floor to NaN and deafen the VAD permanently.
+        let sum_sq: f32 = samples
+            .iter()
+            .map(|s| {
+                let c = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                c * c
+            })
+            .sum();
         let rms = (sum_sq / samples.len() as f32).sqrt();
 
-        // Sensitive threshold that works cleanly on USB & built-in laptop mics
-        let threshold = (self.noise_floor * 2.1 + 0.0015).clamp(0.0020, 0.025);
+        // Sensitive threshold that works cleanly on USB & built-in laptop mics.
+        // The upper clamp must clear a learned loud hum: capping it at
+        // 0.09 left hum above that permanently "voiced". It must also
+        // stay below the maximum RMS a clamped frame can produce
+        // (1.0): a clipping-level hum learned floor 0.50 and pushed
+        // the threshold to 1.05, deaf by construction -- not even a
+        // clipped shout could trigger until silence decayed the floor.
+        let threshold = (self.noise_floor * 2.1 + 0.0015).clamp(0.0020, 0.98);
         let voiced = rms >= threshold;
 
         if voiced {
@@ -66,13 +93,49 @@ impl SimpleVad {
             self.silence_frames = 0;
             // Trigger immediately on the first voiced frame (backed by 384ms pre-speech ring buffer)
             self.in_speech = true;
+            if self.steady_ref_rms > 0.0
+                && (rms - self.steady_ref_rms).abs() <= self.steady_ref_rms * 0.07
+            {
+                self.steady_frames += 1;
+                self.steady_ref_rms = self.steady_ref_rms * 0.98 + rms * 0.02;
+            } else {
+                self.steady_ref_rms = rms;
+                self.steady_frames = 1;
+            }
+            if self.steady_frames >= self.steady_limit_frames {
+                // Level-steady for ~6 s: ambient hum the floor never got
+                // to learn because it triggered speech on frame zero.
+                // Learn it as the floor, end the phantom utterance, and
+                // let real (louder, varying) speech trigger above it.
+                self.noise_floor = (rms / 1.8).clamp(0.0003, 0.55);
+                self.in_speech = false;
+                self.speech_frames = 0;
+                self.silence_frames = 0;
+                self.steady_frames = 0;
+                self.steady_ref_rms = 0.0;
+                return (false, rms, true);
+            }
             (true, rms, false)
         } else {
+            self.steady_frames = 0;
+            self.steady_ref_rms = 0.0;
             // Asymmetric ambient floor tracking: drop down quickly in silence, rise very slowly in steady hum
             if rms < self.noise_floor {
-                self.noise_floor = (self.noise_floor * 0.80 + rms * 0.20).clamp(0.0003, 0.015);
+                self.noise_floor = (self.noise_floor * 0.80 + rms * 0.20).clamp(0.0003, 0.55);
             } else if !self.in_speech {
-                self.noise_floor = (self.noise_floor * 0.995 + rms * 0.005).clamp(0.0003, 0.015);
+                // Upward tracking must be glacial AND capped where the
+                // threshold just clears this ambient (floor = rms/1.8,
+                // as the steady-hum escape learns it). Tracking toward
+                // rms itself converged over minutes of always-listening
+                // and raised the threshold to 2.1x ambient, deafening
+                // soft speech over a learned hum for the whole session.
+                // A genuinely louder ambient still escapes via the
+                // steady-hum path above.
+                let target = (rms / 1.8).clamp(0.0003, 0.55);
+                if self.noise_floor < target {
+                    self.noise_floor =
+                        (self.noise_floor * 0.9999 + target * 0.0001).clamp(0.0003, 0.55);
+                }
             }
 
             if self.in_speech {
@@ -115,5 +178,143 @@ mod tests {
             }
         }
         assert!(ended, "silence after speech must trigger utterance_ended");
+    }
+
+    #[test]
+    fn nan_frame_does_not_poison_the_vad() {
+        let mut vad = SimpleVad::new(450, 32);
+        let (voiced, rms, _) = vad.process(&vec![f32::NAN; 512]);
+        assert!(!voiced && rms.is_finite());
+        assert!(vad.noise_floor().is_finite());
+        let (voiced, _, _) = vad.process(&vec![0.05f32; 512]);
+        assert!(voiced, "speech after a NaN frame must still trigger");
+    }
+
+    #[test]
+    fn steady_hum_escapes_instead_of_reading_as_speech_forever() {
+        let mut vad = SimpleVad::new(450, 32);
+        let hum = vec![0.03f32; 512];
+        let mut ended_at = None;
+        for i in 0..400 {
+            let (_, _, ended) = vad.process(&hum);
+            if ended {
+                ended_at = Some(i);
+                break;
+            }
+        }
+        let ended_at = ended_at.expect("steady hum must end the phantom utterance");
+        assert!(ended_at < 220, "ended at frame {ended_at}");
+        // The hum is now the learned floor: it no longer triggers...
+        for _ in 0..50 {
+            assert!(!vad.process(&hum).0, "learned hum must stay non-voiced");
+        }
+        // ...but louder, varying speech above it does.
+        assert!(vad.process(&vec![0.09f32; 512]).0);
+    }
+
+    #[test]
+    fn learned_hum_floor_does_not_creep_up_and_deafen_soft_speech() {
+        let mut vad = SimpleVad::new(450, 32);
+        let hum = vec![0.03f32; 512];
+        for _ in 0..400 {
+            if vad.process(&hum).2 {
+                break;
+            }
+        }
+        // ~10 s more of the same hum: the floor must not keep rising
+        // toward the hum level (threshold 2.1x floor), or speech at
+        // 1.7x the hum RMS stops triggering seconds after the escape.
+        for _ in 0..312 {
+            assert!(!vad.process(&hum).0);
+        }
+        assert!(
+            vad.process(&vec![0.051f32; 512]).0,
+            "soft speech over learned hum must still trigger"
+        );
+    }
+
+    #[test]
+    fn learned_floor_does_not_creep_up_over_a_long_session() {
+        // Always-listening runs for hours: upward floor tracking that
+        // converges on the ambient RMS itself (instead of stopping
+        // where the threshold clears it) raises the threshold to
+        // 2.1x ambient within minutes and deafens soft speech over
+        // that ambient for the rest of the session.
+        let mut vad = SimpleVad::new(450, 32);
+        let hum = vec![0.03f32; 512];
+        for _ in 0..400 {
+            if vad.process(&hum).2 {
+                break;
+            }
+        }
+        // ~10.7 minutes more of the same hum.
+        for _ in 0..20_000 {
+            assert!(!vad.process(&hum).0);
+        }
+        assert!(
+            vad.process(&vec![0.051f32; 512]).0,
+            "soft speech over learned hum must still trigger after 10 min (floor {})",
+            vad.noise_floor()
+        );
+    }
+
+    #[test]
+    fn loud_steady_hum_is_learned_instead_of_phantom_utterances_forever() {
+        // A loud fan/hum at RMS 0.20 sat above both clamps (floor
+        // 0.06, threshold 0.09), so the steady escape could never
+        // learn it: a phantom utterance ended every ~6 s forever and
+        // speech segmentation never settled.
+        let mut vad = SimpleVad::new(450, 32);
+        let hum = vec![0.20f32; 512];
+        let mut ended = false;
+        for _ in 0..400 {
+            if vad.process(&hum).2 {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "steady loud hum must end the phantom utterance");
+        for _ in 0..50 {
+            assert!(!vad.process(&hum).0, "learned loud hum must stay non-voiced");
+        }
+        assert!(
+            vad.process(&vec![0.26f32; 512]).0,
+            "speech above the loud hum must still trigger"
+        );
+    }
+
+    #[test]
+    fn clipping_level_hum_never_makes_the_threshold_unreachable() {
+        // Steady hum at RMS 0.90 learns floor 0.50, and the threshold
+        // formula then sits at 1.05 -- above the maximum RMS a
+        // clamped frame can ever produce (1.0). The VAD was deaf by
+        // construction: not even a clipped shout could trigger it
+        // until silence decayed the floor. The threshold must stay
+        // reachable while the learned hum itself stays non-voiced.
+        let mut vad = SimpleVad::new(450, 32);
+        let hum = vec![0.90f32; 512];
+        for _ in 0..400 {
+            if vad.process(&hum).2 {
+                break;
+            }
+        }
+        for _ in 0..50 {
+            assert!(!vad.process(&hum).0, "learned clipping hum must stay non-voiced");
+        }
+        assert!(
+            vad.process(&vec![1.0f32; 512]).0,
+            "a clipped shout over the hum must still trigger (floor {})",
+            vad.noise_floor()
+        );
+    }
+
+    #[test]
+    fn varying_speech_never_trips_the_hum_escape() {
+        let mut vad = SimpleVad::new(450, 32);
+        for i in 0..600 {
+            let level = if i % 2 == 0 { 0.02 } else { 0.055 };
+            let (voiced, _, ended) = vad.process(&vec![level; 512]);
+            assert!(voiced && !ended, "frame {i}");
+        }
     }
 }

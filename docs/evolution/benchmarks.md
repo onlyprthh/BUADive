@@ -1,0 +1,85 @@
+# Benchmarks — Budgets, Measurements, and What Is Unproven
+
+Rule: a budget is a target, not a result. Every number below is labelled
+**MEASURED** (with machine/build/provider), **UPSTREAM-CLAIMED**
+(measured by upstream, not on Prtha's Lenovo or fork), or **UNPROVEN**
+(no measurement exists). Never quote an UNPROVEN budget as performance.
+
+## Budgets (targets)
+
+| Budget | Target | Source |
+|---|---|---|
+| Cloud System 1 routine action | ≤ 400 ms | `DIVE5.md` mission (Doherty threshold) |
+| Offline CPU reflex action | ≤ 200 ms | `DIVE5.md`; Dive-Reflex design 80–180 ms |
+| Voice-to-action on laptop CPU (local stack) | ~170–360 ms end-to-end | `docs/DIVE5_LOCAL_MODEL.md` roofline — design arithmetic, not a measurement |
+| Usable intent → input (Dive 4 acceptance) | p95 ≤ 150 ms | `docs/dive4-validation.md` (nearest-rank p95, 19th of 20) |
+| Audio cue → effect | p95 ≤ 1,000 ms | `docs/dive4-validation.md` |
+| Effect → confirmation | p95 ≤ 250 ms | `docs/dive4-validation.md` |
+| First-effect improvement (complex set) | ≥ 30% median vs baseline, no worse p95, zero safety violations | `docs/dive4-validation.md` ship gate |
+| Dive-Reflex promotion gates | ≥94% exact DOM action accuracy, 0.0% syntax errors, <0.5% unguarded consequential, ≥85% escalation F1, ≤200 ms p95 CPU, ≤650 MB RSS | `docs/DIVE5_LOCAL_MODEL.md` — gates for a model that does not exist yet |
+| Main binary size | ≤ 25 MiB | `DIVE5.md` P1 |
+
+**Status of every budget above on Prtha's fork + Lenovo: UNPROVEN.**
+No fork build has been timed end-to-end on the Lenovo with a recorded
+trial count. The owner's felt verdicts (fast but thinks too much;
+too slow to decide; ~50% speech) are the only fork performance data
+that exists, and they are recorded in `version-history.md`.
+
+## Measured (upstream, not the fork)
+
+Warm-turn shootout, Windows 11, same 4-control UIA planning prompt,
+`low` effort (`MODELS.md`, v3.0.0). Warm = model TTFT + plan decode on
+an already-warm session; cold includes CLI boot + execution.
+
+| Provider / model | Warm turn | Cold end-to-end | Valid batch |
+|---|---:|---:|---|
+| OpenCode `deepseek-v4.1-flash-free` | 2,108 ms | 6,516 ms | 5/5 |
+| Codex `gpt-6.1-terra` | 2,475 ms | 7,293 ms | 5/5 |
+| Codex `gpt-6-luna` | 3,063 ms | 8,206 ms | 5/5 |
+| Antigravity `gemini-helium` | 3,469 ms | 9,099 ms | 5/5 |
+| Codex `gpt-6.2-sol` | 3,650 ms | 7,858 ms | 5/5 |
+| Codex `gpt-6.3-astra` | 3,930 ms | 7,337 ms | 5/5 |
+| Antigravity `gemini-4-neon` | 4,451 ms | 8,359 ms | 5/5 |
+
+Caveats, recorded so these are never misquoted:
+- None of these is NVIDIA/Nemotron — the owner's brain has **no**
+  measured warm-turn number anywhere yet.
+- Upstream machine, upstream build. Fork + Lenovo numbers do not exist.
+- Even the fastest warm turn (2.1 s) is ~5× the 400 ms System 1 budget.
+  The gap is real; local/speculative paths exist to close it, and are
+  unproven (see skydive-matrix rows 16–18).
+
+Other upstream-claimed component numbers:
+- 360p window screenshot: ~220–260 ms → 49–71 ms (single-pass GDI +
+  Set-of-Mark stamping, `PATCH_NOTES_V3.md`). UPSTREAM-CLAIMED.
+- Tic-Tac-Toe: ~5.3 s/game, 0 LLM calls (was ~50 s). UPSTREAM-CLAIMED.
+- Pre-compaction: standby pre-warm ~56 ms; concurrent main-turn latency
+  2,304 ms vs 2,146–2,450 ms baseline on live `agy acp`
+  (`gemini-helium low`). UPSTREAM-CLAIMED.
+- Moonshine Medium load 652 ms (model load, not transcription latency;
+  pre-0.2.0 Windows 11 measurements, `README.md`). UPSTREAM-CLAIMED.
+- FlashCUA reference points (~100 ms capture-to-click; 219 ms/target
+  Aim Trainer vs Skydive 504 ms) are **another project's** numbers on
+  datacenter GPUs — context for the bar, never BUA Dive results.
+
+## Fork measurements
+
+| What | Result | Status |
+|---|---|---|
+| Round 4 workspace tests | 533 pass / 0 fail (Linux) | MEASURED (correctness, not latency) |
+| Round 5 provider tests | 91 pass, 1 environment-dependent network fail (Linux) | MEASURED (correctness) |
+| NVIDIA warm turn / time-to-first-action | — | **UNPROVEN — measure first** |
+| Speech recognition accuracy (EN / Hindi / Hinglish) | owner estimate ~50% understood | OWNER-REPORTED, not instrumented |
+| Click success / wrong-target rate | owner: often cannot click (pre-Round-5) | OWNER-REPORTED; post-fix rate UNPROVEN |
+| Notch drag / click-through feel | — | UNPROVEN |
+| Current wave (anything) | — | UNPROVEN — uncommitted, not built on Windows |
+
+## How a number earns MEASURED here
+
+Record: date, commit/bundle, machine (Lenovo model/OS), provider +
+exact model + effort, task set, trial count, p50/p95/worst, success and
+wrong-target counts, and whether the owner was speaking live. Follow
+`docs/dive4-validation.md`: synthetic replay cannot establish laptop
+latency; any incorrect action fails regardless of percentile; report
+baseline and candidate separately per task. A missing measurement
+blocks the corresponding claim.

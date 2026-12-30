@@ -49,6 +49,30 @@ impl AudioRingBuffer {
         seq
     }
 
+    /// Borrowed-frame push for the capture hot path: pre-onset frames
+    /// arrive every 32 ms for as long as the mic is on (hours of
+    /// silence included), so the evicted frame's buffer is recycled
+    /// instead of allocating a fresh `Vec` per frame forever.
+    pub fn push_slice(&mut self, timestamp_ms: u64, rms: f32, voiced: bool, samples: &[f32]) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let mut buf = if self.frames.len() >= self.capacity {
+            self.frames.pop_front().map(|f| f.samples).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        buf.clear();
+        buf.extend_from_slice(samples);
+        self.frames.push_back(TimestampedFrame {
+            seq,
+            timestamp_ms,
+            rms,
+            voiced,
+            samples: buf,
+        });
+        seq
+    }
+
     pub fn mark_consumed(&mut self, seq: u64) {
         if seq > self.last_consumed_seq {
             self.last_consumed_seq = seq;
@@ -70,15 +94,21 @@ impl AudioRingBuffer {
     /// Returns only unconsumed frames (`seq > last_consumed_seq`), capped to the newest `max_frames`,
     /// and marks them consumed so a subsequent replay can never double-feed the same audio.
     pub fn take_unconsumed_for_replay(&mut self, max_frames: usize) -> Vec<TimestampedFrame> {
+        if max_frames == 0 {
+            return Vec::new();
+        }
         let floor = self.last_consumed_seq;
-        let matching: Vec<TimestampedFrame> = self
+        // Clone only the frames actually replayed (the newest
+        // `max_frames` unconsumed), not every unconsumed frame twice.
+        let matching = self.frames.iter().filter(|f| f.seq > floor).count();
+        let skip = matching.saturating_sub(max_frames);
+        let slice: Vec<TimestampedFrame> = self
             .frames
             .iter()
             .filter(|f| f.seq > floor)
+            .skip(skip)
             .cloned()
             .collect();
-        let start = matching.len().saturating_sub(max_frames.max(1));
-        let slice = matching[start..].to_vec();
         if let Some(last) = slice.last() {
             self.last_consumed_seq = self.last_consumed_seq.max(last.seq);
         }
@@ -139,6 +169,33 @@ mod tests {
 
         // Replaying again immediately returns ZERO duplicate frames!
         assert!(ring.take_unconsumed_for_replay(12).is_empty());
+    }
+
+    #[test]
+    fn push_slice_recycles_the_evicted_frame_buffer() {
+        let mut ring = AudioRingBuffer::new(4);
+        for i in 0..4 {
+            ring.push_slice(i * 32, 0.01, false, &[i as f32; 512]);
+        }
+        let warm_ptrs: Vec<_> = ring.frames.iter().map(|f| f.samples.as_ptr()).collect();
+        // Silence-hours steady state: every further frame must reuse
+        // one of the warm allocations, never allocate a new one.
+        for i in 4..200 {
+            ring.push_slice(i * 32, 0.01, false, &[i as f32; 512]);
+            assert!(warm_ptrs.contains(&ring.frames.back().unwrap().samples.as_ptr()));
+            assert_eq!(ring.frames.back().unwrap().samples[0], i as f32);
+            assert_eq!(ring.len(), 4);
+        }
+    }
+
+    #[test]
+    fn zero_frame_replay_returns_nothing_and_consumes_nothing() {
+        let mut ring = AudioRingBuffer::new(16);
+        ring.push(0, 0.05, true, vec![1.0; 4]);
+        ring.push(32, 0.06, true, vec![2.0; 4]);
+        assert!(ring.take_unconsumed_for_replay(0).is_empty());
+        assert_eq!(ring.last_consumed_seq(), 0);
+        assert_eq!(ring.take_unconsumed_for_replay(2).len(), 2);
     }
 
     #[test]

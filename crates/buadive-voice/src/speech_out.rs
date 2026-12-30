@@ -1,5 +1,6 @@
 use buadive_core::VoiceFeedbackMode;
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,11 @@ struct FeedbackState {
 #[derive(Clone)]
 pub struct SpeechFeedbackGuard {
     state: Arc<Mutex<FeedbackState>>,
+    /// Lock-free mirror of `state.speaking` so the capture loop can
+    /// check for barge-in on every voiced frame (including frames
+    /// inside an already-active utterance, where the onset-only
+    /// cancel never re-fires) for one relaxed atomic load.
+    speaking_fast: Arc<AtomicBool>,
 }
 
 impl Default for SpeechFeedbackGuard {
@@ -38,6 +44,7 @@ impl SpeechFeedbackGuard {
                 echo_suppress_until: None,
                 cancel_count: 0,
             })),
+            speaking_fast: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -50,6 +57,7 @@ impl SpeechFeedbackGuard {
         g.mode = mode;
         if mode == VoiceFeedbackMode::Silent {
             g.speaking = false;
+            self.speaking_fast.store(false, Ordering::Relaxed);
             g.echo_suppress_until = None;
         }
     }
@@ -67,6 +75,7 @@ impl SpeechFeedbackGuard {
             VoiceFeedbackMode::Conversational => clean.chars().take(280).collect::<String>(),
         };
         g.speaking = true;
+        self.speaking_fast.store(true, Ordering::Relaxed);
         g.last_spoken_text = spoken.clone();
         // Hold a short 350ms post-playback echo tail so room reverb never self-triggers commands
         g.echo_suppress_until = Some(
@@ -78,15 +87,27 @@ impl SpeechFeedbackGuard {
     pub fn finish_utterance(&self) {
         let mut g = self.state.lock();
         g.speaking = false;
+        self.speaking_fast.store(false, Ordering::Relaxed);
         g.echo_suppress_until = Some(Instant::now() + Duration::from_millis(260));
     }
 
     /// Immediately cancels spoken output when the user interrupts / barges in.
     pub fn cancel_on_barge_in(&self) -> bool {
+        if !self.speaking_fast.load(Ordering::Relaxed) {
+            return false;
+        }
         let mut g = self.state.lock();
         let was_speaking = g.speaking;
         g.speaking = false;
-        g.echo_suppress_until = None;
+        self.speaking_fast.store(false, Ordering::Relaxed);
+        if was_speaking {
+            // Playback stops, but its tail/reverb is still in the
+            // room: keep a short echo window from the cancel moment
+            // (not the full estimated duration) so the tail cannot
+            // transcribe as a fresh command. The user's own words
+            // only match if they repeat the spoken text verbatim.
+            g.echo_suppress_until = Some(Instant::now() + Duration::from_millis(350));
+        }
         if was_speaking {
             g.cancel_count += 1;
         }
@@ -110,12 +131,29 @@ impl SpeechFeedbackGuard {
         if !active_window || g.last_spoken_text.is_empty() {
             return false;
         }
-        let h = heard.trim().to_ascii_lowercase();
-        let s = g.last_spoken_text.trim().to_ascii_lowercase();
-        if h.len() < 4 {
+        // Token overlap, not substring: substring matching ate any
+        // user command whose text sat inside the spoken feedback
+        // ("close youtube", even bare "open", during "Opened
+        // YouTube..."). Echo is a transcript whose words mostly
+        // come from the spoken text -- a lone fragment counts, a
+        // command merely sharing a word does not. Runs per partial
+        // (~2/s), never per frame.
+        fn tokens(text: &str) -> Vec<String> {
+            text.split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_ascii_lowercase())
+                .collect()
+        }
+        let heard_tokens = tokens(heard);
+        if heard_tokens.is_empty() {
             return false;
         }
-        s.contains(&h) || h.contains(&s)
+        let spoken_tokens = tokens(&g.last_spoken_text);
+        let matched = heard_tokens
+            .iter()
+            .filter(|t| spoken_tokens.contains(t))
+            .count();
+        matched * 3 >= heard_tokens.len() * 2
     }
 }
 
@@ -141,6 +179,30 @@ mod tests {
 
         assert!(guard.cancel_on_barge_in());
         assert!(!guard.is_speaking());
-        assert!(!guard.is_likely_self_echo("opened youtube", false));
+        // Cancelling playback does not clear the room: the spoken
+        // tail/reverb is still in the air, and clearing the echo
+        // window on barge-in let that tail transcribe as a fresh
+        // command. The user's own different words are unaffected
+        // (the check is a substring match against the spoken text).
+        assert!(guard.is_likely_self_echo("opened youtube", false));
+        assert!(!guard.is_likely_self_echo("open spotify instead", false));
+    }
+
+    #[test]
+    fn a_user_command_sharing_one_word_with_feedback_is_not_echo() {
+        // Substring matching suppressed any command whose text
+        // happened to sit inside the spoken feedback: "close
+        // youtube" and even bare "open" were eaten while "Opened
+        // YouTube..." was in its echo window. Echo is a transcript
+        // whose words mostly come from the spoken text; a command
+        // that merely shares a word with it is the user.
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Brief);
+        guard.begin_utterance("Opened YouTube and found Popular", 800);
+        assert!(guard.is_likely_self_echo("opened youtube and found", false));
+        assert!(guard.is_likely_self_echo("youtube", false), "lone echo fragment");
+        assert!(!guard.is_likely_self_echo("close youtube", false));
+        assert!(!guard.is_likely_self_echo("open", false));
+        assert!(!guard.is_likely_self_echo("youtube kholo", false));
+        assert!(!guard.is_likely_self_echo("search for popular cats", false));
     }
 }

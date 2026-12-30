@@ -25,11 +25,28 @@ impl SpeakerProfile {
     pub fn load(path: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
         let prof: Self = serde_json::from_str(&raw).ok()?;
-        if prof.embedding.len() == EMBED_DIM && prof.samples_enrolled > 0 {
-            Some(prof)
-        } else {
-            None
+        Self::sanitized(prof)
+    }
+
+    /// A corrupt/hand-edited/migrated profile must not reject (or
+    /// accept) every utterance: a zero/non-finite embedding is no
+    /// profile, the threshold is clamped to the enrollment range, and
+    /// the embedding is renormalized -- matching is a dot product
+    /// over assumed-unit vectors, so a scaled embedding otherwise
+    /// matches everything or nothing regardless of the speaker.
+    fn sanitized(mut prof: Self) -> Option<Self> {
+        let norm_sq: f32 = prof.embedding.iter().map(|v| v * v).sum();
+        if prof.embedding.len() != EMBED_DIM
+            || prof.samples_enrolled == 0
+            || !norm_sq.is_finite()
+            || norm_sq <= 1e-8
+            || !prof.threshold.is_finite()
+        {
+            return None;
         }
+        prof.threshold = prof.threshold.clamp(0.50, 0.95);
+        l2_normalize(&mut prof.embedding);
+        Some(prof)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -89,13 +106,18 @@ impl SpeakerVerifier {
     pub fn new(enabled: bool, threshold: f32, profile: Option<SpeakerProfile>) -> Self {
         Self {
             enabled,
-            profile,
+            // Same sanitization as load: however the profile arrived,
+            // an invalid one fails open (Disabled), never NonOwner.
+            profile: profile.and_then(SpeakerProfile::sanitized),
             enrollment_accumulator: Vec::new(),
-            threshold: threshold.clamp(0.50, 0.95),
+            threshold: if threshold.is_finite() {
+                threshold.clamp(0.50, 0.95)
+            } else {
+                0.78
+            },
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn requires_verification(&self) -> bool {
         self.enabled && self.profile.is_some()
     }
@@ -118,12 +140,32 @@ impl SpeakerVerifier {
         let emb = extract_voice_embedding(pcm_16k)
             .ok_or_else(|| anyhow!("voice sample too short or silent for enrollment"))?;
         self.enrollment_accumulator.push(emb);
+        // Bounded: enrollment is a handful of clips; an unbounded
+        // accumulator would grow (and re-average O(n)) forever if a
+        // caller kept enrolling in a long session. Oldest clips drop.
+        const MAX_ENROLLMENT_CLIPS: usize = 32;
+        if self.enrollment_accumulator.len() > MAX_ENROLLMENT_CLIPS {
+            self.enrollment_accumulator.remove(0);
+        }
         let n = self.enrollment_accumulator.len();
         let mut mean = vec![0.0f32; EMBED_DIM];
         for v in &self.enrollment_accumulator {
             for i in 0..EMBED_DIM {
-                mean[i] += v[i];
+                mean[i] += v[i] / n as f32;
             }
+        }
+        // Coherence guard: averaging near-opposite embeddings gives a
+        // near-zero mean, and normalizing it manufactured a profile
+        // that matched nobody (or a noise direction) -- the owner
+        // was rejected on every utterance for the rest of the
+        // session. Same-owner clips cohere (mean norm near 1);
+        // incoherent enrollment fails and keeps the old profile.
+        let coherence = mean.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if !coherence.is_finite() || coherence < 0.25 {
+            self.enrollment_accumulator.pop();
+            return Err(anyhow!(
+                "voice sample does not match the enrolled voice; profile unchanged"
+            ));
         }
         l2_normalize(&mut mean);
         self.profile = Some(SpeakerProfile {
@@ -149,7 +191,12 @@ impl SpeakerVerifier {
             return SpeakerVerdict::InsufficientAudio;
         };
         let sim = cosine_similarity(&emb, &prof.embedding);
-        let thr = self.threshold.max(prof.threshold);
+        // The current setting decides: max(config, profile) froze the
+        // enrollment-time threshold over a later, deliberately
+        // lowered sensitivity setting, so a false-rejected owner
+        // could not fix it in settings. (Profile threshold remains
+        // as the enrollment record; `new` clamps the setting.)
+        let thr = self.threshold.clamp(0.50, 0.95);
         if sim >= thr {
             SpeakerVerdict::OwnerMatch { similarity: sim }
         } else {
@@ -165,9 +212,13 @@ pub fn extract_voice_embedding(pcm_16k: &[f32]) -> Option<Vec<f32>> {
     if pcm_16k.len() < 1600 {
         return None;
     }
-    let energy: f32 = pcm_16k.iter().map(|s| s * s).sum::<f32>() / pcm_16k.len() as f32;
+    let energy: f32 = pcm_16k
+        .iter()
+        .map(|s| if s.is_finite() { s * s } else { 0.0 })
+        .sum::<f32>()
+        / pcm_16k.len() as f32;
     let rms = energy.sqrt();
-    if rms < 0.004 {
+    if !rms.is_finite() || rms < 0.004 {
         return None;
     }
 
@@ -179,6 +230,12 @@ pub fn extract_voice_embedding(pcm_16k: &[f32]) -> Option<Vec<f32>> {
 
     let frame_len = 512usize;
     let hop = 256usize;
+    // Hann window computed once: the old per-band Goertzel recomputed
+    // cos() for every sample of every band of every frame (~500k cos
+    // calls per verification).
+    let hann: Vec<f32> = (0..frame_len)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (frame_len as f32 - 1.0)).cos()))
+        .collect();
     let mut band_acc = [0.0f32; 20];
     let mut zcr_acc = 0.0f32;
     let mut frames = 0usize;
@@ -189,7 +246,7 @@ pub fn extract_voice_embedding(pcm_16k: &[f32]) -> Option<Vec<f32>> {
         let f_rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame_len as f32).sqrt();
         if f_rms >= rms * 0.35 {
             for (bi, &freq) in BANDS.iter().enumerate() {
-                let p = goertzel_power(frame, freq, SAMPLE_RATE);
+                let p = goertzel_power(frame, &hann, freq, SAMPLE_RATE);
                 band_acc[bi] += (p + 1e-6).ln();
             }
             let mut zc = 0usize;
@@ -235,16 +292,16 @@ pub fn extract_voice_embedding(pcm_16k: &[f32]) -> Option<Vec<f32>> {
     Some(emb)
 }
 
-fn goertzel_power(frame: &[f32], target_hz: f32, sample_rate: f32) -> f32 {
+fn goertzel_power(frame: &[f32], hann: &[f32], target_hz: f32, sample_rate: f32) -> f32 {
     let n = frame.len() as f32;
     let omega = 2.0 * PI * target_hz / sample_rate;
     let coeff = 2.0 * omega.cos();
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
-    for (i, &sample) in frame.iter().enumerate() {
+    for (&sample, &w) in frame.iter().zip(hann) {
         // Hann window reduces spectral leakage across vocal formants
-        let w = 0.5 * (1.0 - (2.0 * PI * i as f32 / (n - 1.0)).cos());
-        let s0 = sample * w + coeff * s1 - s2;
+        let clean = if sample.is_finite() { sample } else { 0.0 };
+        let s0 = clean * w + coeff * s1 - s2;
         s2 = s1;
         s1 = s0;
     }
@@ -310,5 +367,109 @@ mod tests {
         assert_eq!(loaded.owner_label, "Ali");
         SpeakerProfile::delete(&tmp).unwrap();
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn scaled_profile_embedding_is_normalized_before_matching() {
+        // Cosine here is a bare dot product over assumed-unit vectors:
+        // a profile whose embedding is scaled (hand-edited, migrated)
+        // either matches everything (norm > 1) or nothing (norm << 1),
+        // rejecting the owner on every utterance.
+        let mut verifier = SpeakerVerifier::new(true, 0.78, None);
+        let owner = synth_voice(125.0, 520.0, 1450.0, 4096);
+        verifier.enroll_sample("Ali", &owner).unwrap();
+        let mut prof = verifier.profile().unwrap().clone();
+        for v in &mut prof.embedding {
+            *v *= 0.01;
+        }
+        let verifier = SpeakerVerifier::new(true, 0.78, Some(prof));
+        let verdict = verifier.verify(&owner, false);
+        assert!(matches!(verdict, SpeakerVerdict::OwnerMatch { .. }), "{verdict:?}");
+        // A NaN config threshold must not reject everyone either.
+        let verifier = SpeakerVerifier::new(true, f32::NAN, verifier.profile().cloned());
+        let verdict = verifier.verify(&owner, false);
+        assert!(matches!(verdict, SpeakerVerdict::OwnerMatch { .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn lowering_the_threshold_setting_actually_lowers_the_bar() {
+        // Verify used max(config, profile): the threshold frozen into
+        // the profile at enrollment overrode a later, deliberately
+        // lowered sensitivity setting forever, so an owner being
+        // false-rejected could not fix it in settings.
+        let mut verifier = SpeakerVerifier::new(true, 0.95, None);
+        let owner = synth_voice(125.0, 520.0, 1450.0, 4096);
+        verifier.enroll_sample("Ali", &owner).unwrap();
+        let near = synth_voice(165.0, 640.0, 1750.0, 4096);
+        let strict = verifier.verify(&near, false);
+        assert!(
+            matches!(strict, SpeakerVerdict::NonOwner { similarity } if similarity > 0.50),
+            "probe clip must sit between the two thresholds: {strict:?}"
+        );
+        let relaxed = SpeakerVerifier::new(true, 0.50, verifier.profile().cloned());
+        let verdict = relaxed.verify(&near, false);
+        assert!(matches!(verdict, SpeakerVerdict::OwnerMatch { .. }), "{verdict:?}");
+    }
+
+    #[test]
+    fn enrollment_that_cancels_itself_out_never_replaces_the_profile() {
+        // Averaging near-opposite embeddings yields a near-zero mean;
+        // normalizing it produced a profile that matched nobody (or
+        // a noise direction), rejecting the owner on every utterance
+        // for the rest of the session. Incoherent enrollment must
+        // fail and keep the previous profile.
+        let mut verifier = SpeakerVerifier::new(true, 0.78, None);
+        let owner = synth_voice(125.0, 520.0, 1450.0, 4096);
+        verifier.enroll_sample("Ali", &owner).unwrap();
+        let before = verifier.profile().unwrap().embedding.clone();
+        // Seed the accumulator with cancelling unit vectors, then
+        // enroll once more: the mean coherence collapses.
+        let mut a = vec![0.0f32; EMBED_DIM];
+        a[0] = 1.0;
+        let mut b = vec![0.0f32; EMBED_DIM];
+        b[0] = -1.0;
+        verifier.enrollment_accumulator = vec![a.clone(), b.clone(), a, b];
+        assert!(verifier.enroll_sample("Ali", &owner).is_err());
+        assert_eq!(verifier.profile().unwrap().embedding, before);
+        assert!(matches!(
+            verifier.verify(&owner, false),
+            SpeakerVerdict::OwnerMatch { .. }
+        ));
+    }
+
+    #[test]
+    fn corrupt_profile_cannot_reject_every_utterance() {
+        // A hand-edited/corrupt profile with threshold > 1 would make
+        // every final a NonOwner rejection; load must clamp it, and a
+        // zero embedding is not a profile at all.
+        let tmp = std::env::temp_dir().join(format!("buadive-spk-{}.json", buadive_core::Uuid::new_v4()));
+        let mut emb = vec![0.0f32; EMBED_DIM];
+        emb[0] = 1.0;
+        std::fs::write(
+            &tmp,
+            serde_json::json!({
+                "owner_label": "Ali",
+                "embedding": emb,
+                "samples_enrolled": 1,
+                "threshold": 2.0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = SpeakerProfile::load(&tmp).expect("profile loads");
+        assert!(loaded.threshold <= 0.95, "threshold {}", loaded.threshold);
+        std::fs::write(
+            &tmp,
+            serde_json::json!({
+                "owner_label": "Ali",
+                "embedding": vec![0.0f32; EMBED_DIM],
+                "samples_enrolled": 1,
+                "threshold": 0.78,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(SpeakerProfile::load(&tmp).is_none());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

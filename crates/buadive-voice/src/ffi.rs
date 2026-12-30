@@ -169,6 +169,7 @@ enum SttModelFamily {
     GigaAm,
     Qwen3Asr,
     WhisperUrdu,
+    WhisperHindi,
     Generic,
 }
 
@@ -190,7 +191,7 @@ impl SttModelFamily {
             // Wait 500 ms before the first Cohere 2 partial so clicks/breaths never trigger junk.
             Self::CohereTranscribe2 | Self::ParakeetUltra => 8_000,
             // Below about a second Qwen3 turns Indonesian speech into unrelated words.
-            Self::Qwen3Asr | Self::WhisperUrdu => 16_000,
+            Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperHindi => 16_000,
             _ => 0,
         }
     }
@@ -198,19 +199,26 @@ impl SttModelFamily {
     /// Has no usable streaming mode here, so partials come from repeated `transcribe_run()` calls.
     fn is_windowed(self) -> bool {
         matches!(self, Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra
-            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu)
+            | Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperHindi)
     }
 
     /// Moonshine is English-only and GigaAM detects its two languages itself. Both reject a language tag.
     /// Cohere 2 detects its 14 languages when there is none, and Parakeet Ultra always detects its 25.
-    /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian.
-    fn language(self, cohere_vietnamese: bool) -> Option<&'static CStr> {
+    /// Qwen3 accepts one, but with "id" it translates some English speech into Indonesian, so a
+    /// tag is pinned only when the user asked for that language: Hindi speech pins "hi" on
+    /// Qwen3 (and on a generic Whisper), a Hindi Whisper model always pins "hi", and the Urdu
+    /// Whisper model keeps "ur" — pinning "hi" there would break the model it was built for.
+    fn language(self, cohere_vietnamese: bool, hindi: bool) -> Option<&'static CStr> {
         match self {
             Self::WhisperUrdu => Some(c"ur"),
+            Self::WhisperHindi => Some(c"hi"),
             Self::CohereTranscribe2 if cohere_vietnamese => Some(c"vi"),
+            Self::Qwen3Asr if hindi => Some(c"hi"),
             Self::CohereTranscribe2 | Self::MoonshineStreaming | Self::ParakeetUltra | Self::GigaAm
             | Self::Qwen3Asr => None,
-            Self::ParakeetNemotron | Self::Generic => Some(c"en"),
+            Self::ParakeetNemotron => Some(c"en"),
+            Self::Generic if hindi => Some(c"hi"),
+            Self::Generic => Some(c"en"),
         }
     }
 
@@ -237,15 +245,17 @@ impl SttModelFamily {
         }
     }
 
-    fn uses_cohere_tail(self) -> bool {
-        cfg!(target_os = "linux") && self == Self::CohereTranscribe2
+    /// Cohere spaces decodes by measured cost on every platform (first
+    /// proven on Linux; Windows already does this for every family).
+    fn uses_measured_cadence(self) -> bool {
+        self == Self::CohereTranscribe2
     }
 
     /// Wait for at least 1.5x as much new audio as the previous decode took,
     /// so synchronous partials don't build up a backlog on slower CPUs.
-    /// Applies to Parakeet Ultra/Qwen3/Whisper everywhere, Cohere on Linux,
-    /// and every windowed family on Windows (measured-cost cadence, like
-    /// Linux Cohere, instead of the old fixed Windows interval).
+    /// Applies to Parakeet Ultra/Qwen3/Whisper and Cohere everywhere, and
+    /// every windowed family on Windows (measured-cost cadence instead of
+    /// the old fixed Windows interval).
     fn decode_cadence_on(self, window_len: usize, last_decode: Duration, windows: bool) -> usize {
         let base = if window_len <= 48_000 {
             6_720 // 420ms @ 16kHz
@@ -255,8 +265,8 @@ impl SttModelFamily {
             16_000 // 1000ms @ 16kHz
         };
         if windows
-            || matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu)
-            || self.uses_cohere_tail()
+            || matches!(self, Self::ParakeetUltra | Self::Qwen3Asr | Self::WhisperUrdu | Self::WhisperHindi)
+            || self.uses_measured_cadence()
         {
             base.max((last_decode.as_secs_f64() * 1.5 * 16_000.0) as usize)
         } else {
@@ -294,6 +304,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("gigaam") {
         let label = if lower.contains("v4") { "GigaAM v4" } else { "GigaAM" };
         (SttModelFamily::GigaAm, label.to_string())
+    } else if lower.contains("whisper") && lower.contains("hindi") {
+        (SttModelFamily::WhisperHindi, "Whisper (Hindi)".to_string())
     } else if lower == "whisper-small-q5_k_m" {
         (SttModelFamily::WhisperUrdu, "Whisper Small (Urdu, Pakistan)".to_string())
     } else if lower.contains("qwen3-asr") {
@@ -332,16 +344,35 @@ struct MoonshineWindowedStream {
     preroll_pcm: Vec<f32>,
     voiced_samples: usize,
     quiet_samples: usize,
-    #[cfg(target_os = "linux")]
     last_voiced_end: usize,
+    /// End of the last frame with audible energy, voiced or not. A soft
+    /// word tail the VAD called non-voiced is still speech the decoder
+    /// must see; quiet-tail trimming / decoded-tail shortcuts keyed
+    /// only on VAD-voiced frames cut it.
+    last_audible_end: usize,
     last_decoded_len: usize,
     last_decode: Duration,
+    /// Last partial/commit decode failed; the final must retry even
+    /// when no new audio arrived after the failure point.
+    decode_failed: bool,
+    /// Window length at the last failed clause-commit decode. The audio
+    /// is kept for a retry (never silently dropped), spaced by the
+    /// decode cadence so a failing decoder is not hammered per frame.
+    commit_failed_len: Option<usize>,
+    /// Trailing word held back by a hard-cap commit: the cap can land
+    /// mid-word, so the last decoded token may be a fragment. It stays
+    /// visible in `combined_text` until the overlap re-decode replaces
+    /// it with the whole word, and survives a silent final.
+    held_tail: String,
+    /// The window was seeded with overlap audio from a hard-cap commit,
+    /// so its decode repeats the last committed word(s); merges dedupe
+    /// the suffix/prefix overlap instead of doubling them.
+    overlap_pending: bool,
 }
 
 impl MoonshineWindowedStream {
     // Let Cohere decode the last word during the existing VAD wait. Keep all
     // samples until the utterance ends in case the speaker continues.
-    #[cfg(target_os = "linux")]
     const COHERE_TAIL: usize = 5_120; // 320 ms at 16 kHz
 
     fn reset(&mut self) {
@@ -359,23 +390,106 @@ impl MoonshineWindowedStream {
         // Measured decode cost is per-window: a slow decode of a long window
         // must not inflate the cadence of the next utterance's onset.
         self.last_decode = Duration::ZERO;
-        #[cfg(target_os = "linux")]
-        {
-            self.last_voiced_end = 0;
+        self.last_voiced_end = 0;
+        self.last_audible_end = 0;
+        self.decode_failed = false;
+        self.commit_failed_len = None;
+        self.held_tail.clear();
+        self.overlap_pending = false;
+    }
+
+    /// Overlap retained across a hard-cap commit: 1 s covers a whole
+    /// Hindi/English word plus the previous word's tail for context, so
+    /// the word the cap cut is re-decoded whole in the next window.
+    const HARD_COMMIT_OVERLAP: usize = 16_000;
+
+    /// Seal a decoded clause. A breath-pause commit sits on a word
+    /// boundary and clears the window. A hard-cap commit (nonstop
+    /// speech, no pause) must not: the cap can split a word, and
+    /// clearing the window would feed the next window a word fragment
+    /// with no onset. Instead the trailing decoded word is held back
+    /// (it may be that fragment), the last second of audio seeds the
+    /// next window, and the overlap decode replaces the held word —
+    /// deduped against the committed suffix it repeats.
+    fn commit_decoded(&mut self, decoded: String, hard_cap: bool) {
+        // An empty clause decode (transient model hiccup on the grown
+        // window) must not erase the partial already known: seal that
+        // instead of clearing the window around nothing.
+        let decoded = if decoded.trim().is_empty() && !self.active_text.trim().is_empty() {
+            self.active_text.clone()
+        } else {
+            decoded
+        };
+        if !hard_cap {
+            if !decoded.trim().is_empty() {
+                self.committed = if self.overlap_pending {
+                    join_overlap(&self.committed, &decoded)
+                } else {
+                    join_clauses(&self.committed, &decoded)
+                };
+            }
+            self.clear_window();
+            return;
         }
+        let overlap_start = self.window_pcm.len().saturating_sub(Self::HARD_COMMIT_OVERLAP);
+        let overlap: Vec<f32> = self.window_pcm[overlap_start..].to_vec();
+        // Truthful offsets into the overlap: speech may have ended
+        // before the cap (breathy tail), and seeding silence as a full
+        // second of voiced speech would decode it at once and claim a
+        // decoded tail that never happened.
+        let voiced_end = self.last_voiced_end.saturating_sub(overlap_start);
+        let audible_end = self.last_audible_end.saturating_sub(overlap_start);
+        let voiced_samples = self.voiced_samples.min(voiced_end);
+        let (sealed, held) = split_held_tail(&decoded);
+        if !sealed.is_empty() {
+            self.committed = if self.overlap_pending {
+                join_overlap(&self.committed, sealed)
+            } else {
+                join_clauses(&self.committed, sealed)
+            };
+        }
+        self.clear_window();
+        // Seed the next window with the overlap and its truthful
+        // voiced/audible offsets (above): when speech really is
+        // nonstop the overlap counts as voiced and the first decode
+        // is due on the next frame, replacing the held fragment with
+        // the whole word at no added latency.
+        self.voiced_samples = voiced_samples;
+        self.last_voiced_end = voiced_end;
+        self.last_audible_end = audible_end;
+        // Trailing quiet inside the overlap, same invariant
+        // append_frame maintains (quiet == len - last_voiced_end):
+        // seeding 0 made speech_len decode the whole silent overlap
+        // tail the quiet trim exists to exclude.
+        self.quiet_samples = overlap.len() - voiced_end;
+        self.window_pcm = overlap;
+        self.held_tail = held.to_string();
+        self.overlap_pending = true;
     }
 
     fn append_frame(&mut self, samples: &[f32], voiced: bool) {
         self.window_pcm.extend_from_slice(samples);
+        if !samples.is_empty() {
+            let energy = samples
+                .iter()
+                .map(|s| if s.is_finite() { s * s } else { 0.0 })
+                .sum::<f32>()
+                / samples.len() as f32;
+            if energy.sqrt() >= 0.002 {
+                self.last_audible_end = self.window_pcm.len();
+            }
+        }
         if voiced {
             self.voiced_samples += samples.len();
             // Even soft voiced audio invalidates an earlier tail decode. The
             // RMS-based breath detector alone cannot establish that here.
-            #[cfg(target_os = "linux")]
-            { self.last_voiced_end = self.window_pcm.len(); }
+            self.last_voiced_end = self.window_pcm.len();
         }
-        let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
-        if !voiced || energy.sqrt() < 0.0020 {
+        // Only frames the VAD called non-voiced count as quiet. Counting
+        // soft-but-voiced frames (the old RMS<0.002 clause) let a quiet
+        // speaker accumulate a fake "pause" mid-sentence: clause commits
+        // fired inside soft speech and Parakeet Ultra's tail trim cut it.
+        if !voiced {
             self.quiet_samples += samples.len();
         } else {
             self.quiet_samples = 0;
@@ -384,39 +498,113 @@ impl MoonshineWindowedStream {
 
     /// Samples worth decoding: everything except silence at the end that only confuses the model.
     fn speech_len(&self, family: SttModelFamily) -> usize {
-        self.window_pcm.len() - self.quiet_samples.saturating_sub(family.max_quiet_tail()).min(self.window_pcm.len())
+        let trimmed = self.window_pcm.len()
+            - self
+                .quiet_samples
+                .saturating_sub(family.max_quiet_tail())
+                .min(self.window_pcm.len());
+        // Never trim into audible audio, even if the VAD called the
+        // soft tail non-voiced.
+        let audible = self
+            .last_audible_end
+            .saturating_add(family.max_quiet_tail())
+            .min(self.window_pcm.len());
+        trimmed.max(audible)
     }
 
-    #[cfg(not(target_os = "linux"))]
-    fn has_decoded_tail(&self, _: SttModelFamily) -> bool {
-        false
-    }
-
-    #[cfg(target_os = "linux")]
-    fn has_decoded_tail(&self, family: SttModelFamily) -> bool {
-        family == SttModelFamily::CohereTranscribe2
+    fn has_decoded_tail(&self) -> bool {
+        // Any family whose decode already covered the speech tail plus
+        // 320 ms of pause has decoded everything finalize would.
+        !self.decode_failed
             && self.last_decoded_len >= self.last_voiced_end + Self::COHERE_TAIL
+            && self.last_decoded_len >= self.last_audible_end + Self::COHERE_TAIL
             && !self.active_text.is_empty()
+    }
+
+    /// Whether finalize must run a decode: new audio since the last
+    /// decode, a retained failed clause, or a failed partial decode
+    /// whose cadence marker would otherwise suppress the retry.
+    fn needs_final_decode(&self) -> bool {
+        self.voiced_samples >= 1_600
+            && (self.window_pcm.len() > self.last_decoded_len
+                || self.commit_failed_len.is_some()
+                || self.decode_failed)
+            && !self.has_decoded_tail()
     }
 
     fn partial_due(&self, family: SttModelFamily) -> bool {
         self.partial_due_on(family, cfg!(windows))
     }
 
+    /// Fast stop-word decode: a short segment whose speech has clearly
+    /// ended must not wait for the full VAD silence endpoint just
+    /// because it never reached the 1 s first-decode gate ("ruko" is
+    /// ~300-500 ms voiced; the gate exists because Qwen3/Whisper
+    /// hallucinate on a *partial* word still being spoken). Once
+    /// 240 ms of consecutive non-voiced frames AND 160 ms with no
+    /// audible energy have passed, the whole word is in the window --
+    /// this decodes exactly the audio `finalize` would decode at the
+    /// endpoint, only ~one silence-limit sooner, so it adds no new
+    /// hallucination surface. It is a partial decode only: the window
+    /// is retained, nothing is committed/sealed (pause-commit needs
+    /// >=3.2 s), speech that resumes ("ruko chrome kholo") keeps
+    /// accumulating and re-decodes on cadence, and finalize still
+    /// re-decodes the grown window, so a wrong early hypothesis can
+    /// never cut or replace normal speech. Bounds: 240-800 ms voiced
+    /// (below 240 ms a breath/click could decode as a word; above
+    /// 800 ms the ordinary 1 s gate is imminent anyway), first decode
+    /// of the window only, never on an overlap-seeded window.
+    fn fast_stop_decode_due(&self, family: SttModelFamily) -> bool {
+        matches!(family, SttModelFamily::Qwen3Asr | SttModelFamily::WhisperHindi)
+            && self.last_decoded_len == 0
+            && !self.overlap_pending
+            && (3_840..=12_800).contains(&self.voiced_samples)
+            && self.quiet_samples >= 3_840
+            && self.window_pcm.len().saturating_sub(self.last_audible_end) >= 2_560
+    }
+
     fn partial_due_on(&self, family: SttModelFamily, windows: bool) -> bool {
-        let len = self.window_pcm.len();
-        // 5_120 voiced samples = 320 ms of actual speech: the first-decode
-        // onset gate on Windows (and the junk/breath gate everywhere else).
-        if self.voiced_samples < 5_120 || len < family.first_decode_len_on(windows) {
-            return false;
+        if self.fast_stop_decode_due(family) {
+            return true;
         }
-        #[cfg(target_os = "linux")]
-        if family == SttModelFamily::CohereTranscribe2 {
-            let tail_end = self.last_voiced_end + Self::COHERE_TAIL;
-            if len >= tail_end {
-                // Try once per pause. An empty result still gets a full decode at finalize.
-                return self.last_decoded_len < tail_end;
+        let len = self.window_pcm.len();
+        // The first decode is gated on TRUE voiced samples only: onset
+        // pre-roll (silence replayed so the first consonant is not clipped)
+        // sits in the window but must never count toward the gate, or a
+        // breath plus 160 ms of pre-roll decodes as if it were 320 ms of
+        // speech. 5_120 voiced samples = 320 ms of actual speech is the
+        // floor everywhere; hallucination-prone families need more voiced.
+        // Tail decode: once 320 ms of pause follows the last voiced
+        // frame, decode the whole tail during the pause (once per
+        // pause) so a complete command can endpoint at the short pause
+        // and finalize can skip re-decoding. Cohere/Parakeet/Moonshine
+        // are trusted at their first-decode gate; the hallucination-
+        // prone families additionally need the audible tail ended
+        // (160 ms inaudible, like the fast stop decode), which also
+        // lets a short ended segment decode below the first gate.
+        let tail_end = self.last_voiced_end + Self::COHERE_TAIL;
+        if self.last_voiced_end > 0 && len >= tail_end && self.last_decoded_len < tail_end {
+            let trusted = matches!(
+                family,
+                SttModelFamily::CohereTranscribe2
+                    | SttModelFamily::ParakeetUltra
+                    | SttModelFamily::MoonshineStreaming
+            );
+            // The below-gate branch is only for the fast-stop families:
+            // GigaAM/Whisper-Urdu guess words on 240 ms segments (their
+            // first-decode gates exist for exactly that), so an ended
+            // short segment must not tail-decode for them either.
+            if (trusted
+                && self.voiced_samples >= family.first_decode_len_on(windows).max(5_120))
+                || (matches!(family, SttModelFamily::Qwen3Asr | SttModelFamily::WhisperHindi)
+                    && self.voiced_samples >= 3_840
+                    && len.saturating_sub(self.last_audible_end) >= 2_560)
+            {
+                return true;
             }
+        }
+        if self.voiced_samples < family.first_decode_len_on(windows).max(5_120) {
+            return false;
         }
         // First decode of a window is due as soon as the onset gate passes;
         // the cadence interval only spaces subsequent decodes. Without this
@@ -429,8 +617,26 @@ impl MoonshineWindowedStream {
             >= family.decode_cadence_on(len, self.last_decode, windows)
     }
 
+    /// A decode (partial, clause or final) that returns nothing keeps
+    /// the known text: empty is a model hiccup on the grown window,
+    /// not evidence the user said nothing.
+    fn apply_decoded_text(&mut self, decoded: String) {
+        if !decoded.trim().is_empty() || self.active_text.trim().is_empty() {
+            self.active_text = decoded;
+        }
+    }
+
     fn combined_text(&self) -> String {
-        join_clauses(&self.committed, &self.active_text)
+        if self.active_text.trim().is_empty() {
+            // Before the overlap re-decode (or if it heard nothing), the
+            // held word keeps the transcript whole instead of shrinking.
+            return join_clauses(&self.committed, &self.held_tail);
+        }
+        if self.overlap_pending {
+            join_overlap(&self.committed, &self.active_text)
+        } else {
+            join_clauses(&self.committed, &self.active_text)
+        }
     }
 
     fn push_preroll(&mut self, samples: &[f32]) {
@@ -441,6 +647,74 @@ impl MoonshineWindowedStream {
             self.preroll_pcm.drain(..excess);
         }
     }
+}
+
+/// Split decoded text into the part safe to seal at a hard cap and the
+/// trailing word to hold back. The last token may be a fragment of a
+/// word the cap split ("yout", "खो"); holding exactly that token lets
+/// the overlap decode re-hear it whole. A single-token decode is held
+/// entire rather than sealed as a fragment.
+pub(crate) fn split_held_tail(decoded: &str) -> (&str, &str) {
+    let text = decoded.trim();
+    match text.rfind(char::is_whitespace) {
+        Some(pos) => (text[..pos].trim_end(), text[pos..].trim_start()),
+        None => ("", text),
+    }
+}
+
+/// Token identity for overlap dedupe: case- and punctuation-insensitive,
+/// Devanagari kept whole (vowel signs are not alphanumeric).
+/// Allocation-free: combined_text() runs on every audio frame while an
+/// overlap is pending, so this must not build Strings per comparison.
+pub(crate) fn overlap_token_eq(a: &str, b: &str) -> bool {
+    fn kept(c: char) -> bool {
+        c.is_alphanumeric()
+            || (matches!(c, '\u{0900}'..='\u{097F}') && !matches!(c, '\u{0964}' | '\u{0965}'))
+    }
+    // Punctuation-only tokens keep no characters: without this they
+    // all reduce to "" and compare equal to each other, so a
+    // continuation starting "..." deduped against a sealed "!" --
+    // eating a token the overlap never repeated.
+    if !a.chars().any(kept) || !b.chars().any(kept) {
+        return a == b;
+    }
+    a.chars()
+        .filter(|c| kept(*c))
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().filter(|c| kept(*c)).flat_map(char::to_lowercase))
+}
+
+/// Join an overlap decode onto committed text, dropping the words it
+/// repeats from the committed suffix (the seeded second re-hears the
+/// previous word). Only a true suffix/prefix match is dropped, at most
+/// four words — the overlap cannot repeat more than that. Only the
+/// last four committed words are examined, however long the clause.
+pub(crate) fn join_overlap(left: &str, right: &str) -> String {
+    let mut suffix: Vec<&str> = left.split_whitespace().rev().take(4).collect();
+    suffix.reverse();
+    let prefix: Vec<&str> = right.split_whitespace().take(4).collect();
+    if suffix.is_empty() || prefix.is_empty() {
+        return join_clauses(left, right);
+    }
+    let max = suffix.len().min(prefix.len());
+    let overlap = (1..=max)
+        .rev()
+        .find(|&k| {
+            suffix[suffix.len() - k..]
+                .iter()
+                .zip(&prefix[..k])
+                .all(|(a, b)| overlap_token_eq(a, b))
+        })
+        .unwrap_or(0);
+    if overlap == 0 {
+        return join_clauses(left, right);
+    }
+    let rest = right
+        .split_whitespace()
+        .skip(overlap)
+        .collect::<Vec<_>>()
+        .join(" ");
+    join_clauses(left, &rest)
 }
 
 fn join_clauses(left: &str, right: &str) -> String {
@@ -463,6 +737,7 @@ pub struct TranscribeEngine {
     model_family: SttModelFamily,
     cohere_vietnamese: bool,
     romanian_speech: bool,
+    hindi_speech: bool,
     model_label: String,
     fn_status_string: FnStatusString,
     fn_run_params_init: FnRunParamsInit,
@@ -481,10 +756,29 @@ pub struct TranscribeEngine {
     fn_stream_reset: FnStreamReset,
     stream_active: bool,
     moonshine_window: MoonshineWindowedStream,
+    /// Bumped only when a decode actually ran and produced text (windowed
+    /// partial/commit/final) or the native stream reported a new result
+    /// revision. Capture uses it to tell a genuine second decoder
+    /// hypothesis that agrees with the first (release the trailing
+    /// token / correction hold / local head) from the same cached text
+    /// returned between decodes, which is no evidence at all.
+    decode_revision: u64,
+    last_native_revision: i32,
 }
 
 // TranscribeEngine owns its session pointer exclusively and is accessed from a single voice worker thread.
 unsafe impl Send for TranscribeEngine {}
+
+/// Backends to try at model open, in order. Vulkan is an accelerator
+/// request, not a requirement: failure falls back to CPU so a missing
+/// GPU/driver degrades STT speed, never STT existence.
+fn backend_attempts(use_vulkan: bool) -> &'static [c_int] {
+    if use_vulkan {
+        &[TRANSCRIBE_BACKEND_VULKAN, TRANSCRIBE_BACKEND_CPU]
+    } else {
+        &[TRANSCRIBE_BACKEND_CPU]
+    }
+}
 
 impl TranscribeEngine {
     pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
@@ -496,7 +790,17 @@ impl TranscribeEngine {
         )?;
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
         engine.romanian_speech = cfg.romanian_speech;
+        engine.set_hindi_speech(cfg.hindi_speech);
         Ok(engine)
+    }
+
+    /// Pin the source language to Hindi where the model supports a tag
+    /// (Qwen3-ASR, generic Whisper). A Hindi Whisper model pins "hi" from its
+    /// file name alone; the Urdu Whisper model keeps "ur" either way.
+    /// Driven by the `hindi_speech` voice setting (on by default) through
+    /// `load_for_voice`.
+    pub fn set_hindi_speech(&mut self, hindi: bool) {
+        self.hindi_speech = hindi;
     }
 
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
@@ -579,28 +883,43 @@ impl TranscribeEngine {
                 CStr::from_ptr(ver_ptr).to_string_lossy().to_string()
             };
 
-            let mut load_params = std::mem::zeroed::<TranscribeModelLoadParams>();
-            fn_load_init(&mut load_params);
-            load_params.backend = if use_vulkan {
-                TRANSCRIBE_BACKEND_VULKAN
-            } else {
-                TRANSCRIBE_BACKEND_CPU
-            };
-
             let mut sess_params = std::mem::zeroed::<TranscribeSessionParams>();
             fn_sess_init(&mut sess_params);
             sess_params.n_threads = n_threads.clamp(1, 16);
 
             let model_c = CString::new(model_path.to_string_lossy().as_ref())?;
             let mut session: *mut c_void = std::ptr::null_mut();
-            let rc = fn_open(model_c.as_ptr(), &load_params, &sess_params, &mut session);
-            if rc != TRANSCRIBE_OK || session.is_null() {
-                let err = status_to_str(fn_status_string, rc);
+            let mut last_rc = TRANSCRIBE_OK;
+            for &backend in backend_attempts(use_vulkan) {
+                let mut load_params = std::mem::zeroed::<TranscribeModelLoadParams>();
+                fn_load_init(&mut load_params);
+                load_params.backend = backend;
+                let rc = fn_open(model_c.as_ptr(), &load_params, &sess_params, &mut session);
+                if rc == TRANSCRIBE_OK && !session.is_null() {
+                    last_rc = rc;
+                    break;
+                }
+                last_rc = rc;
+                // A failed open may still hand back a session: close
+                // it before retrying/returning instead of leaking it.
+                if !session.is_null() {
+                    fn_close(session);
+                    session = std::ptr::null_mut();
+                }
+                if backend == TRANSCRIBE_BACKEND_VULKAN {
+                    tracing::warn!(
+                        "transcribe_open on Vulkan failed ({}); retrying on CPU",
+                        status_to_str(fn_status_string, rc)
+                    );
+                }
+            }
+            if session.is_null() {
+                let err = status_to_str(fn_status_string, last_rc);
                 return Err(anyhow!(
                     "transcribe_open failed for {}: {} (code {})",
                     model_path.display(),
                     err,
-                    rc
+                    last_rc
                 ));
             }
 
@@ -613,6 +932,7 @@ impl TranscribeEngine {
                 model_family,
                 cohere_vietnamese: false,
                 romanian_speech: false,
+                hindi_speech: false,
                 model_label,
                 fn_status_string,
                 fn_run_params_init,
@@ -631,8 +951,14 @@ impl TranscribeEngine {
                 fn_stream_reset,
                 stream_active: false,
                 moonshine_window: MoonshineWindowedStream::default(),
+                decode_revision: 0,
+                last_native_revision: i32::MIN,
             })
         }
+    }
+
+    pub(crate) fn decode_revision(&self) -> u64 {
+        self.decode_revision
     }
 
     pub fn version(&self) -> &str {
@@ -647,7 +973,8 @@ impl TranscribeEngine {
     /// Indonesian or Romanian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
         !matches!(self.model_family,
-            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
+            SttModelFamily::ParakeetUltra | SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu
+            | SttModelFamily::WhisperHindi)
     }
 
     fn uses_windowed_run(&self) -> bool {
@@ -669,7 +996,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
+            if let Some(language) = self.model_family.language(self.cohere_vietnamese, self.hindi_speech) {
                 run_params.language = language.as_ptr();
             }
             let rc = fn_run(
@@ -708,7 +1035,7 @@ impl TranscribeEngine {
         unsafe {
             let mut run_params = std::mem::zeroed::<TranscribeRunParams>();
             (self.fn_run_params_init)(&mut run_params);
-            if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
+            if let Some(language) = self.model_family.language(self.cohere_vietnamese, self.hindi_speech) {
                 run_params.language = language.as_ptr();
             }
 
@@ -739,6 +1066,7 @@ impl TranscribeEngine {
                 | SttModelFamily::GigaAm
                 | SttModelFamily::Qwen3Asr
                 | SttModelFamily::WhisperUrdu
+                | SttModelFamily::WhisperHindi
                 | SttModelFamily::Generic => {}
             }
 
@@ -760,6 +1088,7 @@ impl TranscribeEngine {
                 ));
             }
             self.stream_active = true;
+            self.last_native_revision = i32::MIN;
             Ok(())
         }
     }
@@ -800,57 +1129,37 @@ impl TranscribeEngine {
             }
 
             self.moonshine_window.append_frame(samples_16k, voiced);
-
-            let cur_len = self.moonshine_window.window_pcm.len();
-            let voiced_len = self.moonshine_window.voiced_samples;
-            let quiet_len = self.moonshine_window.quiet_samples;
-            #[cfg(target_os = "linux")]
-            let quiet_len = if self.model_family == SttModelFamily::CohereTranscribe2 {
-                // A quiet correction after a pause is still part of the window.
-                cur_len - self.moonshine_window.last_voiced_end
-            } else {
-                quiet_len
-            };
-
-            // Commit cleanly on natural breath pauses:
-            // - >=224ms dip after >=3.2s of audio, OR
-            // - >=128ms dip once window >=6.0s (eagerly seeks the nearest word boundary), OR
-            // - hard cap at 12.0s (8.0s for Qwen3) if speaking nonstop without any pause.
-            let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
-                || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
-            let hard_commit = cur_len >= self.model_family.max_window_len();
-            // Padding alone can push a completed phrase past the clause threshold.
-            // Keep the entire window available for a correction without re-decoding it.
-            let cached_tail = self.moonshine_window.has_decoded_tail(self.model_family);
-            if !hard_commit && cached_tail {
-                return Ok(self.moonshine_window.combined_text());
-            }
-            if pause_commit || hard_commit {
-                let decoded = if cached_tail {
-                    std::mem::take(&mut self.moonshine_window.active_text)
-                } else {
-                    let len = self.moonshine_window.speech_len(self.model_family);
-                    let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                    self.run_oneshot(&pcm[..len])?
-                };
-                if !decoded.is_empty() {
-                    self.moonshine_window.committed =
-                        join_clauses(&self.moonshine_window.committed, &decoded);
-                }
-                self.moonshine_window.clear_window();
-                return Ok(self.moonshine_window.committed.clone());
-            }
-
-            if self.moonshine_window.partial_due(self.model_family) {
-                let pcm = self.moonshine_window.window_pcm[..self.moonshine_window.speech_len(self.model_family)].to_vec();
-                let started = Instant::now();
-                let decoded = self.run_oneshot(&pcm)?;
-                self.moonshine_window.last_decode = started.elapsed();
-                self.moonshine_window.active_text = decoded;
-                self.moonshine_window.last_decoded_len = cur_len;
-            }
-            return Ok(self.moonshine_window.combined_text());
+            return self.windowed_after_append();
         }
+        self.stream_feed(samples_16k)
+    }
+
+    /// Replay the ring-buffer frames from before VAD onset, each with its own
+    /// voiced flag. Feeding the whole lead as one voiced blob (the old path)
+    /// counted up to ~448 ms of pre-onset silence as speech, so the first
+    /// decode fired on a breath. Here pre-roll lands in the window for
+    /// context but only truly voiced frames count toward the decode gate.
+    pub fn feed_onset_replay(&mut self, frames: &[(bool, Vec<f32>)]) -> Result<String> {
+        if !self.stream_active {
+            self.begin_stream()?;
+        }
+        if !self.uses_windowed_run() {
+            let pcm: Vec<f32> = frames.iter().flat_map(|(_, f)| f.iter().copied()).collect();
+            return self.stream_feed(&pcm);
+        }
+        if self.moonshine_window.window_pcm.is_empty()
+            && !self.moonshine_window.preroll_pcm.is_empty()
+        {
+            let pre = std::mem::take(&mut self.moonshine_window.preroll_pcm);
+            self.moonshine_window.window_pcm.extend_from_slice(&pre);
+        }
+        for (voiced, frame) in frames {
+            self.moonshine_window.append_frame(frame, *voiced);
+        }
+        self.windowed_after_append()
+    }
+
+    fn stream_feed(&mut self, samples_16k: &[f32]) -> Result<String> {
         unsafe {
             let mut update = std::mem::zeroed::<TranscribeStreamUpdate>();
             (self.fn_stream_update_init)(&mut update);
@@ -861,23 +1170,131 @@ impl TranscribeEngine {
                 &mut update,
             );
             if rc != TRANSCRIBE_OK {
+                // Degrade, never kill the session: reset the native stream
+                // (begin on a half-dead stream can fail or append to the
+                // old utterance) so the next feed re-begins cleanly.
+                (self.fn_stream_reset)(self.session);
+                self.stream_active = false;
+                self.last_native_revision = i32::MIN;
                 return Err(anyhow!(
                     "transcribe_stream_feed failed: {}",
                     status_to_str(self.fn_status_string, rc)
                 ));
             }
+            if update.result_changed && update.revision != self.last_native_revision {
+                self.last_native_revision = update.revision;
+                self.decode_revision += 1;
+            }
             self.current_text()
         }
     }
 
+    /// Commit/partial policy after audio landed in the window. A decode error
+    /// logs and degrades — the last good text stands, the cadence spaces the
+    /// retry — it never propagates and kills the listening session.
+    fn windowed_after_append(&mut self) -> Result<String> {
+        let cur_len = self.moonshine_window.window_pcm.len();
+        let voiced_len = self.moonshine_window.voiced_samples;
+        let quiet_len = if self.model_family == SttModelFamily::CohereTranscribe2 {
+            // A quiet correction after a pause is still part of the window.
+            cur_len - self.moonshine_window.last_voiced_end
+        } else {
+            self.moonshine_window.quiet_samples
+        };
+
+        // Commit cleanly on natural breath pauses:
+        // - >=224ms dip after >=3.2s of audio, OR
+        // - >=128ms dip once window >=6.0s (eagerly seeks the nearest word boundary), OR
+        // - hard cap at 12.0s (8.0s for Qwen3) if speaking nonstop without any pause.
+        let pause_commit = (cur_len >= 51_200 && voiced_len >= 16_000 && quiet_len >= 3_584)
+            || (cur_len >= 96_000 && voiced_len >= 32_000 && quiet_len >= 2_048);
+        let hard_commit = cur_len >= self.model_family.max_window_len();
+        // Padding alone can push a completed phrase past the clause threshold.
+        // Keep the entire window available for a correction without re-decoding it.
+        let cached_tail = self.moonshine_window.has_decoded_tail();
+        if !hard_commit && cached_tail {
+            return Ok(self.moonshine_window.combined_text());
+        }
+        // A failed commit decode keeps its audio for a cadence-spaced
+        // retry instead of committing the stale partial and dropping the
+        // clause. The hard cap still forces a commit once the window has
+        // grown a full cadence past the failure, so it cannot grow forever.
+        let commit_retry_due = self
+            .moonshine_window
+            .commit_failed_len
+            .is_none_or(|failed| {
+                cur_len >= failed + self.model_family.decode_cadence_on(cur_len, self.moonshine_window.last_decode, cfg!(windows))
+            });
+        if (pause_commit || hard_commit) && commit_retry_due {
+            let decoded = if cached_tail {
+                std::mem::take(&mut self.moonshine_window.active_text)
+            } else {
+                let len = self.moonshine_window.speech_len(self.model_family);
+                let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
+                let started = Instant::now();
+                match self.run_oneshot(&pcm[..len]) {
+                    Ok(decoded) => {
+                        self.decode_revision += 1;
+                        decoded
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "STT clause decode failed ({:?}); keeping audio for retry: {e:#}",
+                            self.model_family
+                        );
+                        self.moonshine_window.window_pcm = pcm;
+                        self.moonshine_window.decode_failed = true;
+                        self.moonshine_window.commit_failed_len = Some(cur_len);
+                        self.moonshine_window.last_decode = started.elapsed();
+                        self.moonshine_window.last_decoded_len = cur_len;
+                        return Ok(self.moonshine_window.combined_text());
+                    }
+                }
+            };
+            // A pause commit is a word boundary; a bare hard-cap commit
+            // is not, so it keeps overlap audio and holds the cut word.
+            self.moonshine_window
+                .commit_decoded(decoded, hard_commit && !pause_commit);
+            return Ok(self.moonshine_window.combined_text());
+        }
+
+        if self.moonshine_window.partial_due(self.model_family) {
+            // Take/restore instead of cloning up to 768 KB of window PCM
+            // on every partial decode.
+            let len = self.moonshine_window.speech_len(self.model_family);
+            let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
+            let started = Instant::now();
+            match self.run_oneshot(&pcm[..len]) {
+                Ok(decoded) => {
+                    self.moonshine_window.apply_decoded_text(decoded);
+                    self.moonshine_window.decode_failed = false;
+                    self.decode_revision += 1;
+                }
+                Err(e) => {
+                    self.moonshine_window.decode_failed = true;
+                    tracing::warn!(
+                        "STT partial decode failed ({:?}); keeping last partial: {e:#}",
+                        self.model_family
+                    )
+                }
+            }
+            self.moonshine_window.window_pcm = pcm;
+            // Mark the attempt either way: the measured-cost cadence
+            // spaces the retry instead of hammering a failing decode
+            // on every 32 ms frame.
+            self.moonshine_window.last_decode = started.elapsed();
+            self.moonshine_window.last_decoded_len = cur_len;
+        }
+        Ok(self.moonshine_window.combined_text())
+    }
+
     /// A cadence partial may lag the user's last word. Only a decode that
     /// includes the speech tail is suitable for a shorter endpoint.
-    #[cfg(target_os = "linux")]
+    /// The short-pause endpoint that consults it is shared capture logic.
     pub(crate) fn decoded_through_pause(&self) -> bool {
         let w = &self.moonshine_window;
-        self.model_family == SttModelFamily::CohereTranscribe2
-            && (w.has_decoded_tail(self.model_family)
-                || (w.window_pcm.is_empty() && !w.committed.is_empty()))
+        w.has_decoded_tail()
+            || (w.window_pcm.is_empty() && !w.committed.is_empty())
     }
 
     pub fn finalize(&mut self) -> Result<String> {
@@ -885,15 +1302,24 @@ impl TranscribeEngine {
             return Ok(String::new());
         }
         if self.uses_windowed_run() {
-            let cur_len = self.moonshine_window.window_pcm.len();
-            if self.moonshine_window.voiced_samples >= 3_200
-                && cur_len > self.moonshine_window.last_decoded_len
-                && !self.moonshine_window.has_decoded_tail(self.model_family)
-            {
+            // 100 ms of true voiced audio is enough for a final decode:
+            // the old 200 ms gate silently dropped short stops ("ruko",
+            // a clipped "stop") whose VAD-voiced core is brief, returning
+            // the empty partial instead of decoding them at all. A
+            // retained failed clause / failed partial also decodes here
+            // even though no new audio spaced its retry.
+            if self.moonshine_window.needs_final_decode() {
                 let len = self.moonshine_window.speech_len(self.model_family);
                 let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                if let Ok(decoded) = self.run_oneshot(&pcm[..len]) {
-                    self.moonshine_window.active_text = decoded;
+                match self.run_oneshot(&pcm[..len]) {
+                    Ok(decoded) => {
+                        self.moonshine_window.apply_decoded_text(decoded);
+                        self.decode_revision += 1;
+                    }
+                    Err(e) => tracing::warn!(
+                        "STT final decode failed ({:?}); keeping last partial: {e:#}",
+                        self.model_family
+                    ),
                 }
             }
             let full = self.moonshine_window.combined_text();
@@ -908,6 +1334,7 @@ impl TranscribeEngine {
             let text = self.current_text().unwrap_or_default();
             (self.fn_stream_reset)(self.session);
             self.stream_active = false;
+            self.last_native_revision = i32::MIN;
             Ok(text)
         }
     }
@@ -922,6 +1349,7 @@ impl TranscribeEngine {
                 }
             }
             self.stream_active = false;
+            self.last_native_revision = i32::MIN;
         }
     }
 
@@ -1000,6 +1428,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn punctuation_only_tokens_are_not_overlap_repeats() {
+        // overlap_token_eq compared only kept characters, so two
+        // different punctuation-only tokens both reduced to the
+        // empty string and compared equal: a cap continuation
+        // starting with "..." deduped against a sealed suffix
+        // ending in "!" and ate a token it never repeated.
+        assert!(!overlap_token_eq("...", "!"));
+        assert!(!overlap_token_eq("—", "..."));
+        assert!(overlap_token_eq("...", "..."));
+        assert!(overlap_token_eq("Cats,", "cats"));
+        assert_eq!(join_overlap("search for cats !", "... videos"), "search for cats ! ... videos");
+    }
+
+    #[test]
+    fn vulkan_open_failure_falls_back_to_cpu() {
+        // A Vulkan request on a machine without a usable GPU/driver
+        // must degrade to CPU STT, not no STT at all.
+        assert_eq!(backend_attempts(true), &[TRANSCRIBE_BACKEND_VULKAN, TRANSCRIBE_BACKEND_CPU]);
+        assert_eq!(backend_attempts(false), &[TRANSCRIBE_BACKEND_CPU]);
+    }
+
+    #[test]
     fn model_family_comes_from_the_file_name() {
         for (file, family, label) in [
             ("cohere-transcribe-2.0-nano-Q4_K_M.gguf", SttModelFamily::CohereTranscribe2, "Cohere Transcribe 2 Nano"),
@@ -1018,7 +1468,7 @@ mod tests {
     fn qwen3_detects_the_language_and_decodes_short_windows() {
         let qwen = SttModelFamily::Qwen3Asr;
         assert!(qwen.is_windowed());
-        assert_eq!(qwen.language(false), None, "a fixed language makes it translate");
+        assert_eq!(qwen.language(false, false), None, "a fixed language makes it translate");
         assert_eq!(qwen.first_decode_len_on(cfg!(windows)), 16_000);
         assert_eq!(qwen.max_window_len(), 128_000);
     }
@@ -1037,8 +1487,10 @@ mod tests {
         let path = Path::new("whisper-small-Q5_K_M.gguf");
         let (family, _) = detect_model_family_and_label(path);
         assert!(family.is_windowed());
-        assert_eq!(family.language(false), Some(c"ur"));
-        assert_eq!(family.language(true), Some(c"ur"));
+        assert_eq!(family.language(false, false), Some(c"ur"));
+        assert_eq!(family.language(true, false), Some(c"ur"));
+        // Even a Hindi request never repins the Urdu model.
+        assert_eq!(family.language(false, true), Some(c"ur"));
         assert_eq!(family.first_decode_len_on(cfg!(windows)), 16_000);
     }
 
@@ -1059,12 +1511,12 @@ mod tests {
 
     #[test]
     fn vietnamese_only_changes_cohere_source_language() {
-        assert_eq!(SttModelFamily::CohereTranscribe2.language(true), Some(c"vi"));
+        assert_eq!(SttModelFamily::CohereTranscribe2.language(true, false), Some(c"vi"));
         for family in [
             SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm, SttModelFamily::ParakeetUltra,
             SttModelFamily::Qwen3Asr, SttModelFamily::ParakeetNemotron, SttModelFamily::Generic,
         ] {
-            assert_eq!(family.language(true), family.language(false));
+            assert_eq!(family.language(true, false), family.language(false, false));
         }
     }
 
@@ -1078,13 +1530,13 @@ mod tests {
             (SttModelFamily::ParakeetNemotron, false, Some(c"en")),
             (SttModelFamily::Generic, false, Some(c"en")),
         ] {
-            assert_eq!((family.is_windowed(), family.language(false)), (windowed, language), "{family:?}");
+            assert_eq!((family.is_windowed(), family.language(false, false)), (windowed, language), "{family:?}");
             assert_eq!(family.max_window_len(), 192_000, "{family:?}");
         }
     }
 
     #[test]
-    fn adaptive_cadence_applies_to_qwen3_parakeet_ultra_linux_cohere_and_windows() {
+    fn adaptive_cadence_applies_to_qwen3_parakeet_ultra_cohere_and_windows() {
         let (fast, slow) = (Duration::from_millis(100), Duration::from_secs(1));
         for family in [SttModelFamily::Qwen3Asr, SttModelFamily::CohereTranscribe2, SttModelFamily::MoonshineStreaming] {
             for (window, expected) in [(48_000, 6_720), (80_000, 11_200), (80_001, 16_000)] {
@@ -1093,9 +1545,9 @@ mod tests {
         }
         assert_eq!(SttModelFamily::Qwen3Asr.decode_cadence_on(48_000, slow, cfg!(windows)), 24_000);
         assert_eq!(SttModelFamily::ParakeetUltra.decode_cadence_on(48_000, slow, cfg!(windows)), 24_000);
-        // Cohere scales on Linux and Windows; Moonshine only on Windows.
-        let cohere = if cfg!(any(target_os = "linux", windows)) { 24_000 } else { 6_720 };
-        assert_eq!(SttModelFamily::CohereTranscribe2.decode_cadence_on(48_000, slow, cfg!(windows)), cohere);
+        // Cohere scales everywhere (tail decode is no longer Linux-only);
+        // Moonshine only on Windows.
+        assert_eq!(SttModelFamily::CohereTranscribe2.decode_cadence_on(48_000, slow, cfg!(windows)), 24_000);
         let moonshine = if cfg!(windows) { 24_000 } else { 6_720 };
         assert_eq!(SttModelFamily::MoonshineStreaming.decode_cadence_on(48_000, slow, cfg!(windows)), moonshine);
     }
@@ -1146,7 +1598,6 @@ mod tests {
         assert!(window.partial_due_on(SttModelFamily::CohereTranscribe2, true));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn cohere_decodes_once_during_silence_and_keeps_audio_for_corrections() {
         let family = SttModelFamily::CohereTranscribe2;
@@ -1157,27 +1608,27 @@ mod tests {
         window.last_decode = Duration::from_secs(1);
         window.append_frame(&[0.0; 4_608], false);
         assert!(!window.partial_due(family));
-        assert!(!window.has_decoded_tail(family));
+        assert!(!window.has_decoded_tail());
         window.append_frame(&[0.0; 512], false);
         assert!(window.partial_due(family));
         window.last_decoded_len = window.window_pcm.len();
         window.active_text = "workspace two".into();
         window.append_frame(&[0.0; 4_096], false);
         assert!(window.window_pcm.len() >= 51_200);
-        assert!(window.has_decoded_tail(family));
+        assert!(window.has_decoded_tail());
         assert!(!window.partial_due(family));
-        assert!(!window.has_decoded_tail(SttModelFamily::MoonshineStreaming));
+        // The decoded-tail shortcut is shared by every windowed family.
+        assert!(window.has_decoded_tail());
 
         // Even a very soft voiced correction invalidates the previous result.
         window.append_frame(&[0.0001; 512], true);
-        assert!(!window.has_decoded_tail(family));
+        assert!(!window.has_decoded_tail());
         assert_eq!(window.window_pcm.len(), 53_760);
         window.append_frame(&[0.0; 5_120], false);
         assert!(window.partial_due(family));
-        assert!(!window.has_decoded_tail(family));
+        assert!(!window.has_decoded_tail());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn cohere_never_reuses_an_empty_decode_or_delays_the_next_utterance() {
         let family = SttModelFamily::CohereTranscribe2;
@@ -1187,12 +1638,334 @@ mod tests {
         window.last_decoded_len = window.window_pcm.len();
         window.last_decode = Duration::from_secs(1);
         window.append_frame(&[0.0; 512], false);
-        assert!(!window.has_decoded_tail(family));
+        assert!(!window.has_decoded_tail());
         assert!(!window.partial_due(family));
         window.reset();
         window.append_frame(&[0.1; 8_192], true);
         assert!(window.partial_due(family));
-        assert!(!window.has_decoded_tail(family));
+        assert!(!window.has_decoded_tail());
+    }
+
+    #[test]
+    fn soft_voiced_frames_are_not_quiet() {
+        let mut window = MoonshineWindowedStream::default();
+        // Soft but VAD-voiced speech must not accumulate a fake pause.
+        window.append_frame(&[0.001; 16_000], true);
+        assert_eq!(window.quiet_samples, 0);
+        assert_eq!(window.speech_len(SttModelFamily::ParakeetUltra), 16_000);
+        window.append_frame(&[0.0; 4_096], false);
+        assert_eq!(window.quiet_samples, 4_096);
+        window.append_frame(&[0.001; 512], true);
+        assert_eq!(window.quiet_samples, 0);
+    }
+
+    #[test]
+    fn hindi_pins_hi_only_where_the_model_supports_a_tag() {
+        // Qwen3: no tag by default (it would translate), "hi" when Hindi is asked for.
+        assert_eq!(SttModelFamily::Qwen3Asr.language(false, true), Some(c"hi"));
+        assert_eq!(SttModelFamily::Generic.language(false, true), Some(c"hi"));
+        assert_eq!(SttModelFamily::Generic.language(false, false), Some(c"en"));
+        // Tag-rejecting / self-detecting families stay untagged even for Hindi.
+        for family in [
+            SttModelFamily::MoonshineStreaming, SttModelFamily::GigaAm,
+            SttModelFamily::ParakeetUltra, SttModelFamily::CohereTranscribe2,
+        ] {
+            assert_eq!(family.language(false, true), None, "{family:?}");
+        }
+        // A Hindi Whisper file pins "hi" from its name, like the Urdu one pins "ur".
+        let (family, label) = detect_model_family_and_label(Path::new("whisper-small-hindi-Q5_K_M.gguf"));
+        assert_eq!((family, label.as_str()), (SttModelFamily::WhisperHindi, "Whisper (Hindi)"));
+        assert!(family.is_windowed());
+        assert_eq!(family.language(false, false), Some(c"hi"));
+        assert_eq!(family.first_decode_len_on(true), 16_000);
+    }
+
+    #[test]
+    fn onset_preroll_never_counts_toward_the_first_decode() {
+        // 160 ms of replayed silence + 160 ms voiced = a full 320 ms window,
+        // but only half of it is speech: no first decode yet, on any platform.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&[0.0; 2_560], false);
+        window.append_frame(&vec![0.05; 2_560], true);
+        assert_eq!(window.window_pcm.len(), 5_120);
+        assert!(!window.partial_due_on(SttModelFamily::CohereTranscribe2, true));
+        assert!(!window.partial_due_on(SttModelFamily::MoonshineStreaming, true));
+        // Another 160 ms of true voiced speech reaches the 320 ms gate.
+        window.append_frame(&vec![0.05; 2_560], true);
+        assert!(window.partial_due_on(SttModelFamily::CohereTranscribe2, true));
+        // Non-Windows Cohere needs 500 ms voiced, however much pre-roll precedes it.
+        assert!(!window.partial_due_on(SttModelFamily::CohereTranscribe2, false));
+        window.append_frame(&vec![0.05; 2_880], true);
+        assert!(window.partial_due_on(SttModelFamily::CohereTranscribe2, false));
+        // Qwen3 needs a full second of voiced speech while speech may
+        // still continue: a brief intra-sentence pause does not shorten it.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 8_000], true);
+        window.append_frame(&[0.0; 1_600], false);
+        assert!(!window.partial_due_on(SttModelFamily::Qwen3Asr, true));
+        window.append_frame(&vec![0.05; 8_000], true);
+        assert!(window.partial_due_on(SttModelFamily::Qwen3Asr, true));
+    }
+
+    #[test]
+    fn short_ended_segment_decodes_before_the_vad_endpoint() {
+        // "ruko": ~400 ms voiced, then silence. It never reaches the 1 s
+        // first-decode gate, so without the fast path it waits out the
+        // whole VAD silence limit for finalize.
+        for family in [SttModelFamily::Qwen3Asr, SttModelFamily::WhisperHindi] {
+            let mut w = MoonshineWindowedStream::default();
+            w.append_frame(&vec![0.05; 6_400], true);
+            assert!(!w.partial_due(family), "{family:?}: still speaking");
+            w.append_frame(&[0.0; 3_328], false); // 208 ms quiet: not yet ended
+            assert!(!w.partial_due(family), "{family:?}: pause too short to call ended");
+            w.append_frame(&[0.0; 512], false); // 240 ms quiet, 240 ms inaudible
+            assert!(w.partial_due(family), "{family:?}: ended short segment decodes now");
+            // Once only: after the decode, cadence governs; finalize
+            // still re-decodes because quiet frames keep growing the window.
+            w.last_decoded_len = w.window_pcm.len();
+            assert!(!w.partial_due(family), "{family:?}: no repeat decode per quiet frame");
+            w.append_frame(&[0.0; 512], false);
+            assert!(w.needs_final_decode(), "{family:?}: final can correct the early decode");
+        }
+        // Normal speech is never cut: resuming after the pause resets
+        // quiet, the window is retained whole, and no second fast decode
+        // fires mid-sentence.
+        let mut w = MoonshineWindowedStream::default();
+        w.append_frame(&vec![0.05; 6_400], true);
+        w.append_frame(&[0.0; 4_096], false);
+        assert!(w.partial_due(SttModelFamily::Qwen3Asr));
+        w.last_decoded_len = w.window_pcm.len();
+        w.append_frame(&vec![0.05; 6_400], true); // "chrome kholo" resumes
+        assert_eq!(w.quiet_samples, 0);
+        assert_eq!(w.window_pcm.len(), 16_896, "nothing sealed or dropped");
+        assert!(!w.fast_stop_decode_due(SttModelFamily::Qwen3Asr));
+        // Guards: breath/click too short, long segment uses the 1 s gate,
+        // soft audible tail means speech has not ended, other families
+        // keep their existing gates.
+        let mut breath = MoonshineWindowedStream::default();
+        breath.append_frame(&vec![0.05; 2_560], true);
+        breath.append_frame(&[0.0; 8_000], false);
+        assert!(!breath.partial_due(SttModelFamily::Qwen3Asr), "160 ms voiced is not a word");
+        let mut long = MoonshineWindowedStream::default();
+        long.append_frame(&vec![0.05; 14_400], true);
+        long.append_frame(&[0.0; 4_096], false);
+        assert!(!long.partial_due(SttModelFamily::Qwen3Asr), "900 ms voiced waits for the 1 s gate");
+        let mut tail = MoonshineWindowedStream::default();
+        tail.append_frame(&vec![0.05; 6_400], true);
+        tail.append_frame(&vec![0.01; 4_096], false); // non-voiced but audible tail
+        assert!(!tail.partial_due(SttModelFamily::Qwen3Asr), "audible tail: not ended");
+        tail.append_frame(&[0.0; 2_048], false); // 128 ms inaudible: still not enough
+        assert!(!tail.partial_due(SttModelFamily::Qwen3Asr));
+        tail.append_frame(&[0.0; 512], false);
+        assert!(tail.partial_due(SttModelFamily::Qwen3Asr));
+        let mut other = MoonshineWindowedStream::default();
+        other.append_frame(&vec![0.05; 6_400], true);
+        other.append_frame(&[0.0; 4_096], false);
+        assert!(!other.fast_stop_decode_due(SttModelFamily::WhisperUrdu));
+        assert!(!other.fast_stop_decode_due(SttModelFamily::GigaAm));
+    }
+
+    #[test]
+    fn soft_audible_tail_is_not_trimmed_or_treated_as_decoded() {
+        // VAD misses a soft word tail (non-voiced) that is still clearly
+        // audible: Parakeet's quiet-tail trim must keep it, and Cohere's
+        // decoded-tail shortcut must not skip the final decode over it.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 8_000], true);
+        window.append_frame(&[0.0; 4_096], false);
+        window.append_frame(&vec![0.01; 512], false); // soft tail
+        window.append_frame(&[0.0; 4_096], false);
+        let len = window.window_pcm.len();
+        assert!(
+            window.speech_len(SttModelFamily::ParakeetUltra) >= len - 4_096,
+            "speech_len {} of {len}",
+            window.speech_len(SttModelFamily::ParakeetUltra)
+        );
+        window.active_text = "chrome kholo".into();
+        window.last_decoded_len = 8_000 + 5_120;
+        assert!(!window.has_decoded_tail());
+        assert!(window.needs_final_decode());
+    }
+
+    #[test]
+    fn failed_partial_decode_still_gets_a_final_decode() {
+        // A transient partial-decode error marks the cadence point; with
+        // no new audio the final must still retry, not keep stale text.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 8_000], true);
+        window.active_text = "chrome".into();
+        window.last_decoded_len = window.window_pcm.len();
+        assert!(!window.needs_final_decode());
+        window.decode_failed = true;
+        assert!(window.needs_final_decode());
+        assert!(!window.has_decoded_tail());
+    }
+
+    #[test]
+    fn hard_cap_overlap_seed_keeps_the_truthful_quiet_tail() {
+        // Speech ended well before the cap (breathy tail / cached-tail
+        // path): the seeded overlap is mostly silence. Seeding
+        // quiet_samples=0 made speech_len decode the whole silent
+        // second for Parakeet Ultra -- exactly the quiet tail its
+        // 128 ms trim exists to keep away from the model.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 4_000], true);
+        window.append_frame(&[0.0; 16_000], false);
+        window.commit_decoded("hello world".into(), true);
+        assert_eq!(window.window_pcm.len(), 16_000);
+        assert_eq!(window.quiet_samples, 16_000);
+        assert!(
+            window.speech_len(SttModelFamily::ParakeetUltra) <= 2_048,
+            "speech_len {}",
+            window.speech_len(SttModelFamily::ParakeetUltra)
+        );
+    }
+
+    #[test]
+    fn hard_cap_commit_keeps_overlap_and_holds_the_cut_word() {
+        // Nonstop speech hits the window cap mid-word: the trailing word
+        // may be a fragment ("yout"), so it must not be committed as-is.
+        // The last second of audio seeds the next window (overlap) and
+        // the held word is re-decoded whole there, without duplication.
+        let mut window = MoonshineWindowedStream::default();
+        let pcm: Vec<f32> = (0..192_000).map(|i| (i % 997) as f32 / 997.0 * 0.1).collect();
+        window.append_frame(&pcm, true);
+        window.commit_decoded("open chrome and then open yout".into(), true);
+        // Committed text excludes the possibly-cut trailing word, but the
+        // visible transcript does not shrink while the overlap re-decodes.
+        assert_eq!(window.committed, "open chrome and then open");
+        assert_eq!(window.combined_text(), "open chrome and then open yout");
+        // Exactly the overlap tail survives into the next window.
+        assert_eq!(window.window_pcm, pcm[192_000 - 16_000..]);
+        assert!(window.partial_due(SttModelFamily::MoonshineStreaming),
+            "overlap decode is due at once, no added latency");
+        // The overlap decode hears the previous word again plus the whole
+        // held word: merge must not duplicate "open".
+        window.active_text = "open youtube and search".into();
+        assert_eq!(window.combined_text(), "open chrome and then open youtube and search");
+    }
+
+    #[test]
+    fn hard_cap_commit_holds_a_cut_hindi_word() {
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 128_000], true);
+        window.commit_decoded("क्रोम खोलो और यूट्यूब खो".into(), true);
+        assert_eq!(window.committed, "क्रोम खोलो और यूट्यूब");
+        assert_eq!(window.combined_text(), "क्रोम खोलो और यूट्यूब खो");
+        assert_eq!(window.window_pcm.len(), 16_000);
+        window.active_text = "यूट्यूब खोलो".into();
+        assert_eq!(window.combined_text(), "क्रोम खोलो और यूट्यूब खोलो");
+        // A following pause commit seals the merged text exactly once.
+        window.commit_decoded("यूट्यूब खोलो".into(), false);
+        assert_eq!(window.committed, "क्रोम खोलो और यूट्यूब खोलो");
+        assert!(window.window_pcm.is_empty());
+        assert_eq!(window.combined_text(), "क्रोम खोलो और यूट्यूब खोलो");
+    }
+
+    #[test]
+    fn pause_commit_has_no_overlap_and_held_word_survives_a_silent_final() {
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 64_000], true);
+        window.commit_decoded("open youtube".into(), false);
+        assert_eq!(window.committed, "open youtube");
+        assert!(window.window_pcm.is_empty(), "breath pause is a word boundary");
+
+        // Hard commit, then the speaker stops: even if the overlap decode
+        // returns nothing, the held word stays in the final transcript.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 192_000], true);
+        window.commit_decoded("youtube kholo aur mrbeast search ka".into(), true);
+        assert_eq!(window.combined_text(), "youtube kholo aur mrbeast search ka");
+        assert!(window.needs_final_decode(),
+            "final must decode the retained overlap");
+    }
+
+    #[test]
+    fn empty_decode_never_erases_known_text() {
+        // A clause/final decode that returns nothing (transient model
+        // hiccup on the grown window) must not wipe the partial the user
+        // already saw steering: committed + active stay whole.
+        let mut window = MoonshineWindowedStream::default();
+        window.committed = "open youtube".into();
+        window.active_text = "and search mrbeast".into();
+        window.append_frame(&vec![0.05; 64_000], true);
+        window.commit_decoded(String::new(), false);
+        assert_eq!(window.committed, "open youtube and search mrbeast");
+        assert_eq!(window.combined_text(), "open youtube and search mrbeast");
+
+        let mut window = MoonshineWindowedStream::default();
+        window.active_text = "chrome kholo".into();
+        window.apply_decoded_text(String::new());
+        assert_eq!(window.combined_text(), "chrome kholo");
+        window.apply_decoded_text("chrome kholo aur search karo".into());
+        assert_eq!(window.combined_text(), "chrome kholo aur search karo");
+    }
+
+    #[test]
+    fn hard_commit_overlap_keeps_truthful_voiced_offsets() {
+        // Speech ended well before the cap (breathy tail the VAD called
+        // non-voiced): the seeded overlap is silence, so it must not
+        // count as a second of voiced speech that decodes at once and
+        // hallucinates, nor claim a decoded tail it never had.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 176_000], true);
+        window.append_frame(&[0.0; 16_000], false);
+        window.commit_decoded("open chrome and then".into(), true);
+        assert_eq!(window.window_pcm.len(), 16_000);
+        assert_eq!(window.voiced_samples, 0);
+        assert_eq!(window.last_voiced_end, 0);
+        assert_eq!(window.last_audible_end, 0);
+        assert!(!window.partial_due(SttModelFamily::MoonshineStreaming));
+        // The held word still shows; no final decode of pure silence.
+        assert_eq!(window.combined_text(), "open chrome and then");
+        assert!(!window.needs_final_decode());
+    }
+
+    #[test]
+    fn tail_decode_and_short_pause_are_not_cohere_only() {
+        // Every windowed family decodes the speech tail once during the
+        // pause, so a complete navigation command can endpoint at the
+        // short pause instead of the full silence limit -- including the
+        // Hindi families (Qwen3/Whisper), whose tail decode waits for
+        // the audible tail to end like the fast stop decode does.
+        for family in [
+            SttModelFamily::ParakeetUltra,
+            SttModelFamily::MoonshineStreaming,
+            SttModelFamily::Qwen3Asr,
+            SttModelFamily::WhisperHindi,
+        ] {
+            let mut window = MoonshineWindowedStream::default();
+            window.append_frame(&vec![0.05; 24_000], true); // 1.5 s voiced
+            window.last_decoded_len = window.window_pcm.len();
+            window.active_text = "scroll down".into();
+            window.last_decode = Duration::from_secs(1); // cadence would wait
+            window.append_frame(&[0.0; 4_608], false);
+            assert!(!window.partial_due_on(family, true), "{family:?}: tail not yet in");
+            window.append_frame(&[0.0; 512], false); // 320 ms quiet
+            assert!(window.partial_due_on(family, true), "{family:?}: tail decode due");
+            window.last_decoded_len = window.window_pcm.len();
+            assert!(window.has_decoded_tail(), "{family:?}: decoded tail counts");
+            assert!(!window.needs_final_decode(), "{family:?}: final can skip");
+        }
+        // An audible soft tail still being spoken blocks the Hindi
+        // families' tail decode until it actually ends.
+        let mut window = MoonshineWindowedStream::default();
+        window.append_frame(&vec![0.05; 24_000], true);
+        window.last_decoded_len = window.window_pcm.len();
+        window.active_text = "neeche scroll".into();
+        window.append_frame(&vec![0.01; 5_120], false); // non-voiced but audible
+        assert!(!window.partial_due_on(SttModelFamily::Qwen3Asr, true));
+        window.append_frame(&[0.0; 2_560], false); // 160 ms inaudible
+        assert!(window.partial_due_on(SttModelFamily::Qwen3Asr, true));
+
+        // GigaAM / Whisper-Urdu guess words on short segments: an ended
+        // 240 ms segment must not tail-decode below their first gates.
+        for family in [SttModelFamily::GigaAm, SttModelFamily::WhisperUrdu] {
+            let mut window = MoonshineWindowedStream::default();
+            window.append_frame(&vec![0.05; 3_840], true);
+            window.append_frame(&[0.0; 5_120], false);
+            assert!(!window.partial_due_on(family, true), "{family:?}");
+        }
     }
 
     #[test]

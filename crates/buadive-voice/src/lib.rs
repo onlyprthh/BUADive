@@ -1,11 +1,9 @@
-#[cfg(target_os = "linux")]
 pub mod audience;
 pub mod capture;
 pub mod corrector;
 #[cfg(target_os = "macos")]
 mod echo;
 pub mod ffi;
-#[cfg(windows)]
 pub mod raw_mic;
 pub mod resampler;
 pub mod ring;
