@@ -14,6 +14,13 @@ const TIP: i32 = 40;
 /// out mid-task (the old 1.4s self-fade).
 const IDLE_HOLD: Duration = Duration::from_secs(10);
 const IDLE_FADE: Duration = Duration::from_millis(400);
+/// Hard cap on every cursor glide, whatever duration a caller asks for:
+/// presentation must never lag the action it points at.
+pub const MAX_GLIDE_MS: u64 = 55;
+
+pub fn capped_glide_ms(duration_ms: u64) -> u64 {
+    duration_ms.min(MAX_GLIDE_MS)
+}
 
 #[derive(Debug, Clone)]
 pub struct CursorState {
@@ -48,7 +55,12 @@ pub struct CursorAnimator {
 impl CursorAnimator {
     pub fn start(hub: SteeringHub, human_override: bool) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<CursorCmd>();
-        *overlay_tx().lock().unwrap() = Some(tx.clone());
+        // A previous animator's loop must not outlive its
+        // replacement: its panel would stay visible (and unsuspended
+        // by captures, which wake only the newest sender).
+        if let Some(old) = overlay_tx().lock().unwrap().replace(tx.clone()) {
+            let _ = old.send(CursorCmd::Shutdown);
+        }
 
         let worker = hub.clone();
         std::thread::Builder::new()
@@ -78,7 +90,7 @@ impl CursorAnimator {
         let _ = self.tx.send(CursorCmd::GlideTo {
             x,
             y,
-            duration_ms,
+            duration_ms: capped_glide_ms(duration_ms),
             ripple,
         });
         true
@@ -111,6 +123,52 @@ struct SuspendGate {
     requests: usize,
     /// Overlay has hidden the panel (or confirmed it was not visible).
     acked: bool,
+    /// One suspension episode (requests 0 -> 1 -> 0).
+    generation: u64,
+    /// Generation whose ack wait already timed out: a wedged overlay
+    /// is paid for once per episode, not once per nested capture.
+    timed_out_generation: Option<u64>,
+}
+
+impl SuspendGate {
+    /// Register a capture. Returns the generation to wait for, or
+    /// `None` when this episode is already acked (or already timed
+    /// out). Every capture in an un-acked episode waits — the old
+    /// first-requester-only wait let a concurrent second capture
+    /// proceed while the pointer was still visible.
+    fn acquire(&mut self) -> Option<u64> {
+        if self.requests == 0 {
+            self.generation += 1;
+            self.acked = false;
+        }
+        self.requests += 1;
+        if self.acked || self.timed_out_generation == Some(self.generation) {
+            None
+        } else {
+            Some(self.generation)
+        }
+    }
+
+    fn ack(&mut self) {
+        self.acked = true;
+    }
+
+    fn note_timeout(&mut self, generation: u64) {
+        if generation == self.generation && !self.acked {
+            self.timed_out_generation = Some(generation);
+        }
+    }
+
+    fn release(&mut self) {
+        self.requests = self.requests.saturating_sub(1);
+        if self.requests == 0 {
+            self.acked = false;
+        }
+    }
+
+    fn requested(&self) -> bool {
+        self.requests > 0
+    }
 }
 
 static SUSPEND: OnceLock<(Mutex<SuspendGate>, Condvar)> = OnceLock::new();
@@ -127,12 +185,12 @@ fn overlay_tx() -> &'static Mutex<Option<mpsc::Sender<CursorCmd>>> {
 }
 
 fn suspend_requested() -> bool {
-    suspend_gate().0.lock().unwrap().requests > 0
+    suspend_gate().0.lock().unwrap().requested()
 }
 
 fn suspend_ack() {
     let (lock, cvar) = suspend_gate();
-    lock.lock().unwrap().acked = true;
+    lock.lock().unwrap().ack();
     cvar.notify_all();
 }
 
@@ -143,9 +201,7 @@ pub(crate) struct CaptureSuspendGuard;
 pub(crate) fn suspend_cursor_for_capture() -> CaptureSuspendGuard {
     let (lock, cvar) = suspend_gate();
     let mut gate = lock.lock().unwrap();
-    gate.requests += 1;
-    if gate.requests == 1 {
-        gate.acked = false;
+    if let Some(generation) = gate.acquire() {
         if OVERLAY_RUNNING.load(Ordering::Acquire) {
             if let Some(tx) = overlay_tx().lock().unwrap().as_ref() {
                 let _ = tx.send(CursorCmd::Wake);
@@ -153,9 +209,11 @@ pub(crate) fn suspend_cursor_for_capture() -> CaptureSuspendGuard {
             // Bounded: a wedged overlay must not stall captures. On
             // timeout the capture proceeds and may include the pointer.
             let deadline = Instant::now() + Duration::from_millis(300);
-            while !gate.acked {
+            while !gate.acked && gate.timed_out_generation != Some(generation) {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
+                    gate.note_timeout(generation);
+                    cvar.notify_all();
                     break;
                 }
                 let (g, _) = cvar.wait_timeout(gate, left).unwrap();
@@ -170,9 +228,8 @@ impl Drop for CaptureSuspendGuard {
     fn drop(&mut self) {
         let (lock, cvar) = suspend_gate();
         let mut gate = lock.lock().unwrap();
-        gate.requests = gate.requests.saturating_sub(1);
-        if gate.requests == 0 {
-            gate.acked = false;
+        gate.release();
+        if !gate.requested() {
             cvar.notify_all();
         }
     }
@@ -267,13 +324,19 @@ impl PointerMotion {
             .or_else(|| previous.map(|(pt, _)| pt))
             .unwrap_or(to);
         let distance = (to.0 - from.0).hypot(to.1 - from.1);
-        let duration = if distance < 1. {
+        let duration = if distance < 1. || ms == 0 {
             1.
         } else if tracking {
-            29.
+            // One frame: follow samples are already-submitted gesture
+            // points, so a longer smoothing lag trails the real pointer.
+            16.
         } else {
-            let base = ms.clamp(75, 340) as f32;
-            (base * (0.54 + distance.sqrt() / 47.).min(1.32)).clamp(62., 360.)
+            // Arrive within the capped glide the caller waits for. The
+            // old 62-360ms stretch meant the click fired while the
+            // ghost was still travelling — visible-pointer mismatch.
+            let cap = capped_glide_ms(ms) as f32;
+            let scaled = cap * (0.54 + distance.sqrt() / 47.).min(1.0);
+            scaled.clamp(16f32.min(cap), cap)
         };
         let (vx, vy) = current.as_ref().map_or((0., 0.), |s| s.velocity);
         // Limit overshoot when an abrupt reversal is very close to the old target.
@@ -340,6 +403,10 @@ impl PointerMotion {
         self.motion = None;
         self.ink.clear();
         self.idle_fade = None;
+        // A hidden pointer has no position to glide from: reusing the
+        // pre-hide point made the next task's pointer reappear
+        // travelling from wherever the last task ended.
+        self.last = None;
     }
 
     /// Begin the idle fade. The only fade a glide ever gets.
@@ -416,7 +483,6 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
     let mut holding = false;
     // Hidden for a capture; resume re-presents the held frame.
     let mut suspended = false;
-    let mut last_frame: Option<(i32, i32, Pixmap, f32)> = None;
     'worker: loop {
         pump_messages();
         let now = Instant::now();
@@ -437,6 +503,7 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
         match rx.recv_timeout(timeout) {
             Err(mpsc::RecvTimeoutError::Disconnected) | Ok(CursorCmd::Shutdown) => break,
             Ok(first) => {
+                let mut raise_pending = false;
                 for cmd in std::iter::once(first).chain(rx.try_iter().take(256)) {
                     match cmd {
                         CursorCmd::Shutdown => break 'worker,
@@ -453,12 +520,14 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
                             ripple,
                         } => {
                             pointer.target(Instant::now(), x, y, duration_ms, ripple);
+                            raise_pending = true;
                             pending = None;
                             holding = false;
                             last_activity = Instant::now();
                         }
                         CursorCmd::Trace(ink) => {
                             pointer.trace(ink);
+                            raise_pending = true;
                             pending = None;
                             holding = false;
                             last_activity = Instant::now();
@@ -469,6 +538,14 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
                             last_activity = Instant::now();
                         }
                     }
+                }
+                if raise_pending && visible {
+                    // Already visible: another topmost surface
+                    // (annotation callout, caption, notch) may sit
+                    // over the pointer tip. A new glide/trace
+                    // re-asserts the top slot once per batch; the
+                    // not-yet-visible path raises via set_visible.
+                    panel.raise();
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -495,13 +572,11 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
         }
         if suspended {
             suspended = false;
-            if pointer.motion.is_some() && !pointer.fading() {
-                if let Some((x, y, frame, alpha)) = &last_frame {
-                    panel.present(*x, *y, frame, *alpha);
-                    panel.set_visible(true); // raises above the captured app
-                    visible = true;
-                }
-            }
+            // Present the current sample below, never the held frame
+            // from before the capture: the glide kept travelling
+            // while hidden, so re-presenting the stale frame flashed
+            // the pointer back at its old position for one frame.
+            holding = false;
             next_frame = now;
         }
         if holding && !pointer.fading() && now >= last_activity + IDLE_HOLD {
@@ -522,7 +597,6 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
                     panel.set_visible(true); // raises
                     visible = true;
                 }
-                last_frame = Some((x, y, frame, alpha));
                 next_frame = now + Duration::from_micros(13_889);
                 if pointer.settled(now) && !pointer.fading() {
                     holding = true;
@@ -533,10 +607,39 @@ fn overlay_loop(rx: &mpsc::Receiver<CursorCmd>, hub: &SteeringHub, panel: &Panel
             panel.set_visible(false);
             visible = false;
             holding = false;
-            last_frame = None;
         }
     }
     Ok(())
+}
+
+#[test]
+fn glide_motion_arrives_within_the_capped_wait() {
+    // The executor waits capped_glide_ms before clicking; the ghost
+    // must have arrived by then at any distance, or the click fires
+    // while the visible pointer is still travelling.
+    let start = Instant::now();
+    for (ms, x, y) in [(55, 1900, 1000), (180, 1900, 1000), (55, 120, 90), (30, 800, 600)] {
+        let mut p = PointerMotion::default();
+        p.target(start, 0, 0, ms, true);
+        let _ = p.frame(start); // presented at the origin
+        p.target(start, x, y, ms, true);
+        let m = p.motion.as_ref().unwrap();
+        assert!(
+            m.duration <= capped_glide_ms(ms) as f32,
+            "ms={ms} duration={} exceeds the waited cap",
+            m.duration
+        );
+        assert_eq!(m.sample(start + Duration::from_millis(capped_glide_ms(ms))).pos, (x as f32, y as f32));
+    }
+}
+
+#[test]
+fn glide_duration_is_capped_at_55ms() {
+    assert_eq!(capped_glide_ms(0), 0);
+    assert_eq!(capped_glide_ms(42), 42);
+    assert_eq!(capped_glide_ms(55), 55);
+    assert_eq!(capped_glide_ms(180), 55);
+    assert_eq!(capped_glide_ms(10_000), 55);
 }
 
 #[test]
@@ -676,8 +779,11 @@ fn pointer_preserves_position_and_momentum_when_redirected() {
     let (_, _, _, alpha) = p.frame(at(4200)).unwrap();
     assert!(alpha > 0. && alpha < 1., "mid idle-fade alpha={alpha}");
     assert!(p.frame(at(4500)).is_none());
-    p.target(at(1700), 240, 200, 100, false);
-    assert_eq!(p.motion.as_ref().unwrap().from, (-730., 400.));
+    // After the idle fade hid it, the pointer has no position to
+    // glide from: it reappears at the new target, not travelling
+    // from the previous task's end point.
+    p.target(at(4600), 240, 200, 100, false);
+    assert_eq!(p.motion.as_ref().unwrap().from, (240., 200.));
     p.hide();
     assert!(p.frame(at(1800)).is_none());
     // >5s after the last presented frame: no stale position is reused.
@@ -732,4 +838,26 @@ fn settled_only_after_arrival_and_ripple() {
     assert!(p.settled(start + Duration::from_secs(2)));
     p.hide();
     assert!(!p.settled(start + Duration::from_secs(2)));
+}
+
+#[test]
+fn concurrent_capture_waits_for_the_same_suspend_ack() {
+    // A second capture starting while the first still waits for the
+    // overlay to hide must also wait: proceeding captures the pointer.
+    let mut gate = SuspendGate::default();
+    let first = gate.acquire();
+    assert!(first.is_some(), "first capture waits for ack");
+    let second = gate.acquire();
+    assert!(second.is_some(), "concurrent capture also waits for ack");
+    gate.ack();
+    assert!(gate.acquire().is_none(), "acked generation captures proceed");
+    gate.release();
+    gate.release();
+    gate.release();
+    // Next generation waits again.
+    let next = gate.acquire();
+    assert!(next.is_some() && next != first);
+    // A wedged overlay is paid for once per generation, not per capture.
+    gate.note_timeout(next.unwrap());
+    assert!(gate.acquire().is_none(), "nested capture does not re-wait a timed-out generation");
 }

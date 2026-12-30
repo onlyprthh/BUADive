@@ -47,11 +47,32 @@ pub(super) fn write_files(resolved: &[PathBuf]) -> Result<()> {
         std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
         GlobalUnlock(hglobal);
 
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        // Clipboard contention is transient (another app mid-copy):
+        // retry briefly instead of failing the paste. Bounded, and
+        // only paid on contention.
+        let mut opened = false;
+        for attempt in 0..10 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 9 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        if !opened {
             GlobalFree(hglobal);
             return Err(anyhow!("OpenClipboard failed"));
         }
-        EmptyClipboard();
+        if EmptyClipboard() == 0 {
+            // Without emptying, SetClipboardData would leave the
+            // previous formats alongside CF_HDROP and a paste
+            // target preferring text/image would paste the old
+            // content while we report the files copied.
+            CloseClipboard();
+            GlobalFree(hglobal);
+            return Err(anyhow!("EmptyClipboard failed"));
+        }
         let set_ok = !SetClipboardData(CF_HDROP, hglobal).is_null();
         CloseClipboard();
         if !set_ok {

@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -372,12 +373,16 @@ pub struct TraceEvent {
 
 impl TraceEvent {
     pub fn new(step: usize, kind: TraceEventKind, title: impl Into<String>, content: impl Into<String>) -> Self {
+        // Redact at construction: titles/content echo goals, typed
+        // payloads and URLs, and every sink (memory, broadcast,
+        // latest-trace.md) reads from here — scrubbing one sink
+        // would leave the others holding the credential.
         Self {
             id: Uuid::new_v4().to_string(),
             step,
             kind,
-            title: title.into(),
-            content: content.into(),
+            title: crate::redact::redact_secrets(&title.into()),
+            content: crate::redact::redact_secrets(&content.into()),
             tool_name: None,
             tool_args: None,
             duration_ms: None,
@@ -404,12 +409,20 @@ impl TraceEvent {
 
     pub fn with_tool(mut self, name: impl Into<String>, args: serde_json::Value) -> Self {
         self.tool_name = Some(name.into());
-        self.tool_args = Some(args);
+        self.tool_args = Some(crate::redact::redact_tool_args(&args));
         self
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut out = format!(
+        let mut out = String::with_capacity(self.title.len() + self.content.len() + 128);
+        self.write_markdown(&mut out);
+        out
+    }
+
+    /// Same bytes as `to_markdown`, written into a reused buffer.
+    pub fn write_markdown(&self, out: &mut String) {
+        let _ = write!(
+            out,
             "### [Step {}] {} ({:?})\n- Time: `{}`\n",
             self.step,
             self.title,
@@ -417,21 +430,22 @@ impl TraceEvent {
             self.timestamp.format("%H:%M:%S%.3f")
         );
         if let Some(ms) = self.duration_ms {
-            out.push_str(&format!("- Duration: `{} ms`\n", ms));
+            let _ = write!(out, "- Duration: `{ms} ms`\n");
         }
         if let Some(tool) = &self.tool_name {
-            out.push_str(&format!("- Tool: `{}`\n", tool));
+            let _ = write!(out, "- Tool: `{tool}`\n");
         }
         if let Some(args) = &self.tool_args {
-            out.push_str(&format!(
-                "```json\n{}\n```\n",
-                serde_json::to_string_pretty(args).unwrap_or_default()
-            ));
+            out.push_str("```json\n");
+            out.push_str(&serde_json::to_string_pretty(args).unwrap_or_default());
+            out.push_str("\n```\n");
         }
-        if !self.content.trim().is_empty() {
-            out.push_str(&format!("\n{}\n", self.content.trim()));
+        let content = self.content.trim();
+        if !content.is_empty() {
+            out.push('\n');
+            out.push_str(content);
+            out.push('\n');
         }
-        out
     }
 }
 
@@ -466,7 +480,7 @@ impl RunTrace {
         Self {
             schema_version: TRACE_SCHEMA_VERSION,
             run_id: Uuid::new_v4().to_string(),
-            goal: goal.into(),
+            goal: crate::redact::redact_secrets(&goal.into()),
             provider: provider.into(),
             model: model.into(),
             reasoning_effort: reasoning_effort.into(),
@@ -482,7 +496,15 @@ impl RunTrace {
     }
 
     pub fn header_markdown(&self) -> String {
-        let mut out = format!(
+        let mut out = String::with_capacity(self.goal.len() + 384);
+        self.write_header_markdown(&mut out);
+        out
+    }
+
+    /// Same bytes as `header_markdown`, written into a reused buffer.
+    pub fn write_header_markdown(&self, out: &mut String) {
+        let _ = write!(
+            out,
             "# BUA Dive Run Trace\n\n- **Run ID**: `{}`\n- **Goal**: {}\n- **Model**: `{} / {} ({})`\n- **Started**: `{}`\n",
             self.run_id,
             self.goal,
@@ -492,16 +514,16 @@ impl RunTrace {
             self.started_at.to_rfc3339()
         );
         if let Some(ms) = self.total_ms {
-            out.push_str(&format!("- **Total Duration**: `{} ms`\n", ms));
+            let _ = write!(out, "- **Total Duration**: `{ms} ms`\n");
         }
         if let Some(ok) = self.success {
-            out.push_str(&format!("- **Outcome**: {}\n", if ok { "SUCCESS" } else { "FAILED" }));
+            let _ = write!(out, "- **Outcome**: {}\n", if ok { "SUCCESS" } else { "FAILED" });
         }
         if let Some(summary) = &self.summary {
-            out.push_str(&format!("- **Summary**: {}\n", summary));
+            let _ = write!(out, "- **Summary**: {summary}\n");
         }
         if self.dropped_events > 0 {
-            out.push_str(&format!("- **Compacted Older Events**: `{}`\n", self.dropped_events));
+            let _ = write!(out, "- **Compacted Older Events**: `{}`\n", self.dropped_events);
         }
         if self.metrics.has_any_timing() {
             let m = &self.metrics;
@@ -528,19 +550,30 @@ impl RunTrace {
             if m.local_cv_checks > 0 { parts.push(format!("cv={}", m.local_cv_checks)); }
             if m.started_before_speech_end { parts.push("pre_speech_end=true".into()); }
             parts.push(format!("state={}", m.verification_state.label()));
-            out.push_str(&format!("- **Metrics**: `{}`\n", parts.join(" | ")));
+            let _ = write!(out, "- **Metrics**: `{}`\n", parts.join(" | "));
         }
         out.push_str("\n---\n\n");
-        out
     }
 
     pub fn to_markdown(&self) -> String {
-        let mut out = self.header_markdown();
+        let cap = self
+            .events
+            .iter()
+            .fold(self.goal.len() + 384, |acc, ev| {
+                acc.saturating_add(ev.title.len() + ev.content.len() + 160)
+            });
+        let mut out = String::with_capacity(cap);
+        self.write_markdown(&mut out);
+        out
+    }
+
+    /// Same bytes as `to_markdown`, written into a reused buffer.
+    pub fn write_markdown(&self, out: &mut String) {
+        self.write_header_markdown(out);
         for ev in &self.events {
-            out.push_str(&ev.to_markdown());
+            ev.write_markdown(out);
             out.push('\n');
         }
-        out
     }
 
     pub fn to_json_pretty(&self) -> String {
@@ -548,10 +581,133 @@ impl RunTrace {
     }
 }
 
+/// Runs plus a per-run version stamp. Every mutating `TraceStore` method
+/// bumps the touched run's version, so a UI sync can reuse its previous
+/// clone of every unchanged run instead of deep-cloning all of them.
+#[derive(Default)]
+struct TraceInner {
+    runs: Vec<RunTrace>,
+    versions: Vec<u64>,
+    next_version: u64,
+}
+
+impl TraceInner {
+    fn find_rev(&self, run_id: &str) -> Option<usize> {
+        self.runs.iter().rposition(|r| r.run_id == run_id)
+    }
+
+    fn bump(&mut self, idx: usize) {
+        self.next_version += 1;
+        self.versions[idx] = self.next_version;
+    }
+
+    fn fresh_version(&mut self) -> u64 {
+        self.next_version += 1;
+        self.next_version
+    }
+}
+
+/// Cached append handle for `latest-trace.md`: the path is resolved once,
+/// the directory created and the file opened once (retried only after an
+/// I/O error drops the handle), and each event is rendered into a reused
+/// scratch buffer and flushed through a `BufWriter` as one batched write.
+/// Flushing per event keeps the file as fresh as the old
+/// open-append-close-per-event writer.
+struct TraceFileWriter {
+    path: std::path::PathBuf,
+    file: Option<std::io::BufWriter<std::fs::File>>,
+    scratch: String,
+}
+
+impl TraceFileWriter {
+    #[cfg(not(test))]
+    fn new() -> Self {
+        let log_dir = crate::AppConfig::config_path()
+            .parent()
+            .map(|p| p.join("logs"))
+            .unwrap_or_else(|| std::env::temp_dir().join("buadive-logs"));
+        Self::with_path(log_dir.join("latest-trace.md"))
+    }
+
+    fn with_path(path: std::path::PathBuf) -> Self {
+        Self { path, file: None, scratch: String::new() }
+    }
+
+    fn ensure_open(&mut self) -> bool {
+        if self.file.is_some() {
+            return true;
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+            Ok(f) => {
+                self.file = Some(std::io::BufWriter::with_capacity(16 * 1024, f));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Append one event (with the run header first when `header` is set).
+    fn append_event(&mut self, header: Option<&str>, event: &TraceEvent) {
+        self.scratch.clear();
+        if let Some(header) = header {
+            self.scratch.push_str(header);
+        }
+        event.write_markdown(&mut self.scratch);
+        self.scratch.push('\n');
+        self.flush_scratch(false);
+    }
+
+    /// Replace the file with the finished run's full markdown.
+    fn overwrite_run(&mut self, run: &RunTrace) {
+        self.scratch.clear();
+        run.write_markdown(&mut self.scratch);
+        self.flush_scratch(true);
+    }
+
+    fn flush_scratch(&mut self, truncate: bool) {
+        use std::io::{Seek, SeekFrom, Write};
+        if !self.ensure_open() {
+            return;
+        }
+        // Take the scratch so its capacity survives for the next event
+        // while the file handle is borrowed.
+        let scratch = std::mem::take(&mut self.scratch);
+        let file = self.file.as_mut().expect("ensure_open");
+        let result = (|| -> std::io::Result<()> {
+            if truncate {
+                file.flush()?;
+                file.seek(SeekFrom::Start(0))?;
+                file.get_mut().set_len(0)?;
+            }
+            file.write_all(scratch.as_bytes())?;
+            file.flush()
+        })();
+        self.scratch = scratch;
+        if result.is_err() {
+            // Drop the broken handle; the next event reopens (and
+            // recreates the directory) exactly like the old writer.
+            self.file = None;
+        }
+    }
+}
+
+fn redact_event(event: &mut TraceEvent) {
+    event.title = crate::redact::redact_secrets(&event.title);
+    event.content = crate::redact::redact_secrets(&event.content);
+    if let Some(args) = &mut event.tool_args {
+        *args = crate::redact::redact_tool_args(args);
+    }
+}
+
 #[derive(Clone)]
 pub struct TraceStore {
-    inner: Arc<RwLock<Vec<RunTrace>>>,
+    inner: Arc<RwLock<TraceInner>>,
     tx: broadcast::Sender<(String, TraceEvent)>,
+    #[cfg(not(test))]
+    writer: Arc<parking_lot::Mutex<TraceFileWriter>>,
 }
 
 impl Default for TraceStore {
@@ -564,8 +720,10 @@ impl TraceStore {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(512);
         Self {
-            inner: Arc::new(RwLock::new(Vec::new())),
+            inner: Arc::new(RwLock::new(TraceInner::default())),
             tx,
+            #[cfg(not(test))]
+            writer: Arc::new(parking_lot::Mutex::new(TraceFileWriter::new())),
         }
     }
 
@@ -573,13 +731,26 @@ impl TraceStore {
         self.tx.subscribe()
     }
 
-    pub fn start_run(&self, trace: RunTrace) -> String {
+    pub fn start_run(&self, mut trace: RunTrace) -> String {
+        // Store entry is the choke point: a trace built by direct
+        // field writes or deserialized from a legacy file must not
+        // carry credentials into memory, broadcast, or disk either.
+        trace.goal = crate::redact::redact_secrets(&trace.goal);
+        if let Some(summary) = &mut trace.summary {
+            *summary = crate::redact::redact_secrets(summary);
+        }
+        for event in &mut trace.events {
+            redact_event(event);
+        }
         let id = trace.run_id.clone();
         let mut guard = self.inner.write();
-        guard.push(trace);
-        if guard.len() > 50 {
-            let drain = guard.len() - 50;
-            guard.drain(0..drain);
+        let version = guard.fresh_version();
+        guard.runs.push(trace);
+        guard.versions.push(version);
+        if guard.runs.len() > 50 {
+            let drain = guard.runs.len() - 50;
+            guard.runs.drain(0..drain);
+            guard.versions.drain(0..drain);
         }
         id
     }
@@ -588,27 +759,34 @@ impl TraceStore {
     /// accumulating active work time while keeping all prior steps in one single conversation.
     pub fn resume(&self, id: &str, goal: &str) -> Option<usize> {
         let mut guard = self.inner.write();
-        let run = guard.last_mut().filter(|r| r.run_id == id)?;
+        let idx = guard.runs.len().checked_sub(1).filter(|&i| guard.runs[i].run_id == id)?;
+        let run = &mut guard.runs[idx];
         run.finished_at = None;
         run.success = None;
         run.summary = None;
-        run.goal = goal.to_owned();
-        Some(run.events.last().map_or(0, |e| e.step + 1))
+        run.goal = crate::redact::redact_secrets(goal);
+        let next_step = run.events.last().map_or(0, |e| e.step + 1);
+        guard.bump(idx);
+        Some(next_step)
     }
 
     pub fn update_model_info(&self, id: &str, provider: &str, model: &str, effort: &str) {
         let mut guard = self.inner.write();
-        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == id) {
+        if let Some(idx) = guard.find_rev(id) {
+            let run = &mut guard.runs[idx];
             run.provider = provider.to_string();
             run.model = model.to_string();
             run.reasoning_effort = effort.to_string();
+            guard.bump(idx);
         }
     }
 
-    pub fn push_event(&self, run_id: &str, event: TraceEvent) {
+    pub fn push_event(&self, run_id: &str, mut event: TraceEvent) {
+        redact_event(&mut event);
         let header_if_new: Option<String> = {
             let mut guard = self.inner.write();
-            if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
+            if let Some(idx) = guard.find_rev(run_id) {
+                let run = &mut guard.runs[idx];
                 let is_first = run.events.is_empty() && run.dropped_events == 0;
                 run.events.push(event.clone());
                 if run.events.len() > MAX_EVENTS_PER_RUN {
@@ -616,11 +794,9 @@ impl TraceStore {
                     run.events.drain(0..overflow);
                     run.dropped_events += overflow;
                 }
-                if is_first {
-                    Some(run.header_markdown())
-                } else {
-                    None
-                }
+                let header = if is_first { Some(run.header_markdown()) } else { None };
+                guard.bump(idx);
+                header
             } else {
                 None
             }
@@ -628,65 +804,33 @@ impl TraceStore {
         // Broadcast and flush strictly OUTSIDE `inner.write()` using O(1) append-only writes (#63)!
         let _ = self.tx.send((run_id.to_string(), event.clone()));
         #[cfg(not(test))]
-        {
-            if let Some(header) = header_if_new {
-                let chunk = format!("{header}{}\n", event.to_markdown());
-                Self::write_latest_trace(&chunk);
-            } else {
-                let chunk = format!("{}\n", event.to_markdown());
-                Self::append_latest_trace(&chunk);
-            }
-        }
+        self.writer.lock().append_event(header_if_new.as_deref(), &event);
         #[cfg(test)]
         let _ = header_if_new;
     }
 
-    #[cfg(not(test))]
-    fn latest_trace_path() -> std::path::PathBuf {
-        let log_dir = crate::AppConfig::config_path()
-            .parent()
-            .map(|p| p.join("logs"))
-            .unwrap_or_else(|| std::env::temp_dir().join("buadive-logs"));
-        let _ = std::fs::create_dir_all(&log_dir);
-        log_dir.join("latest-trace.md")
-    }
-
-    #[cfg(not(test))]
-    fn write_latest_trace(md: &str) {
-        let _ = std::fs::write(Self::latest_trace_path(), md);
-    }
-
-    #[cfg(not(test))]
-    fn append_latest_trace(chunk: &str) {
-        use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(Self::latest_trace_path())
-        {
-            let _ = f.write_all(chunk.as_bytes());
-        }
-    }
-
     pub fn update_goal(&self, run_id: &str, goal: impl Into<String>) {
         let mut guard = self.inner.write();
-        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
-            run.goal = goal.into();
+        if let Some(idx) = guard.find_rev(run_id) {
+            guard.runs[idx].goal = crate::redact::redact_secrets(&goal.into());
+            guard.bump(idx);
         }
     }
 
     pub fn update_metrics(&self, run_id: &str, update: impl FnOnce(&mut RunMetrics)) {
         let mut guard = self.inner.write();
-        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
-            update(&mut run.metrics);
+        if let Some(idx) = guard.find_rev(run_id) {
+            update(&mut guard.runs[idx].metrics);
+            guard.bump(idx);
         }
     }
 
     pub fn start_attempt(&self, run_id: &str, correlation: CorrelationIds) -> u64 {
         let mut guard = self.inner.write();
-        let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) else {
+        let Some(idx) = guard.find_rev(run_id) else {
             return 0;
         };
+        let run = &mut guard.runs[idx];
         let next_id = run.metrics.attempts.last().map_or(1, |a| a.attempt_id + 1);
         run.metrics.attempts.push(AttemptSpan {
             attempt_id: next_id,
@@ -698,6 +842,7 @@ impl TraceStore {
             let drop_n = run.metrics.attempts.len() - MAX_ATTEMPTS_PER_RUN;
             run.metrics.attempts.drain(0..drop_n);
         }
+        guard.bump(idx);
         next_id
     }
 
@@ -708,8 +853,8 @@ impl TraceStore {
         update: impl FnOnce(&mut AttemptSpan),
     ) {
         let mut guard = self.inner.write();
-        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
-            if let Some(span) = run
+        if let Some(idx) = guard.find_rev(run_id) {
+            if let Some(span) = guard.runs[idx]
                 .metrics
                 .attempts
                 .iter_mut()
@@ -717,6 +862,7 @@ impl TraceStore {
                 .find(|a| a.attempt_id == attempt_id)
             {
                 update(span);
+                guard.bump(idx);
             }
         }
     }
@@ -744,15 +890,20 @@ impl TraceStore {
     /// guaranteeing every started attempt terminates explicitly (D4.0).
     pub fn close_open_attempts(&self, run_id: &str, outcome: AttemptOutcome, completed_ms: u64, note: &str) {
         let mut guard = self.inner.write();
-        if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
-            for span in &mut run.metrics.attempts {
+        if let Some(idx) = guard.find_rev(run_id) {
+            let mut changed = false;
+            for span in &mut guard.runs[idx].metrics.attempts {
                 if span.outcome == AttemptOutcome::InProgress {
                     span.outcome = outcome;
                     span.completed_ms = Some(completed_ms);
                     if span.note.is_none() && !note.is_empty() {
                         span.note = Some(note.to_string());
                     }
+                    changed = true;
                 }
+            }
+            if changed {
+                guard.bump(idx);
             }
         }
     }
@@ -771,38 +922,72 @@ impl TraceStore {
         // Snapshot the run under the write lock and render markdown strictly OUTSIDE the lock (#63)!
         let snapshot = {
             let mut guard = self.inner.write();
-            if let Some(run) = guard.iter_mut().rev().find(|r| r.run_id == run_id) {
+            if let Some(idx) = guard.find_rev(run_id) {
+                let run = &mut guard.runs[idx];
                 let now = Utc::now();
                 run.finished_at = Some(now);
                 let start = run.events.iter().rev().find(|e| e.kind == TraceEventKind::RunStarted)
                     .map_or(run.started_at, |e| e.timestamp);
                 run.total_ms = Some(run.total_ms.unwrap_or(0) + (now - start).num_milliseconds().max(0) as u64);
                 run.success = Some(success);
-                run.summary = Some(summary.into());
-                Some(run.clone())
+                run.summary = Some(crate::redact::redact_secrets(&summary.into()));
+                let snapshot = run.clone();
+                guard.bump(idx);
+                Some(snapshot)
             } else {
                 None
             }
         };
         #[cfg(not(test))]
         if let Some(run) = snapshot {
-            let md = run.to_markdown();
-            Self::write_latest_trace(&md);
+            self.writer.lock().overwrite_run(&run);
         }
         #[cfg(test)]
         let _ = snapshot;
     }
 
     pub fn runs(&self) -> Vec<RunTrace> {
-        self.inner.read().clone()
+        self.inner.read().runs.clone()
+    }
+
+    /// Incremental UI sync: brings `dst` (the output of a previous sync,
+    /// with its `seen_versions`) up to date, deep-cloning only runs whose
+    /// version changed since then and reusing the existing clone of every
+    /// unchanged run. New, drained, and reordered runs are reconciled by
+    /// run id. A `dst`/`seen_versions` pair that did not come from a
+    /// previous sync simply re-clones whatever does not match.
+    pub fn sync_runs_into(&self, dst: &mut Vec<RunTrace>, seen_versions: &mut Vec<u64>) {
+        let guard = self.inner.read();
+        if dst.len() == guard.runs.len()
+            && seen_versions.len() == dst.len()
+            && seen_versions.as_slice() == guard.versions.as_slice()
+            && dst.iter().zip(&guard.runs).all(|(d, s)| d.run_id == s.run_id)
+        {
+            return;
+        }
+        let mut old: Vec<Option<RunTrace>> = dst.drain(..).map(Some).collect();
+        let old_versions = std::mem::take(seen_versions);
+        dst.reserve(guard.runs.len().saturating_sub(dst.capacity()));
+        for (run, &version) in guard.runs.iter().zip(&guard.versions) {
+            let reuse = old.iter().enumerate().position(|(i, slot)| {
+                old_versions.get(i) == Some(&version)
+                    && slot.as_ref().is_some_and(|r| r.run_id == run.run_id)
+            });
+            match reuse {
+                Some(i) => dst.push(old[i].take().expect("position found a run")),
+                None => dst.push(run.clone()),
+            }
+        }
+        seen_versions.extend_from_slice(&guard.versions);
     }
 
     pub fn latest_run(&self) -> Option<RunTrace> {
-        self.inner.read().last().cloned()
+        self.inner.read().runs.last().cloned()
     }
 
     pub fn get_run(&self, run_id: &str) -> Option<RunTrace> {
-        self.inner.read().iter().rev().find(|r| r.run_id == run_id).cloned()
+        let guard = self.inner.read();
+        guard.find_rev(run_id).map(|idx| guard.runs[idx].clone())
     }
 }
 
@@ -851,6 +1036,24 @@ mod tests {
         assert!(md.contains("42 ms"));
         let json = run.to_json_pretty();
         assert!(json.contains("gemini-helium-low"));
+    }
+
+    #[test]
+    fn traces_never_persist_goal_summary_or_tool_payload_secrets() {
+        let store = TraceStore::new();
+        let run_id = store.start_run(RunTrace::new(
+            "login password=hunter2pw at https://user:pw2secret@example.com/?token=toksecret",
+            "nvidia", "model", "none",
+        ));
+        store.push_event(&run_id, TraceEvent::new(1, TraceEventKind::ToolCall, "type_text", "typed password=hunter2pw")
+            .with_tool("type_text", serde_json::json!({"text": "hunter2pw typed"})));
+        store.finish_run(&run_id, true, "done token=toksecret");
+        let run = store.get_run(&run_id).unwrap();
+        let rendered = format!("{}{}", run.to_markdown(), run.to_json_pretty());
+        for secret in ["hunter2pw", "pw2secret", "toksecret"] {
+            assert!(!rendered.contains(secret), "{secret} in {rendered}");
+        }
+        assert!(rendered.contains("example.com"), "{rendered}");
     }
 
     #[test]
@@ -985,4 +1188,87 @@ fn trace_store_caps_events_and_renders_linearly_for_1k_tool_results() {
     // Append-only chunk bytes grow linearly O(N), never O(N^2)!
     assert!(appended_bytes < 512 * 1024, "unexpectedly huge linear trace: {appended_bytes}");
     assert!(run.to_markdown().contains("Compacted Older Events"));
+}
+
+#[test]
+fn sync_runs_into_reuses_unchanged_runs_and_clones_only_changed() {
+    let store = TraceStore::new();
+    let a = store.start_run(RunTrace::new("a", "test", "model", "low"));
+    let b = store.start_run(RunTrace::new("b", "test", "model", "low"));
+    store.push_event(&a, TraceEvent::new(0, TraceEventKind::RunStarted, "A", ""));
+    store.push_event(&b, TraceEvent::new(0, TraceEventKind::RunStarted, "B", ""));
+
+    let (mut dst, mut seen) = (Vec::new(), Vec::new());
+    store.sync_runs_into(&mut dst, &mut seen);
+    assert_eq!(dst.len(), 2);
+    let a_events_ptr = dst[0].events.as_ptr();
+    let b_goal_ptr = dst[1].goal.as_ptr();
+
+    // No change: fast path keeps the very same allocations.
+    store.sync_runs_into(&mut dst, &mut seen);
+    assert_eq!(dst[0].events.as_ptr(), a_events_ptr);
+    assert_eq!(dst[1].goal.as_ptr(), b_goal_ptr);
+
+    // Event on A only: A is refreshed, B's clone is reused untouched.
+    store.push_event(&a, TraceEvent::new(1, TraceEventKind::ToolCall, "A2", ""));
+    store.sync_runs_into(&mut dst, &mut seen);
+    assert_eq!(dst[0].events.len(), 2);
+    assert_eq!(dst[1].goal.as_ptr(), b_goal_ptr);
+
+    // Metrics-only and finish mutations also invalidate exactly that run.
+    store.update_metrics(&b, |m| m.model_calls = 3);
+    store.finish_run(&a, true, "done");
+    store.sync_runs_into(&mut dst, &mut seen);
+    assert_eq!(dst[1].metrics.model_calls, 3);
+    assert_eq!(dst[0].success, Some(true));
+
+    // A hand-cleared dst with stale versions re-clones instead of trusting.
+    dst.clear();
+    store.sync_runs_into(&mut dst, &mut seen);
+    assert_eq!(dst.len(), 2);
+    assert_eq!(dst[0].events.len(), 2);
+}
+
+#[test]
+fn trace_file_writer_appends_overwrites_and_reuses_handle() {
+    let dir = std::env::temp_dir().join(format!("buadive-trace-writer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("nested").join("latest-trace.md");
+    let mut writer = TraceFileWriter::with_path(path.clone());
+
+    let mut run = RunTrace::new("goal", "test", "model", "low");
+    let ev1 = TraceEvent::new(0, TraceEventKind::RunStarted, "First", "one");
+    let ev2 = TraceEvent::new(1, TraceEventKind::ToolCall, "Second", "two");
+    writer.append_event(Some(&run.header_markdown()), &ev1);
+    writer.append_event(None, &ev2);
+    let expected = format!("{}{}\n{}\n", run.header_markdown(), ev1.to_markdown(), ev2.to_markdown());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+    // Cached handle: renaming the file away does not reopen/recreate it;
+    // the next append lands in the renamed file through the same handle.
+    #[cfg(unix)]
+    {
+        let moved = dir.join("moved.md");
+        std::fs::rename(&path, &moved).unwrap();
+        let ev3 = TraceEvent::new(2, TraceEventKind::ToolResult, "Third", "three");
+        writer.append_event(None, &ev3);
+        assert!(!path.exists(), "writer must not reopen per event");
+        assert_eq!(
+            std::fs::read_to_string(&moved).unwrap(),
+            format!("{expected}{}\n", ev3.to_markdown())
+        );
+        std::fs::rename(&moved, &path).unwrap();
+    }
+
+    // Overwrite truncates through the same handle, then appends continue.
+    run.events.push(ev1);
+    run.success = Some(true);
+    writer.overwrite_run(&run);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), run.to_markdown());
+    writer.append_event(None, &ev2);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!("{}{}\n", run.to_markdown(), ev2.to_markdown())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

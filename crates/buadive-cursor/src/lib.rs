@@ -28,7 +28,7 @@ pub use clipboard::{
 pub use cv_watch::{
     capture_cv_frame, capture_cv_region, wait_for_visual_transition,
     wait_for_visual_transition_cancellable, CropFrameMeta, CvTransitionReport, FrameDelta,
-    LumaFrame,
+    LumaFrame, ObservationGate,
 };
 pub use input::{
     catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
@@ -45,9 +45,11 @@ pub use lens::{
 };
 pub use overlay::{CursorAnimator, CursorState};
 pub use screenshot::{
-    capture_raw_bgra_frame, capture_screenshot, capture_screenshot_with_som, capture_snippet,
-    capture_snippet_sized, RawBgraFrame, ScreenResolution, ScreenshotResult, ScreenshotScope,
-    SnippetResult,
+    capture_raw_bgra_frame, capture_raw_bgra_frame_bound, capture_screenshot,
+    capture_screenshot_bound, capture_screenshot_with_som, capture_screenshot_with_som_bound,
+    capture_snippet, capture_snippet_bound, capture_snippet_sized, capture_snippet_sized_bound,
+    RawBgraFrame, ScreenResolution, ScreenshotResult, MAX_ANNOTATE_RECTS,
+    ScreenshotScope, SnippetResult,
 };
 pub use som::{
     apply_set_of_mark, candidates_to_number_annotations, format_som_legend, stamp_set_of_mark_jpeg,

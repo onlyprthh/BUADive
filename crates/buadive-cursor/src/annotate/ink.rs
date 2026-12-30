@@ -22,11 +22,7 @@ impl Ink {
         }
         let mut sequence = Vec::new();
         for item in items {
-            let ms = if sequence.is_empty() {
-                glide_ms
-            } else {
-                glide_ms.min(155)
-            };
+            let ms = glide_ms.min(crate::overlay::MAX_GLIDE_MS);
             let Some(mut stroke) = Self::new(item, start, ms) else {
                 return Vec::new();
             };
@@ -110,7 +106,7 @@ impl Ink {
             Duration::from_millis((155. + *lengths.last()? * 0.64).clamp(210., 540.) as u64);
         Some(Self {
             start,
-            approach: Duration::from_millis(glide_ms.clamp(85, 320)),
+            approach: Duration::from_millis(glide_ms.min(crate::overlay::MAX_GLIDE_MS)),
             duration,
             points: points.into(),
             lengths: lengths.into(),

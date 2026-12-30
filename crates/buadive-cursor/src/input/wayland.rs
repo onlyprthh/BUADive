@@ -194,13 +194,14 @@ pub(super) fn send(event: Event) -> Result<bool> {
             let (left, top, w, h): (i32, i32, i32, i32) =
                 crate::screenshot::DESKTOP.call(serde_json::json!(["layout"]))?;
             anyhow::ensure!(
-                (left..left + w).contains(&x) && (top..top + h).contains(&y),
+                (left as i64..left as i64 + w as i64).contains(&(x as i64))
+                    && (top as i64..top as i64 + h as i64).contains(&(y as i64)),
                 "Point outside desktop"
             );
             d.mouse.motion_absolute(
                 time,
-                (x - left) as u32,
-                (y - top) as u32,
+                (x as i64 - left as i64) as u32,
+                (y as i64 - top as i64) as u32,
                 w as u32,
                 h as u32,
             );

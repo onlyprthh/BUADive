@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -22,10 +22,22 @@ pub use platform::{
     relative_move, send_hotkey, type_unicode_text, window_tap,
 };
 
-static SYNTHETIC_POINTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Refcount, not a bool: nested/concurrent synthetic gestures must not
+/// clear the flag for each other (an inner guard dropping used to expose
+/// the outer gesture's moves to the human-override detector).
+static SYNTHETIC_POINTER_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Bumped by emergency Stop. A batch entered before the stop must never
+/// restore the cursor afterwards: the user has taken their mouse back.
+static STOP_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static CONFIRM_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
-static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<(i32, i32)>)>> = Mutex::new(None);
+/// (depth, saved point, stop generation at entry, batch token). The
+/// token identifies one outermost batch: after an emergency stop
+/// clears the state, a stale scope dropping late must not decrement
+/// or restore a newer batch that has since been entered.
+static BATCH_CURSOR_STATE: Mutex<Option<(usize, Option<(i32, i32)>, u64, u64)>> =
+    Mutex::new(None);
+static NEXT_BATCH_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// Where the last synthetic gesture left the physical pointer. Cursor
 /// restore is only allowed while the pointer is still there: if the user
 /// has moved their own mouse since, restoring would yank it away.
@@ -43,43 +55,74 @@ fn take_synthetic_end() -> Option<(i32, i32)> {
 /// True while the physical pointer is still at the synthetic gesture's end
 /// point (within 2px, absorbing normalization rounding).
 pub(crate) fn at_synthetic_end(current: (i32, i32), end: (i32, i32)) -> bool {
-    (current.0 - end.0).abs() <= 2 && (current.1 - end.1).abs() <= 2
+    (current.0 as i64 - end.0 as i64).abs() <= 2 && (current.1 as i64 - end.1 as i64).abs() <= 2
 }
 
-/// Whether a saved cursor position may be restored: only if the pointer
-/// has not been moved by the user since the synthetic gesture ended.
-/// Unknown end (platform did not report one) keeps the old restore.
-fn may_restore_cursor(current: Option<(i32, i32)>, end: Option<(i32, i32)>) -> bool {
+/// Whether a saved cursor position may be restored: only while the
+/// pointer is provably still ours — at the synthetic gesture's end, or
+/// (no synthetic move happened) still at the saved point. An unreadable
+/// pointer or a pointer anywhere else means the user took it back:
+/// restoring would yank it away, so never restore blind.
+fn may_restore_cursor(
+    saved: (i32, i32),
+    current: Option<(i32, i32)>,
+    end: Option<(i32, i32)>,
+) -> bool {
     match (current, end) {
         (Some(cur), Some(end)) => at_synthetic_end(cur, end),
-        _ => true,
+        (Some(cur), None) => at_synthetic_end(cur, saved),
+        (None, _) => false,
     }
 }
 /// Global registry of every key and mouse button currently held by BUA Dive so emergency Stop,
 /// Esc, focus loss, timeout, or errors release ALL physical inputs in <1ms (DIVE2.md §Desktop).
-static HELD_KEYS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-static HELD_BUTTONS: Mutex<Vec<MouseButton>> = Mutex::new(Vec::new());
+/// Held inputs are tokenised registrations, not a deduplicated set.
+/// The old set had two root failures: a nested press of the same key
+/// was invisible, so the inner release untracked the outer hold and
+/// emergency Stop missed it; and a guard dropping after an emergency
+/// release untracked (and re-released) a *new* gesture's same key.
+static HELD_KEYS: Mutex<Vec<(u64, u16)>> = Mutex::new(Vec::new());
+static HELD_BUTTONS: Mutex<Vec<(u64, MouseButton)>> = Mutex::new(Vec::new());
+static NEXT_HELD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-fn track_key_down(key: u16) {
+fn track_key_down(key: u16) -> u64 {
+    let token = NEXT_HELD_TOKEN.fetch_add(1, Ordering::Relaxed);
+    HELD_KEYS.lock().push((token, key));
+    token
+}
+
+/// Removes exactly this registration. `false` means emergency release
+/// already drained it (and sent the up): the caller must not send
+/// another up, which could release a newer gesture's same key.
+fn untrack_key(token: u64) -> bool {
     let mut g = HELD_KEYS.lock();
-    if !g.contains(&key) {
-        g.push(key);
-    }
+    let before = g.len();
+    g.retain(|&(t, _)| t != token);
+    g.len() != before
 }
 
-fn untrack_key(key: u16) {
-    HELD_KEYS.lock().retain(|&k| k != key);
+fn track_button_down(btn: MouseButton) -> u64 {
+    let token = NEXT_HELD_TOKEN.fetch_add(1, Ordering::Relaxed);
+    HELD_BUTTONS.lock().push((token, btn));
+    token
 }
 
-fn track_button_down(btn: MouseButton) {
+/// Is this registration still held? Emergency Stop drains the
+/// registry and sends the up itself; a gesture that keeps moving
+/// afterwards drags an unpressed pointer across the screen (and a
+/// drag-drop reports success for a drop that happened wherever
+/// Stop caught it). Every held-button move checks this first —
+/// one short lock, no allocation, on gesture steps that already
+/// sleep milliseconds between frames.
+pub(crate) fn button_still_held(token: u64) -> bool {
+    HELD_BUTTONS.lock().iter().any(|&(t, _)| t == token)
+}
+
+fn untrack_button(token: u64) -> bool {
     let mut g = HELD_BUTTONS.lock();
-    if !g.contains(&btn) {
-        g.push(btn);
-    }
-}
-
-fn untrack_button(btn: MouseButton) {
-    HELD_BUTTONS.lock().retain(|&b| b != btn);
+    let before = g.len();
+    g.retain(|&(t, _)| t != token);
+    g.len() != before
 }
 
 /// Returns `(held_keys, held_mouse_buttons)` currently tracked as pressed by Dive.
@@ -125,8 +168,18 @@ pub fn ensure_not_confirm_dialog(target_hwnd: isize) -> Result<()> {
 /// Immediately releases EVERY key and mouse button Dive currently holds (<1 ms, never blocked
 /// by cursor animation). Safe to call from Stop, Esc, focus-loss, timeout, or drop paths.
 pub fn emergency_release_all_inputs() -> (usize, usize) {
-    let keys: Vec<u16> = HELD_KEYS.lock().drain(..).collect();
-    let buttons: Vec<MouseButton> = HELD_BUTTONS.lock().drain(..).collect();
+    // Invalidate any in-flight batch's cursor restore first: after a
+    // stop the pointer belongs to the user again.
+    STOP_GENERATION.fetch_add(1, Ordering::AcqRel);
+    *BATCH_CURSOR_STATE.lock() = None;
+    let mut keys: Vec<u16> = HELD_KEYS.lock().drain(..).map(|(_, k)| k).collect();
+    let mut buttons: Vec<MouseButton> =
+        HELD_BUTTONS.lock().drain(..).map(|(_, b)| b).collect();
+    // One up per distinct input, however many nested registrations held it.
+    keys.sort_unstable();
+    keys.dedup();
+    buttons.sort_by_key(|b| *b as u8);
+    buttons.dedup();
     platform::release(&keys, &buttons);
     (keys.len(), buttons.len())
 }
@@ -198,63 +251,200 @@ pub fn is_synthetic_escape_active() -> bool {
 /// Returns `true` during synthetic save-restore pointer batches so the cursor overlay's
 /// human-override detector never misinterprets our own synthetic click as user mouse motion.
 pub fn is_synthetic_pointer_active() -> bool {
-    SYNTHETIC_POINTER_ACTIVE.load(Ordering::Acquire)
+    SYNTHETIC_POINTER_COUNT.load(Ordering::Acquire) > 0
+}
+
+/// Click pacing shared by every platform. A zero-dwell teleport click
+/// is dropped by hover-armed controls, a sub-frame press by canvases,
+/// and a zero-gap double-click merges into one; Windows' proven pacing
+/// is the floor everywhere.
+pub(crate) const CLICK_HOVER_DWELL_MS: u64 = 16;
+pub(crate) const CLICK_PRESS_MS: u64 = 28;
+pub(crate) const DOUBLE_CLICK_GAP_MS: u64 = 60;
+
+/// Remaining double-click gap after press-time revalidation.
+/// Revalidation runs BEFORE the gap sleep and its duration counts
+/// toward the gap: sleeping the full gap first and then paying a
+/// slow revalidation (Linux enumerates every window, macOS lists
+/// on-screen windows) pushed the second press past the OS
+/// double-click threshold, so a reported double-click landed as
+/// two singles. Staleness cost is bounded by the gap itself,
+/// far under the glide the check already survives.
+pub(crate) fn double_click_gap_remaining_ms(revalidation_elapsed_ms: u64) -> u64 {
+    DOUBLE_CLICK_GAP_MS.saturating_sub(revalidation_elapsed_ms)
+}
+/// One visible-glide frame. The physical pointer travels in these
+/// steps instead of teleporting, bounded so a click never waits on
+/// presentation: at most 10 frames (~60ms) across any distance.
+pub(crate) const GLIDE_STEP_MS: u64 = 6;
+
+/// Eased intermediate points from `from` to `to` (excluding `from`,
+/// ending exactly at `to`, no duplicates, monotonic progress).
+/// A near-stationary target is a single point: no fake motion.
+/// Coordinate delta clamped to i32, computed in i64: model/OS-supplied
+/// endpoints at opposite i32 extremes must not overflow `tx - fx`
+/// (panic in debug, wrap to a wrong-direction drag in release).
+pub(crate) fn coord_delta(to: i32, from: i32) -> i32 {
+    (to as i64 - from as i64).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// Euclidean distance between two points, deltas widened before use.
+pub(crate) fn coord_distance(fx: i32, fy: i32, tx: i32, ty: i32) -> f64 {
+    ((tx as i64 - fx as i64) as f64).hypot((ty as i64 - fy as i64) as f64)
+}
+
+/// Point `t` of the way from `from` to `to`, in f64 so extreme
+/// endpoints interpolate instead of overflowing i32 subtraction.
+pub(crate) fn coord_lerp(from: i32, to: i32, t: f64) -> i32 {
+    (from as f64 + (to as i64 - from as i64) as f64 * t).round() as i32
+}
+
+/// Glide frames on the stack: at most 11 by construction (10 steps
+/// plus a final exact-landing frame), so every click/hover/drag
+/// glide allocates nothing.
+pub(crate) struct GlidePath {
+    frames: [(i32, i32); 11],
+    len: usize,
+}
+
+impl std::ops::Deref for GlidePath {
+    type Target = [(i32, i32)];
+    fn deref(&self) -> &[(i32, i32)] {
+        &self.frames[..self.len]
+    }
+}
+
+pub(crate) fn glide_path(from: (i32, i32), to: (i32, i32)) -> GlidePath {
+    let mut out = GlidePath { frames: [(0, 0); 11], len: 0 };
+    let push = |out: &mut GlidePath, pt: (i32, i32)| {
+        // steps <= 10 and the final frame is `to`, so this never
+        // truncates; the guard keeps a future steps change safe.
+        if out.len < out.frames.len() {
+            out.frames[out.len] = pt;
+            out.len += 1;
+        }
+    };
+    // i64 deltas: extreme multi-monitor coordinates must not overflow.
+    let (dx, dy) = (to.0 as i64 - from.0 as i64, to.1 as i64 - from.1 as i64);
+    let dist = (dx as f64).hypot(dy as f64);
+    if dist <= 2.0 {
+        push(&mut out, to);
+        return out;
+    }
+    let steps = ((dist / 110.0).ceil() as usize).clamp(4, 10);
+    for i in 1..=steps {
+        let u = EaseCurve::EaseInOut.eval(i as f64 / steps as f64);
+        let pt = if i == steps {
+            to
+        } else {
+            (
+                (from.0 as f64 + dx as f64 * u).round() as i32,
+                (from.1 as f64 + dy as f64 * u).round() as i32,
+            )
+        };
+        if out.last().copied() != Some(pt) && pt != from {
+            push(&mut out, pt);
+        }
+    }
+    if out.last().copied() != Some(to) {
+        push(&mut out, to);
+    }
+    out
+}
+
+/// True when a UTF-16 window class name equals an ASCII literal,
+/// without allocating a String per click-path target check.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn utf16_eq_ascii(units: &[u16], ascii: &str) -> bool {
+    units.len() == ascii.len()
+        && units.iter().zip(ascii.bytes()).all(|(&u, b)| u == b as u16)
+}
+
+/// Sleep after glide frame `index` of `len`: pacing belongs between
+/// frames. Sleeping after arrival only delays the click/drag that
+/// follows, whose own hover dwell already covers settling.
+pub(crate) fn glide_step_sleep_ms(index: usize, len: usize) -> u64 {
+    if index + 1 < len {
+        GLIDE_STEP_MS
+    } else {
+        0
+    }
+}
+
+/// Drag-drop wake-up nudge: move off the drop point so the drop zone
+/// registers, then return to the exact requested point before
+/// release. Releasing at the nudged point drops 3px right of the
+/// target — onto the neighbouring tab/control on narrow targets.
+pub(crate) fn drag_drop_nudge_points(tx: i32, ty: i32) -> [(i32, i32); 2] {
+    [(tx.saturating_add(3), ty), (tx, ty)]
+}
+
+/// Initial drag kick that breaks the OS drag threshold without ever
+/// travelling past a short drag's own target.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn drag_drop_kick_px(distance: f64) -> f64 {
+    (distance * 0.25).clamp(12.0, 24.0).min(distance.max(0.0))
 }
 
 /// Scoped cursor preservation across a multi-step batch (e.g. Blender `[click(viewport), hotkey("x"), hotkey("enter")]`).
 /// Saves the user's physical OS cursor ONCE when entered, allows clicks inside the batch to keep
 /// hover focus for subsequent hover-scoped hotkeys, and restores the user's exact physical cursor on drop!
 pub struct BatchCursorScope {
-    active: bool,
+    token: u64,
+    _synthetic: SyntheticPointerGuard,
 }
 
 impl BatchCursorScope {
     pub fn enter() -> Self {
+        let synthetic = SyntheticPointerGuard::enter();
         let mut guard = BATCH_CURSOR_STATE.lock();
-        match guard.as_mut() {
-            Some((depth, _)) => {
+        let token = match guard.as_mut() {
+            Some((depth, _, _, token)) => {
                 *depth += 1;
+                *token
             }
             None => {
                 let pt = platform::cursor_pos();
                 take_synthetic_end();
-                SYNTHETIC_POINTER_ACTIVE.store(true, Ordering::Release);
-                *guard = Some((1, pt));
+                let token = NEXT_BATCH_TOKEN.fetch_add(1, Ordering::Relaxed);
+                *guard = Some((1, pt, STOP_GENERATION.load(Ordering::Acquire), token));
+                token
             }
-        }
-        Self { active: true }
+        };
+        Self { token, _synthetic: synthetic }
     }
 }
 
 impl Drop for BatchCursorScope {
     fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
+        // Only the outermost scope of *this* batch restores, and only
+        // if no emergency stop happened since entry: a stop hands the
+        // mouse back to the user, and a late restore would yank it
+        // away again. A stale scope (its batch was cleared by a stop)
+        // must not touch a newer batch's state.
         let restore_pt = {
             let mut guard = BATCH_CURSOR_STATE.lock();
-            if let Some((depth, pt)) = guard.as_mut() {
-                if *depth > 1 {
+            match guard.as_mut() {
+                Some((depth, _, _, token)) if *token == self.token && *depth > 1 => {
                     *depth -= 1;
                     None
-                } else {
-                    let pt = *pt;
-                    *guard = None;
-                    SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
-                    pt
                 }
-            } else {
-                None
+                Some((_, pt, generation, token)) if *token == self.token => {
+                    let restore = if *generation == STOP_GENERATION.load(Ordering::Acquire) {
+                        *pt
+                    } else {
+                        None
+                    };
+                    *guard = None;
+                    restore
+                }
+                _ => None,
             }
         };
-        if let Some((x, y)) = restore_pt {
-            // Restore only if the user has not taken their mouse back
-            // since the batch's last synthetic gesture.
-            if may_restore_cursor(platform::cursor_pos(), take_synthetic_end()) {
-                platform::set_cursor_pos(x, y);
+        if let Some(saved) = restore_pt {
+            if may_restore_cursor(saved, platform::cursor_pos(), take_synthetic_end()) {
+                platform::set_cursor_pos(saved.0, saved.1);
             }
-        } else {
-            take_synthetic_end();
         }
     }
 }
@@ -263,16 +453,20 @@ struct SyntheticPointerGuard;
 
 impl SyntheticPointerGuard {
     fn enter() -> Self {
-        SYNTHETIC_POINTER_ACTIVE.store(true, Ordering::Release);
+        SYNTHETIC_POINTER_COUNT.fetch_add(1, Ordering::AcqRel);
         Self
     }
 }
 
 impl Drop for SyntheticPointerGuard {
     fn drop(&mut self) {
-        if BATCH_CURSOR_STATE.lock().is_none() {
-            SYNTHETIC_POINTER_ACTIVE.store(false, Ordering::Release);
-        }
+        // Saturating: a guard must never underflow the refcount and
+        // leave the flag stuck on for the next gesture.
+        let _ = SYNTHETIC_POINTER_COUNT.try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |n| Some(n.saturating_sub(1)),
+        );
     }
 }
 
@@ -338,7 +532,9 @@ pub fn compute_eased_relative_steps(
     steps: i32,
     easing: EaseCurve,
 ) -> Vec<(i32, i32)> {
-    let n = steps.max(1);
+    // Cap: steps is model-supplied via DragOptions; an unbounded value
+    // would allocate an unbounded Vec before any platform clamp runs.
+    let n = steps.clamp(1, 10_000);
     let mut out = Vec::with_capacity(n as usize);
     let mut acc_x = 0i32;
     let mut acc_y = 0i32;
@@ -354,7 +550,7 @@ pub fn compute_eased_relative_steps(
         } else {
             ((total_dy as f64) * u).round() as i32
         };
-        out.push((target_x - acc_x, target_y - acc_y));
+        out.push((coord_delta(target_x, acc_x), coord_delta(target_y, acc_y)));
         acc_x = target_x;
         acc_y = target_y;
     }
@@ -419,6 +615,71 @@ pub fn mouse_draw_strokes(
     mouse_draw_strokes_tracked(window, strokes, smooth, None)
 }
 
+/// Partial-draw honesty: a failure or cancellation after some strokes
+/// landed must say how many of how many are already on the canvas, or
+/// the planner retries the whole batch and double-draws the completed
+/// strokes. Zero drawn keeps the bare cause (nothing to protect).
+pub(crate) fn draw_partial_error(drawn: usize, total: usize, cause: anyhow::Error) -> anyhow::Error {
+    if drawn == 0 {
+        cause
+    } else {
+        anyhow!(
+            "Drew {drawn} of {total} stroke(s) before failing; those {drawn} stroke(s) are \
+             already on the canvas — do not redraw them; the interrupted stroke may be partially \
+             drawn, so inspect before retrying the remaining {} stroke(s). \
+             Cause: {cause:#}",
+            total.saturating_sub(drawn)
+        )
+    }
+}
+
+/// Partial double-click honesty: the first click already landed, so
+/// a failure on the second must never read as "nothing happened" —
+/// a blind retry of the double-click delivers a third click
+/// (triple-click: select paragraph / open-and-close).
+pub(crate) fn click_partial_error(completed: usize, total: usize, cause: anyhow::Error) -> anyhow::Error {
+    if completed == 0 {
+        cause
+    } else {
+        anyhow!(
+            "Click {completed} of {total} already landed before failing; do not retry as a \
+             {total}-click — inspect first, then send only the remaining click if still needed. \
+             Cause: {cause:#}"
+        )
+    }
+}
+
+/// Partial typing honesty: characters before the failure are already
+/// in the field; a whole-string retry duplicates the prefix.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn type_partial_error(typed: usize, total: usize, cause: anyhow::Error) -> anyhow::Error {
+    if typed == 0 {
+        cause
+    } else {
+        anyhow!(
+            "Typed {typed} of {total} character(s) before failing; that prefix is already in \
+             the field — do not retype the whole string. Cause: {cause:#}"
+        )
+    }
+}
+
+/// End-of-batch verdict: skipped invalid strokes make the batch a
+/// partial success, which must never surface as a plain Ok the
+/// planner reads as "all strokes drawn".
+pub(crate) fn draw_finish(drawn: usize, total: usize, skipped: usize) -> Result<usize> {
+    if drawn == 0 {
+        return Err(anyhow!("no valid strokes (>= 2 points) to draw; drew 0 of {total} stroke(s)"));
+    }
+    if skipped > 0 {
+        return Err(anyhow!(
+            "Drew {drawn} of {total} stroke(s); {skipped} invalid stroke(s) (< 2 points) were \
+             skipped and not drawn. The {drawn} drawn stroke(s) are already on the canvas — \
+             do not redraw them."
+        ));
+    }
+    Ok(drawn)
+}
+
 pub fn mouse_draw_strokes_tracked(
     window: isize,
     strokes: &[Vec<(i32, i32)>],
@@ -429,28 +690,66 @@ pub fn mouse_draw_strokes_tracked(
 }
 
 /// Subdivides a polyline so consecutive points are spaced at most `max_step_px` apart.
+/// Hard bound on resampled stroke vertices. Points are model-supplied
+/// and every vertex becomes a synthetic input event (one SendInput
+/// packet per stroke on Windows): an unbounded polyline allocated an
+/// unbounded packet and held the button for its whole length with no
+/// cancellation point. Past the bound the spacing grows instead, so
+/// shape and endpoints survive and only vertex density drops.
+pub(crate) const MAX_STROKE_POINTS: usize = 8192;
+
+fn bounded_step_px(pts: &[(i32, i32)], requested: f64) -> f64 {
+    // NaN/inf spacing from a model must not poison the subdivision
+    // count (`as usize` of NaN is 0, of inf is usize::MAX).
+    let step = if requested.is_finite() { requested.max(4.0) } else { 4.0 };
+    let total: f64 = pts
+        .windows(2)
+        .map(|w| coord_distance(w[0].0, w[0].1, w[1].0, w[1].1))
+        .sum();
+    step.max(total / MAX_STROKE_POINTS as f64)
+}
+
+/// Uniformly decimate an over-long point list to the stroke bound,
+/// endpoints exact. Spacing alone cannot bound output: 100k points
+/// 1px apart each emit their segment endpoint however large the
+/// spacing grows.
+fn decimate(pts: &[(i32, i32)]) -> std::borrow::Cow<'_, [(i32, i32)]> {
+    if pts.len() <= MAX_STROKE_POINTS {
+        return std::borrow::Cow::Borrowed(pts);
+    }
+    let stride = pts.len().div_ceil(MAX_STROKE_POINTS);
+    let mut out: Vec<(i32, i32)> = pts.iter().step_by(stride).copied().collect();
+    if out.last() != pts.last() {
+        out.push(*pts.last().expect("non-empty"));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub fn subdivide_polyline(pts: &[(i32, i32)], max_step_px: f64) -> Vec<(i32, i32)> {
     if pts.len() < 2 {
         return pts.to_vec();
     }
-    let step_px = max_step_px.max(4.0);
-    let mut out = Vec::with_capacity(pts.len() * 2);
+    let pts = &decimate(pts);
+    let step_px = bounded_step_px(pts, max_step_px);
+    let mut out = Vec::with_capacity(pts.len().min(MAX_STROKE_POINTS));
     out.push(pts[0]);
     for win in pts.windows(2) {
         let (x0, y0) = win[0];
         let (x1, y1) = win[1];
-        let dist = ((x1 - x0) as f64).hypot((y1 - y0) as f64);
+        let dist = coord_distance(x0, y0, x1, y1);
         let n = ((dist / step_px).ceil() as usize).clamp(1, 80);
         for i in 1..=n {
             let t = i as f64 / n as f64;
-            let ix = (x0 as f64 + (x1 - x0) as f64 * t).round() as i32;
-            let iy = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
+            let ix = coord_lerp(x0, x1, t);
+            let iy = coord_lerp(y0, y1, t);
             if out.last().copied() != Some((ix, iy)) {
                 out.push((ix, iy));
             }
         }
     }
-    out
+    // Per-segment ceil can overshoot the spacing bound by up to one
+    // vertex per segment; decimation makes the bound strict.
+    decimate(&out).into_owned()
 }
 
 /// Smooth centripetal Catmull-Rom spline resampling for organic Paint/canvas strokes (clouds,
@@ -459,8 +758,10 @@ pub fn catmull_rom_resample(pts: &[(i32, i32)], spacing_px: f64) -> Vec<(i32, i3
     if pts.len() < 3 {
         return subdivide_polyline(pts, spacing_px);
     }
-    let step_px = spacing_px.max(4.0);
-    let mut out = Vec::with_capacity(pts.len() * 6);
+    let decimated = decimate(pts);
+    let pts = &decimated;
+    let step_px = bounded_step_px(pts, spacing_px);
+    let mut out = Vec::with_capacity(pts.len().min(MAX_STROKE_POINTS));
     out.push(pts[0]);
     let n = pts.len();
     for i in 0..(n - 1) {
@@ -468,18 +769,24 @@ pub fn catmull_rom_resample(pts: &[(i32, i32)], spacing_px: f64) -> Vec<(i32, i3
         let p1 = pts[i];
         let p2 = pts[i + 1];
         let p3 = if i + 2 >= n { pts[n - 1] } else { pts[i + 2] };
-        let chord = ((p2.0 - p1.0) as f64).hypot((p2.1 - p1.1) as f64);
-        let segs = ((chord / step_px).ceil() as usize).clamp(4, 32);
+        let chord = coord_distance(p1.0, p1.1, p2.0, p2.1);
+        // No per-segment floor: 100k tiny segments at a floor of 4
+        // would emit 400k vertices past the stroke bound. Short
+        // chords need one sample; long ones subdivide by spacing.
+        let floor = if n <= 64 { 4 } else { 1 };
+        let segs = ((chord / step_px).ceil() as usize).clamp(floor, 32);
         for s in 1..=segs {
             let t = s as f64 / segs as f64;
             let t2 = t * t;
             let t3 = t2 * t;
             let eval = |a: i32, b: i32, c: i32, d: i32| -> i32 {
+                // Widen first: `-a as f64` negates the i32 (overflow at MIN).
+                let (a, b, c, d) = (a as f64, b as f64, c as f64, d as f64);
                 let v = 0.5
-                    * ((2.0 * b as f64)
-                        + (-a as f64 + c as f64) * t
-                        + (2.0 * a as f64 - 5.0 * b as f64 + 4.0 * c as f64 - d as f64) * t2
-                        + (-a as f64 + 3.0 * b as f64 - 3.0 * c as f64 + d as f64) * t3);
+                    * ((2.0 * b)
+                        + (-a + c) * t
+                        + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2
+                        + (-a + 3.0 * b - 3.0 * c + d) * t3);
                 v.round() as i32
             };
             let pt = (eval(p0.0, p1.0, p2.0, p3.0), eval(p0.1, p1.1, p2.1, p3.1));
@@ -488,7 +795,7 @@ pub fn catmull_rom_resample(pts: &[(i32, i32)], spacing_px: f64) -> Vec<(i32, i3
             }
         }
     }
-    out
+    decimate(&out).into_owned()
 }
 
 /// Generates a closed smooth circle/ellipse polyline around `(cx, cy)`.
@@ -590,14 +897,29 @@ mod tests {
         assert!(ensure_foreground_pointer_allowed(true, "drag").is_err());
         assert!(ensure_foreground_pointer_allowed(false, "drag").is_ok());
 
-        // Registry tracking + emergency release leaves zero held inputs
+        // Registry tracking + emergency release leaves zero held inputs.
+        // Nested registrations of the same input are each tracked: the
+        // inner release must not untrack the outer hold (emergency Stop
+        // would miss it), and a stale guard dropping after an emergency
+        // release must not untrack a newer gesture's same input.
         let shift = if cfg!(windows) { 0x10 } else { 56 };
-        track_key_down(shift);
-        track_button_down(MouseButton::Middle);
-        assert_eq!(held_inputs_count(), (1, 1));
+        let outer_key = track_key_down(shift);
+        let inner_key = track_key_down(shift);
+        let outer_btn = track_button_down(MouseButton::Middle);
+        let inner_btn = track_button_down(MouseButton::Middle);
+        assert_eq!(held_inputs_count(), (2, 2));
+        assert!(untrack_key(inner_key));
+        assert!(untrack_button(inner_btn));
+        assert_eq!(held_inputs_count(), (1, 1), "outer hold still tracked");
         let released = emergency_release_all_inputs();
-        assert_eq!(released, (1, 1));
+        assert_eq!(released, (1, 1), "one up per distinct input");
         assert_eq!(held_inputs_count(), (0, 0));
+        assert!(!untrack_key(outer_key), "already emergency-released");
+        assert!(!untrack_button(outer_btn));
+        let fresh_key = track_key_down(shift);
+        assert!(!untrack_key(outer_key), "stale token cannot untrack the fresh hold");
+        assert_eq!(held_inputs_count(), (1, 0));
+        assert!(untrack_key(fresh_key));
     }
     #[test]
     fn cursor_restore_only_while_still_at_synthetic_end() {
@@ -605,10 +927,142 @@ mod tests {
         assert!(at_synthetic_end((102, 198), (100, 200)), "within 2px");
         assert!(!at_synthetic_end((103, 200), (100, 200)), "user moved it");
         assert!(!at_synthetic_end((100, 190), (100, 200)));
-        assert!(may_restore_cursor(Some((101, 200)), Some((100, 200))));
-        assert!(!may_restore_cursor(Some((400, 200)), Some((100, 200))));
-        assert!(may_restore_cursor(None, Some((100, 200))));
-        assert!(may_restore_cursor(Some((400, 200)), None));
+        let saved = (10, 10);
+        assert!(may_restore_cursor(saved, Some((101, 200)), Some((100, 200))));
+        assert!(!may_restore_cursor(saved, Some((400, 200)), Some((100, 200))));
+        // Never restore blind: unreadable pointer, or a pointer that
+        // moved during a hotkey-only batch (no synthetic end), is the
+        // user taking their mouse back.
+        assert!(!may_restore_cursor(saved, None, Some((100, 200))));
+        assert!(!may_restore_cursor(saved, Some((400, 200)), None));
+        assert!(may_restore_cursor(saved, Some((11, 10)), None), "never moved");
+    }
+
+    #[test]
+    fn glide_path_travels_visibly_and_lands_exactly() {
+        assert_eq!(&*glide_path((100, 100), (101, 100)), &[(101, 100)]);
+        let path = glide_path((0, 0), (1600, 900));
+        assert!(path.len() >= 4 && path.len() <= 10, "bounded frames: {}", path.len());
+        assert_eq!(path.last().copied(), Some((1600, 900)));
+        assert!(path.windows(2).all(|w| w[0] != w[1]), "no duplicate frames");
+        assert!(
+            path.windows(2).all(|w| w[1].0 >= w[0].0 && w[1].1 >= w[0].1),
+            "monotonic progress, no backtracking"
+        );
+        // Negative multi-monitor travel lands exactly too.
+        let path = glide_path((500, 500), (-1200, -800));
+        assert_eq!(path.last().copied(), Some((-1200, -800)));
+        assert!(path.windows(2).all(|w| w[1].0 <= w[0].0 && w[1].1 <= w[0].1));
+        // Extreme coordinates must not overflow the delta arithmetic.
+        let path = glide_path((i32::MIN + 5, 0), (i32::MAX - 5, 0));
+        assert_eq!(path.last().copied(), Some((i32::MAX - 5, 0)));
+        // Stack-bounded at every distance: no per-click allocation.
+        for d in [0, 3, 50, 440, 1100, 4000, 100_000] {
+            let path = glide_path((0, 0), (d, d / 2));
+            assert!(path.len() <= 11 && path.last().copied() == Some((d, d / 2)));
+        }
+    }
+
+    #[test]
+    fn utf16_class_names_compare_without_allocating() {
+        let shell: Vec<u16> = "Shell_TrayWnd".encode_utf16().collect();
+        assert!(utf16_eq_ascii(&shell, "Shell_TrayWnd"));
+        assert!(!utf16_eq_ascii(&shell, "Shell_TrayWn"));
+        assert!(!utf16_eq_ascii(&shell, "shell_traywnd"));
+        assert!(!utf16_eq_ascii(&[], "Progman"));
+        assert!(utf16_eq_ascii(&[], ""));
+    }
+
+    #[test]
+    fn double_click_gap_counts_revalidation_and_held_token_tracks_stop() {
+        assert_eq!(double_click_gap_remaining_ms(0), DOUBLE_CLICK_GAP_MS);
+        assert_eq!(double_click_gap_remaining_ms(25), DOUBLE_CLICK_GAP_MS - 25);
+        assert_eq!(double_click_gap_remaining_ms(10_000), 0);
+        let token = track_button_down(MouseButton::Left);
+        assert!(button_still_held(token));
+        assert!(untrack_button(token));
+        assert!(!button_still_held(token), "drained token = gesture stopped");
+    }
+
+    #[test]
+    fn glide_pacing_sleeps_between_frames_not_after_arrival() {
+        // The caller's hover dwell covers arrival; sleeping after the
+        // final glide frame only delays every click.
+        assert_eq!(glide_step_sleep_ms(0, 1), 0);
+        assert_eq!(glide_step_sleep_ms(0, 4), GLIDE_STEP_MS);
+        assert_eq!(glide_step_sleep_ms(2, 4), GLIDE_STEP_MS);
+        assert_eq!(glide_step_sleep_ms(3, 4), 0);
+    }
+
+    #[test]
+    fn drag_drop_releases_at_the_requested_point_and_kick_never_overshoots() {
+        // The nudge that wakes the drop zone must return to the exact
+        // requested point before release: releasing 3px right drops
+        // onto the neighbouring tab/control on narrow targets.
+        assert_eq!(drag_drop_nudge_points(500, 300), [(503, 300), (500, 300)]);
+        assert_eq!(drag_drop_nudge_points(i32::MAX, 0)[0].0, i32::MAX);
+        // A short drag's kick must not travel past its own target.
+        assert!(drag_drop_kick_px(8.0) <= 8.0);
+        assert!(drag_drop_kick_px(10_000.0) <= 24.0);
+        assert!(drag_drop_kick_px(100.0) >= 12.0);
+    }
+
+    #[test]
+    fn extreme_coordinates_never_overflow_drag_math() {
+        // tx - fx at opposite extremes: clamped delta, finite distance,
+        // interpolation lands on both endpoints and the midpoint.
+        assert_eq!(coord_delta(i32::MAX, i32::MIN), i32::MAX);
+        assert_eq!(coord_delta(i32::MIN, i32::MAX), i32::MIN);
+        assert_eq!(coord_delta(500, 200), 300);
+        assert!(coord_distance(i32::MIN, i32::MIN, i32::MAX, i32::MAX).is_finite());
+        assert_eq!(coord_lerp(i32::MIN, i32::MAX, 0.0), i32::MIN);
+        assert_eq!(coord_lerp(i32::MIN, i32::MAX, 1.0), i32::MAX);
+        assert_eq!(coord_lerp(i32::MIN, i32::MAX, 0.5), -1); // exact midpoint is -0.5
+        assert!(at_synthetic_end((i32::MAX, 0), (i32::MAX - 1, 0)));
+        assert!(!at_synthetic_end((i32::MAX, 0), (i32::MIN, 0)));
+        // Steps are model-supplied: capped, exact sum preserved.
+        let steps = compute_eased_relative_steps(i32::MAX, i32::MIN, i32::MAX, EaseCurve::EaseInOut);
+        assert_eq!(steps.len(), 10_000);
+        assert_eq!(steps.iter().map(|s| s.0 as i64).sum::<i64>(), i32::MAX as i64);
+        assert_eq!(steps.iter().map(|s| s.1 as i64).sum::<i64>(), i32::MIN as i64);
+        // Polyline subdivision / spline across extremes stay in range
+        // and end exactly at the target.
+        let sub = subdivide_polyline(&[(i32::MIN, 0), (i32::MAX, 0)], 8.0);
+        assert_eq!(sub.last().copied(), Some((i32::MAX, 0)));
+        let spline = catmull_rom_resample(&[(i32::MIN, i32::MIN), (0, 0), (i32::MAX, i32::MAX)], 8.0);
+        assert_eq!(spline.last().copied(), Some((i32::MAX, i32::MAX)));
+    }
+
+    #[test]
+    fn synthetic_pointer_flag_is_refcounted() {
+        assert!(!is_synthetic_pointer_active());
+        let outer = SyntheticPointerGuard::enter();
+        {
+            let _inner = SyntheticPointerGuard::enter();
+            assert!(is_synthetic_pointer_active());
+        }
+        assert!(is_synthetic_pointer_active(), "inner drop must not clear the outer gesture");
+        drop(outer);
+        assert!(!is_synthetic_pointer_active());
+    }
+
+    #[test]
+    fn huge_polylines_resample_bounded_and_keep_endpoints() {
+        // 100k model points: output stays bounded, endpoints exact,
+        // and NaN/inf spacing cannot poison the subdivision count.
+        let pts: Vec<(i32, i32)> = (0..100_000).map(|i| (i, i % 97)).collect();
+        for spacing in [8.0, f64::NAN, f64::INFINITY, -1.0] {
+            let sub = subdivide_polyline(&pts, spacing);
+            assert!(sub.len() <= MAX_STROKE_POINTS + pts.len().min(2) + 2, "{} at {spacing}", sub.len());
+            assert_eq!(sub.first().copied(), Some((0, 0)));
+            assert_eq!(sub.last().copied(), Some((99_999, 99_999 % 97)));
+            let spline = catmull_rom_resample(&pts, spacing);
+            assert!(spline.len() <= MAX_STROKE_POINTS + 2, "{} at {spacing}", spline.len());
+            assert_eq!(spline.last().copied(), Some((99_999, 99_999 % 97)));
+        }
+        // Ordinary strokes keep their density.
+        let curve = catmull_rom_resample(&[(100, 100), (150, 60), (200, 100), (250, 60)], 10.0);
+        assert!(curve.len() >= 15);
     }
 
     #[test]
@@ -672,4 +1126,30 @@ fn split_combo(combo: &str) -> Result<Vec<String>> {
 
 pub fn focus_window_by_hwnd(hwnd_raw: isize) -> Result<()> {
     manage_window_hwnd(hwnd_raw, WindowAction::Focus)
+}
+
+#[cfg(test)]
+mod draw_partial_tests {
+    use super::*;
+
+    #[test]
+    fn partial_draw_reports_completed_count_and_skips_never_read_as_full() {
+        let err = draw_partial_error(2, 5, anyhow!("Drawing cancelled")).to_string();
+        assert!(err.contains("Drew 2 of 5"), "{err}");
+        assert!(err.contains("do not redraw"), "{err}");
+        assert!(err.contains("remaining 3"), "{err}");
+        // Nothing drawn: bare cause, no invented progress.
+        assert_eq!(draw_partial_error(0, 5, anyhow!("boom")).to_string(), "boom");
+        // Same honesty for a half-landed double-click / typed prefix.
+        let err = click_partial_error(1, 2, anyhow!("window moved")).to_string();
+        assert!(err.contains("1 of 2") && err.contains("do not retry"), "{err}");
+        assert_eq!(click_partial_error(0, 2, anyhow!("boom")).to_string(), "boom");
+        let err = type_partial_error(7, 20, anyhow!("blocked")).to_string();
+        assert!(err.contains("7 of 20") && err.contains("do not retype"), "{err}");
+        assert_eq!(type_partial_error(0, 20, anyhow!("boom")).to_string(), "boom");
+        assert_eq!(draw_finish(5, 5, 0).unwrap(), 5);
+        let err = draw_finish(3, 5, 2).unwrap_err().to_string();
+        assert!(err.contains("Drew 3 of 5") && err.contains("2 invalid"), "{err}");
+        assert!(draw_finish(0, 2, 2).unwrap_err().to_string().contains("drew 0 of 2"));
+    }
 }

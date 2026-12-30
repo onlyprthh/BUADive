@@ -2,7 +2,7 @@
 mod wayland;
 use super::*;
 use crate::screenshot::DESKTOP;
-use anyhow::{bail, ensure};
+use anyhow::{anyhow, bail, ensure};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use wayland::Event;
@@ -56,7 +56,7 @@ pub(super) fn release(keys: &[u16], buttons: &[MouseButton]) {
     }
 }
 #[derive(Default)]
-struct HeldKeys(Vec<u16>);
+struct HeldKeys(Vec<(u64, u16)>);
 impl HeldKeys {
     fn press(keys: Vec<u16>) -> Result<Self> {
         let mut held = Self::default();
@@ -65,8 +65,10 @@ impl HeldKeys {
             if k == 1 {
                 hold_synthetic_escape(450);
             }
-            track_key_down(k);
-            held.0.push(k);
+            // Tracked (tokenised) before the down is sent, so a partial
+            // failure still releases, and emergency Stop can find it.
+            let token = track_key_down(k);
+            held.0.push((token, k));
             key_event(k, true)?;
             if matches!(k, 29 | 42 | 54 | 56 | 97 | 125 | 126) {
                 pause(10);
@@ -77,39 +79,66 @@ impl HeldKeys {
 }
 impl Drop for HeldKeys {
     fn drop(&mut self) {
-        release(&self.0, &[]);
-        for &k in &self.0 {
-            untrack_key(k);
-        }
+        // Only registrations emergency release has not already drained
+        // get an up here; a stale up could release a newer gesture.
+        let keys: Vec<u16> = self
+            .0
+            .iter()
+            .filter(|&&(token, _)| untrack_key(token))
+            .map(|&(_, k)| k)
+            .collect();
+        release(&keys, &[]);
     }
 }
 struct Held {
     button: MouseButton,
+    token: u64,
     _keys: HeldKeys,
 }
 impl Held {
     fn press(button: MouseButton, _x: i32, _y: i32, keys: Vec<u16>) -> Result<Self> {
         require_access()?;
-        let held = Self {
-            button,
-            _keys: HeldKeys::press(keys)?,
-        };
-        track_button_down(button);
+        let keys = HeldKeys::press(keys)?;
+        let token = track_button_down(button);
+        let held = Self { button, token, _keys: keys };
         button_event(button, true)?;
         Ok(held)
     }
-    fn drag(&mut self, x: i32, y: i32) -> Result<()> {
+    fn ensure_held(&self) -> Result<()> {
         ensure!(
-            HELD_BUTTONS.lock().contains(&self.button),
-            "Gesture stopped"
+            button_still_held(self.token),
+            "gesture stopped mid-drag; button already released at an intermediate \
+             point, so the item may have dropped there — inspect before retrying"
         );
+        Ok(())
+    }
+    fn drag(&mut self, x: i32, y: i32) -> Result<()> {
+        self.ensure_held()?;
         move_to(x, y)
     }
 }
 impl Drop for Held {
     fn drop(&mut self) {
-        release(&[], &[self.button]);
-        untrack_button(self.button)
+        if untrack_button(self.token) {
+            release(&[], &[self.button]);
+        }
+    }
+}
+
+/// Travel visibly to `(x, y)` in eased frames instead of teleporting:
+/// the user watches the real pointer arrive before the click lands.
+fn glide_to(x: i32, y: i32) -> Result<()> {
+    match cursor_pos() {
+        Some(from) => {
+            let path = glide_path(from, (x, y));
+            for (i, (px, py)) in path.iter().copied().enumerate() {
+                move_to(px, py)?;
+                note_synthetic_end(px, py);
+                pause(glide_step_sleep_ms(i, path.len()));
+            }
+            Ok(())
+        }
+        None => move_to(x, y),
     }
 }
 
@@ -135,21 +164,44 @@ fn focus_if_given(window: isize) -> Result<()> {
 pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> Result<()> {
     check_target(window, x, y)?;
     focus_if_given(window)?;
-    let _restore = RestorePointer::new();
-    move_to(x, y)?;
-    for _ in 0..if double { 2 } else { 1 } {
-        let _held = Held::press(
-            if right {
-                MouseButton::Right
-            } else {
-                MouseButton::Left
-            },
-            x,
-            y,
-            vec![],
-        )?;
-        pause(12);
+    // Leave the pointer at the target (visible mode): restoring it a
+    // frame after the click is a teleport flicker. BatchCursorScope
+    // callers still restore on scope drop.
+    let _guard = SyntheticPointerGuard::enter();
+    glide_to(x, y)?;
+    pause(CLICK_HOVER_DWELL_MS);
+    let total = if double { 2 } else { 1 };
+    for i in 0..total {
+        // Press-time revalidation (Windows parity): the pre-glide
+        // check goes stale during glide+dwell; a window that moved,
+        // closed or was covered must not receive the press.
+        // Revalidate before the gap sleep, counting its duration
+        // toward the gap (see double_click_gap_remaining_ms):
+        // enumerating every window after a full gap sleep pushed
+        // the second press past the double-click threshold.
+        let press = (|| -> Result<()> {
+            let started = Instant::now();
+            check_target(window, x, y)?;
+            if i > 0 {
+                pause(double_click_gap_remaining_ms(started.elapsed().as_millis() as u64));
+            }
+            let held = Held::press(
+                if right {
+                    MouseButton::Right
+                } else {
+                    MouseButton::Left
+                },
+                x,
+                y,
+                vec![],
+            )?;
+            pause(CLICK_PRESS_MS);
+            drop(held);
+            Ok(())
+        })();
+        press.map_err(|e| click_partial_error(i, total, e))?;
     }
+    note_synthetic_end(x, y);
     Ok(())
 }
 pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i32) -> Result<()> {
@@ -162,8 +214,11 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
     };
     check_target(window, x, y)?;
     focus_if_given(window)?;
-    let _restore = RestorePointer::new();
-    move_to(x, y)?;
+    // Visible mode: glide there and leave the pointer at the scroll
+    // point, like a click. Restoring it a frame later is the flicker.
+    let _guard = SyntheticPointerGuard::enter();
+    glide_to(x, y)?;
+    check_target(window, x, y)?;
     let count = ticks.clamp(1, 12);
     for i in 0..count {
         if !wayland::send(Event::Scroll(axis, sign))? {
@@ -173,6 +228,7 @@ pub fn mouse_scroll(window: isize, (x, y): (i32, i32), direction: &str, ticks: i
             pause(8);
         }
     }
+    note_synthetic_end(x, y);
     Ok(())
 }
 pub fn send_hotkey(combo: &str) -> Result<()> {
@@ -227,31 +283,6 @@ impl<F: Fn() -> bool> Watch<F> {
     }
 }
 
-/// Puts the pointer back unless a surrounding batch will do it.
-struct RestorePointer(
-    Option<(i32, i32)>,
-    #[allow(dead_code)] SyntheticPointerGuard,
-);
-
-impl RestorePointer {
-    fn new() -> Self {
-        let in_batch = BATCH_CURSOR_STATE.lock().is_some();
-        Self(
-            if in_batch { None } else { cursor_pos() },
-            SyntheticPointerGuard::enter(),
-        )
-    }
-}
-
-impl Drop for RestorePointer {
-    fn drop(&mut self) {
-        if let Some((x, y)) = self.0 {
-            std::thread::sleep(Duration::from_millis(20));
-            set_cursor_pos(x, y);
-        }
-    }
-}
-
 static TOUCH: buadive_core::linux::Worker =
     buadive_core::linux::Worker::new(include_str!("touch.py"), 4);
 
@@ -283,7 +314,7 @@ pub async fn independent_score_tap(
     confirm: impl FnOnce(u64, &[u8]) -> Result<bool>,
 ) -> Result<(String, bool)> {
     let r = window.rect;
-    let radius = 180.min(x - r.left).min(r.right - x).min(y - r.top).min(r.bottom - y);
+    let radius = 180i64.min(x as i64 - r.left as i64).min(r.right as i64 - x as i64).min(y as i64 - r.top as i64).min(r.bottom as i64 - y as i64) as i32;
     ensure!(window.hwnd != 0 && window.is_foreground && !buadive_uia::is_self_window(window)
         && radius >= 96, "Game target outside the active window");
     require_access()?;
@@ -326,14 +357,29 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     if window == 0 || crate::screenshot::foreground_hwnd() != Some(window) {
         bail!("Target window changed before tap.");
     }
-    mouse_click(window, x, y, false, false)
+    // Pointer-independent fallback: unlike a visible-mode click (which
+    // leaves the pointer at the target), a tap must put the user's
+    // pointer back — but only while it is still at the tap point, so a
+    // user who grabbed their mouse mid-tap is never yanked.
+    let saved = cursor_pos();
+    let result = mouse_click(window, x, y, false, false);
+    note_synthetic_end(x, y);
+    if let (Some((sx, sy)), Some(current)) = (saved, cursor_pos()) {
+        if at_synthetic_end(current, (x, y)) {
+            set_cursor_pos(sx, sy);
+        }
+    }
+    result
 }
 
 pub fn hover_point(window: isize, x: i32, y: i32) -> Result<()> {
     check_target(window, x, y)?;
     focus_if_given(window)?;
-    move_to(x, y)?;
-    pause(5);
+    let _guard = SyntheticPointerGuard::enter();
+    glide_to(x, y)?;
+    check_target(window, x, y)?;
+    note_synthetic_end(x, y);
+    pause(40);
     Ok(())
 }
 
@@ -365,7 +411,7 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
         .hold_ms
         .unwrap_or(if slow { 36 } else { 14 })
         .clamp(6, 500);
-    let distance = ((tx - fx) as f64).hypot((ty - fy) as f64);
+    let distance = coord_distance(fx, fy, tx, ty);
     let steps = opts
         .steps
         .unwrap_or(((distance / 12.0).ceil() as i32).clamp(12, 48))
@@ -376,15 +422,18 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     };
     let watch = Watch::new(window, cancelled);
 
-    let _restore = RestorePointer::new();
-    move_to(fx, fy)?;
+    let _guard = SyntheticPointerGuard::enter();
+    glide_to(fx, fy)?;
     pause(18);
+    watch.check("drag")?;
+    check_target(window, fx, fy)?;
     let mut held = Held::press(button, fx, fy, keys)?;
     pause(hold_ms);
     let (mut x, mut y) = (fx, fy);
-    for (dx, dy) in compute_eased_relative_steps(tx - fx, ty - fy, steps, opts.easing) {
+    for (dx, dy) in compute_eased_relative_steps(coord_delta(tx, fx), coord_delta(ty, fy), steps, opts.easing) {
         watch.check("drag")?;
-        (x, y) = (x + dx, y + dy);
+        held.ensure_held()?;
+        (x, y) = (x.saturating_add(dx), y.saturating_add(dy));
         if relative {
             motion(dx, dy)?;
         } else {
@@ -398,6 +447,7 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     pause(24);
     drop(held);
     pause(16);
+    note_synthetic_end(x, y);
     Ok(())
 }
 
@@ -465,16 +515,17 @@ pub fn mouse_drag_drop_tracked(
 ) -> Result<()> {
     check_target(src_hwnd, fx, fy)?;
     focus_if_given(src_hwnd)?;
-    let _restore = RestorePointer::new();
-    move_to(fx, fy)?;
+    let _guard = SyntheticPointerGuard::enter();
+    glide_to(fx, fy)?;
     pause(18);
+    check_target(src_hwnd, fx, fy)?;
     let mut held = Held::press(MouseButton::Left, fx, fy, Vec::new())?;
     pause(120);
 
     let mut glide =
         |(ax, ay): (i32, i32), (bx, by): (i32, i32), steps: i32, ms: u64| -> Result<()> {
             for i in 1..=steps {
-                let (x, y) = (ax + (bx - ax) * i / steps, ay + (by - ay) * i / steps);
+                let (x, y) = (coord_lerp(ax, bx, i as f64 / steps as f64), coord_lerp(ay, by, i as f64 / steps as f64));
                 held.drag(x, y)?;
                 if let Some(c) = cursor {
                     c.follow(x, y);
@@ -483,11 +534,11 @@ pub fn mouse_drag_drop_tracked(
             }
             Ok(())
         };
-    let distance = ((tx - fx) as f64).hypot((ty - fy) as f64).max(1.0);
+    let distance = coord_distance(fx, fy, tx, ty).max(1.0);
     let kick = (24.0 / distance).min(0.5);
     let start = (
-        fx + ((tx - fx) as f64 * kick) as i32,
-        fy + ((ty - fy) as f64 * kick) as i32,
+        coord_lerp(fx, tx, kick),
+        coord_lerp(fy, ty, kick),
     );
     glide((fx, fy), start, 6, 10)?;
     if let Some(window) = dst_hwnd.filter(|&h| h != 0 && h != src_hwnd) {
@@ -500,11 +551,17 @@ pub fn mouse_drag_drop_tracked(
         ((distance / 30.0).ceil() as i32).clamp(20, 44),
         8,
     )?;
-    // Drop zones appear only after the item rests over them.
+    // Drop zones appear only after the item rests over them. Nudge to
+    // wake the zone, then return to the exact point before release.
     pause(200);
-    glide((tx, ty), (tx + 3, ty), 1, 40)?;
+    let mut at = (tx, ty);
+    for (i, point) in drag_drop_nudge_points(tx, ty).into_iter().enumerate() {
+        glide(at, point, 1, if i == 0 { 40 } else { 16 })?;
+        at = point;
+    }
     drop(held);
     pause(45);
+    note_synthetic_end(tx, ty);
     Ok(())
 }
 
@@ -530,8 +587,9 @@ pub fn mouse_multi_drag_drop_tracked(
     pause(40);
     for &(px, py) in &points[1..] {
         check_target(src_hwnd, px, py)?;
-        move_to(px, py)?;
+        glide_to(px, py)?;
         pause(10);
+        check_target(src_hwnd, px, py)?;
         let held = Held::press(MouseButton::Left, px, py, ctrl_keys.clone())?;
         pause(20);
         drop(held);
@@ -557,28 +615,44 @@ pub fn draw_paced(
     // Apps merge drag events that arrive within one frame, which would cut corners.
     let step_ms = if browser { 12 } else { 5 };
     let mut drawn = 0;
-    for raw in strokes.iter().filter(|s| s.len() >= 2) {
+    let mut skipped = 0;
+    for raw in strokes {
+        if cancelled() {
+            return Err(draw_partial_error(drawn, strokes.len(), anyhow!("Drawing cancelled")));
+        }
+        if raw.len() < 2 {
+            skipped += 1;
+            continue;
+        }
         let dense = if smooth && raw.len() >= 3 {
             catmull_rom_resample(raw, 14.0)
         } else {
             subdivide_polyline(raw, 16.0)
         };
         let [first, rest @ ..] = dense.as_slice() else {
+            skipped += 1;
             continue;
         };
         if rest.is_empty() {
+            skipped += 1;
             continue;
         }
-        check_target(window, first.0, first.1)?;
-        move_to(first.0, first.1)?;
+        check_target(window, first.0, first.1)
+            .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
+        glide_to(first.0, first.1)
+            .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
         pause(8);
-        let mut held = Held::press(MouseButton::Left, first.0, first.1, Vec::new())?;
+        check_target(window, first.0, first.1)
+            .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
+        let mut held = Held::press(MouseButton::Left, first.0, first.1, Vec::new())
+            .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
         pause(8);
         for &(x, y) in rest {
             if cancelled() {
-                bail!("Drawing cancelled");
+                bail!(draw_partial_error(drawn, strokes.len(), anyhow!("Drawing cancelled")));
             }
-            held.drag(x, y)?;
+            held.drag(x, y)
+                .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
             if let Some(c) = cursor {
                 c.follow(x, y);
             }
@@ -588,10 +662,7 @@ pub fn draw_paced(
         pause(12);
         drawn += 1;
     }
-    if drawn == 0 {
-        bail!("no valid strokes (>= 2 points) to draw");
-    }
-    Ok(drawn)
+    draw_finish(drawn, strokes.len(), skipped)
 }
 
 pub fn foreground_window_rect() -> Option<(isize, i32, i32, i32, i32)> {

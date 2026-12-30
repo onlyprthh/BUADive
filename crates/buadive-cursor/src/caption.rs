@@ -4,7 +4,7 @@ use crate::panel::{escape_down, main_scale, monitor_at, Panel};
 use crate::screenshot::capture_without;
 use crate::typography::{draw_outlined, inter, measure_text};
 use fontdue::Font;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
@@ -21,6 +21,7 @@ const FADE: f32 = 0.25;
 /// Pause between words.
 const PACE: Duration = Duration::from_millis(40);
 
+#[derive(Debug, PartialEq)]
 enum Message {
     /// An answer so far. More may follow.
     Part(String),
@@ -50,16 +51,38 @@ pub fn clear_caption() {
 }
 
 fn send(message: Message) {
-    static CAPTION: OnceLock<mpsc::Sender<Message>> = OnceLock::new();
-    let tx = CAPTION.get_or_init(|| {
-        let (tx, rx) = mpsc::channel();
-        let spawned = std::thread::Builder::new().name("buadive-caption".into()).spawn(move || run(rx));
-        if let Err(e) = spawned {
-            tracing::warn!("Answer text could not start: {e}");
+    // Sender slot, not a bare OnceLock: a loop that died (panel
+    // creation failure, spawn failure) used to leave a dead sender
+    // stored forever, silently swallowing every later caption.
+    static CAPTION: OnceLock<Mutex<Option<mpsc::Sender<Message>>>> = OnceLock::new();
+    let slot = CAPTION.get_or_init(|| Mutex::new(None));
+    let sender = |force_new: bool| -> Option<mpsc::Sender<Message>> {
+        let mut slot = slot.lock().unwrap();
+        if !force_new {
+            if let Some(tx) = slot.as_ref() {
+                return Some(tx.clone());
+            }
         }
-        tx
-    });
-    let _ = tx.send(message);
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().name("buadive-caption".into()).spawn(move || run(rx)) {
+            Ok(_) => {
+                *slot = Some(tx.clone());
+                Some(tx)
+            }
+            Err(e) => {
+                tracing::warn!("Answer text could not start: {e}");
+                *slot = None;
+                None
+            }
+        }
+    };
+    if let Some(tx) = sender(false) {
+        if let Err(mpsc::SendError(message)) = tx.send(message) {
+            if let Some(tx) = sender(true) {
+                let _ = tx.send(message);
+            }
+        }
+    }
 }
 
 /// How often the place is checked while text is showing.
@@ -177,6 +200,27 @@ fn continues(old: &[String], new: &[String]) -> bool {
         && new[before.len()].strip_prefix(last.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
+
+/// Coalesce a drained burst to its last message. Every Part carries
+/// the full text so far, so an earlier Part/Whole in the same burst
+/// is already superseded; processing the queue one message per frame
+/// let fast streaming grow it unboundedly (each entry a full copy of
+/// the answer) and lagged the caption behind stale prefixes. A Clear
+/// anywhere before the last message is reported separately: it resets
+/// the Esc-dismissed state, which dropping it would silently keep.
+fn coalesce_burst(first: Message, rest: impl Iterator<Item = Message>) -> (Message, bool) {
+    let mut cleared = matches!(first, Message::Clear);
+    let mut last = first;
+    for msg in rest {
+        if matches!(last, Message::Clear) {
+            cleared = true;
+        }
+        last = msg;
+    }
+    let cleared = cleared && !matches!(last, Message::Clear);
+    (last, cleared)
+}
+
 fn run(rx: mpsc::Receiver<Message>) {
     let Ok(panel) = Panel::new("", TITLE) else { return };
     let mut visible = false;
@@ -193,7 +237,21 @@ fn run(rx: mpsc::Receiver<Message>) {
             opacity < 1. || s.words < s.total() || s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
         });
         let wait = if busy { 16 } else if shown.is_some() { 50 } else { 150 };
-        let (text, stay) = match rx.recv_timeout(Duration::from_millis(wait)) {
+        // Drain the whole burst: only its last message can still be
+        // current (see coalesce_burst), so the queue cannot grow
+        // behind a fast stream.
+        let burst = match rx.recv_timeout(Duration::from_millis(wait)) {
+            Ok(first) => {
+                let (last, cleared) = coalesce_burst(first, rx.try_iter());
+                if cleared {
+                    if shown.take().is_some() { hide(&mut visible); }
+                    dismissed = false;
+                }
+                Ok(last)
+            }
+            Err(e) => Err(e),
+        };
+        let (text, stay) = match burst {
             // The last word may be cut in half.
             Ok(Message::Part(text)) => (text.rfind(char::is_whitespace).map(|end| text[..end].to_owned()), None),
             Ok(Message::Whole(text, stay)) => (Some(text), Some(stay)),
@@ -254,8 +312,8 @@ fn run(rx: mpsc::Receiver<Message>) {
 /// Text already at `current` stays there unless it covers something and another place is clearly better.
 fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
     let (left, top, right, bottom) = screen();
-    let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
-    let map = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows)
+    let (cols, rows) = (((right as i64 - left as i64) / CELL as i64) as i32, ((bottom as i64 - top as i64) / CELL as i64) as i32);
+    let map = capture_without(Some(TITLE), (left, top, (right as i64 - left as i64).clamp(0, i32::MAX as i64) as i32, (bottom as i64 - top as i64).clamp(0, i32::MAX as i64) as i32), cols, rows)
         .ok()
         .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
     let Some(map) = map else {
@@ -263,12 +321,12 @@ fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(
         return current.or_else(|| {
             let room = wrap(text, inter(true), WIDTHS[0]).len();
             let (w, h) = size(WIDTHS[0], room);
-            let (x, y) = (left + (right - left - w as i32) / 2, top + ((bottom - top - h as i32) / 3).max(NOTCH));
+            let (x, y) = ((left as i64 + (right as i64 - left as i64 - w as i64) / 2) as i32, (top as i64 + ((bottom as i64 - top as i64 - h as i64) / 3).max(NOTCH as i64)) as i32);
             (room > 0).then_some((Spot { x, y, width: WIDTHS[0], light: false, busy: true }, room))
         });
     };
-    pick(&map, text, arriving, current.map(|(s, room)| (Spot { x: s.x - left, y: s.y - top, ..s }, room)))
-        .map(|(s, room)| (Spot { x: s.x + left, y: s.y + top, ..s }, room))
+    pick(&map, text, arriving, current.map(|(s, room)| (Spot { x: s.x.saturating_sub(left), y: s.y.saturating_sub(top), ..s }, room)))
+        .map(|(s, room)| (Spot { x: s.x.saturating_add(left), y: s.y.saturating_add(top), ..s }, room))
 }
 
 fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
@@ -438,4 +496,29 @@ fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
     assert!(long.iter().all(|l| measure_text(l, SIZE, font) <= 400.));
     assert!(wrap("  ", font, 400.).is_empty());
     assert!(reading_time("42") >= Duration::from_secs(8));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_coalesces_to_last_message_and_keeps_clear_semantics() {
+        let part = |t: &str| Message::Part(t.into());
+        // Stale prefixes dropped; only the newest full text survives.
+        let (last, cleared) = coalesce_burst(part("a"), [part("ab"), part("abc")].into_iter());
+        assert_eq!(last, part("abc"));
+        assert!(!cleared);
+        // Clear before a new answer still resets dismissed state.
+        let (last, cleared) = coalesce_burst(Message::Clear, [part("new")].into_iter());
+        assert_eq!(last, part("new"));
+        assert!(cleared);
+        // Trailing Clear is the message itself, not a side reset.
+        let (last, cleared) = coalesce_burst(part("old"), [Message::Clear].into_iter());
+        assert_eq!(last, Message::Clear);
+        assert!(!cleared);
+        let (last, cleared) = coalesce_burst(part("only"), std::iter::empty());
+        assert_eq!(last, part("only"));
+        assert!(!cleared);
+    }
 }

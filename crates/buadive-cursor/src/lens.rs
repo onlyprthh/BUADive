@@ -21,6 +21,9 @@ use platform::{resolve_root_hwnd_at, window_rect_of};
 
 static NEXT_LENS_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Most regions one multi-select may accumulate.
+pub const MAX_LENS_REGIONS: usize = 32;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LensMode {
@@ -66,7 +69,7 @@ impl LensGesture {
     /// Physical bounding box `(left, top, right, bottom)` enclosing this gesture (handles negative coords).
     pub fn physical_bounds(&self) -> (i32, i32, i32, i32) {
         match self {
-            LensGesture::Point { x, y } => (*x - 16, *y - 16, *x + 16, *y + 16),
+            LensGesture::Point { x, y } => (x.saturating_sub(16), y.saturating_sub(16), x.saturating_add(16), y.saturating_add(16)),
             LensGesture::Circle { bounds, .. } => *bounds,
             LensGesture::Box {
                 left,
@@ -75,22 +78,36 @@ impl LensGesture {
                 bottom,
             } => (*left, *top, *right, *bottom),
             LensGesture::Arrow { from, to } => (
-                from.0.min(to.0) - 16,
-                from.1.min(to.1) - 16,
-                from.0.max(to.0) + 16,
-                from.1.max(to.1) + 16,
+                from.0.min(to.0).saturating_sub(16),
+                from.1.min(to.1).saturating_sub(16),
+                from.0.max(to.0).saturating_add(16),
+                from.1.max(to.1).saturating_add(16),
             ),
             LensGesture::MultiSelect { regions } => {
-                let mut l = i32::MAX;
-                let mut t = i32::MAX;
-                let mut r = i32::MIN;
-                let mut b = i32::MIN;
-                for reg in regions {
-                    let (rl, rt, rr, rb) = reg.physical_bounds();
-                    l = l.min(rl);
-                    t = t.min(rt);
-                    r = r.max(rr);
-                    b = b.max(rb);
+                // Iterative with an explicit stack: gestures are
+                // deserialised, and a deeply nested MultiSelect
+                // recursed until the stack overflowed. Leaf count
+                // is capped for the same reason appends are.
+                let (mut l, mut t, mut r, mut b) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                let mut stack: Vec<&LensGesture> = regions.iter().collect();
+                let mut leaves = 0usize;
+                while let Some(reg) = stack.pop() {
+                    match reg {
+                        LensGesture::MultiSelect { regions } => {
+                            stack.extend(regions.iter());
+                        }
+                        leaf => {
+                            leaves += 1;
+                            if leaves > MAX_LENS_REGIONS {
+                                break;
+                            }
+                            let (rl, rt, rr, rb) = leaf.physical_bounds();
+                            l = l.min(rl);
+                            t = t.min(rt);
+                            r = r.max(rr);
+                            b = b.max(rb);
+                        }
+                    }
                 }
                 if l == i32::MAX {
                     (0, 0, 0, 0)
@@ -111,12 +128,17 @@ impl LensGesture {
                 top,
                 right,
                 bottom,
-            } => ((left + right) / 2, (top + bottom) / 2),
+            } => (((*left as i64 + *right as i64) / 2) as i32, ((*top as i64 + *bottom as i64) / 2) as i32),
             LensGesture::Arrow { from, .. } => *from,
-            LensGesture::MultiSelect { regions } => regions
-                .first()
-                .map(Self::anchor_point)
-                .unwrap_or((0, 0)),
+            LensGesture::MultiSelect { regions } => {
+                // First leaf, iteratively (nested deserialised
+                // MultiSelects must not recurse).
+                let mut cur = regions.first();
+                while let Some(LensGesture::MultiSelect { regions }) = cur {
+                    cur = regions.first();
+                }
+                cur.map(Self::anchor_point).unwrap_or((0, 0))
+            }
         }
     }
 
@@ -152,8 +174,8 @@ impl LensGesture {
             } => out.push(AnnotationItem::Box {
                 x: *left,
                 y: *top,
-                width: (right - left).max(12),
-                height: (bottom - top).max(12),
+                width: (( *right as i64 - *left as i64).clamp(12, i32::MAX as i64)) as i32,
+                height: ((*bottom as i64 - *top as i64).clamp(12, i32::MAX as i64)) as i32,
                 color: Some(color.to_string()),
                 label: Some("Dive Lens".into()),
                 fill_alpha: Some(24),
@@ -177,8 +199,17 @@ impl LensGesture {
                 });
             }
             LensGesture::MultiSelect { regions } => {
-                for reg in regions {
-                    reg.push_preview_annotations(color, out);
+                let mut stack: Vec<&LensGesture> = regions.iter().rev().collect();
+                while let Some(reg) = stack.pop() {
+                    if out.len() >= MAX_LENS_REGIONS * 2 {
+                        break;
+                    }
+                    match reg {
+                        LensGesture::MultiSelect { regions } => {
+                            stack.extend(regions.iter().rev());
+                        }
+                        leaf => leaf.push_preview_annotations(color, out),
+                    }
                 }
             }
         }
@@ -203,10 +234,14 @@ impl MonitorBinding {
 
     /// Converts a physical screen point to monitor-relative logical DIP coordinates.
     pub fn to_logical(&self, phys_x: i32, phys_y: i32) -> (f32, f32) {
-        let s = self.scale.max(0.5);
+        // Widen before subtracting (extreme physical points overflow
+        // i32) and reject non-finite scale: at 125/150/200% the
+        // physical->logical division is the click-vs-badge rounding
+        // boundary, so it must stay exact, never NaN/inf.
+        let s = if self.scale.is_finite() { self.scale.max(0.5) } else { 1.0 };
         (
-            (phys_x - self.monitor_rect.0) as f32 / s,
-            (phys_y - self.monitor_rect.1) as f32 / s,
+            (phys_x as i64 - self.monitor_rect.0 as i64) as f32 / s,
+            (phys_y as i64 - self.monitor_rect.1 as i64) as f32 / s,
         )
     }
 }
@@ -268,10 +303,10 @@ impl LensSelection {
         }
         let r0 = self.window_rect_at_select;
         let r1 = current_window_rect;
-        (r0.0 - r1.0).abs() <= tolerance_px
-            && (r0.1 - r1.1).abs() <= tolerance_px
-            && (r0.2 - r1.2).abs() <= tolerance_px
-            && (r0.3 - r1.3).abs() <= tolerance_px
+        (r0.0 as i64 - r1.0 as i64).abs() <= tolerance_px as i64
+            && (r0.1 as i64 - r1.1 as i64).abs() <= tolerance_px as i64
+            && (r0.2 as i64 - r1.2 as i64).abs() <= tolerance_px as i64
+            && (r0.3 as i64 - r1.3 as i64).abs() <= tolerance_px as i64
     }
 
     /// Shows the click-through selection preview on screen.
@@ -293,10 +328,10 @@ impl LensSelection {
 
         let (l, t, r, b) = self.gesture.physical_bounds();
         let pad = pad_px.clamp(0, 120);
-        let left = l - pad;
-        let top = t - pad;
-        let width = (r - l + pad * 2).max(32);
-        let height = (b - t + pad * 2).max(32);
+        let left = l.saturating_sub(pad);
+        let top = t.saturating_sub(pad);
+        let width = ((r as i64 - l as i64 + pad as i64 * 2).clamp(32, i32::MAX as i64)) as i32;
+        let height = ((b as i64 - t as i64 + pad as i64 * 2).clamp(32, i32::MAX as i64)) as i32;
         let shot = capture_screenshot(
             resolution,
             ScreenshotScope::Region {
@@ -331,20 +366,20 @@ pub fn classify_lens_stroke(points: &[(i32, i32)]) -> Result<LensGesture> {
         min_y = min_y.min(y1);
         max_x = max_x.max(x1);
         max_y = max_y.max(y1);
-        path_len += ((x1 - x0) as f64).hypot((y1 - y0) as f64);
+        path_len += ((x1 as i64 - x0 as i64) as f64).hypot((y1 as i64 - y0 as i64) as f64);
     }
 
-    let width = max_x - min_x;
-    let height = max_y - min_y;
+    let width = (max_x as i64 - min_x as i64).clamp(0, i32::MAX as i64) as i32;
+    let height = (max_y as i64 - min_y as i64).clamp(0, i32::MAX as i64) as i32;
     let diag = (width as f64).hypot(height as f64);
     if diag < 18.0 || path_len < 22.0 {
         return Ok(LensGesture::Point {
-            x: (min_x + max_x) / 2,
-            y: (min_y + max_y) / 2,
+            x: ((min_x as i64 + max_x as i64) / 2) as i32,
+            y: ((min_y as i64 + max_y as i64) / 2) as i32,
         });
     }
 
-    let end_gap = ((last.0 - first.0) as f64).hypot((last.1 - first.1) as f64);
+    let end_gap = ((last.0 as i64 - first.0 as i64) as f64).hypot((last.1 as i64 - first.1 as i64) as f64);
     let straightness = end_gap / path_len.max(1.0);
 
     // Directional open stroke from source to destination -> Arrow!
@@ -356,8 +391,8 @@ pub fn classify_lens_stroke(points: &[(i32, i32)]) -> Result<LensGesture> {
     }
 
     // Closed or looped lasso -> Circle (or Box when wide & flat with sharp bounds)
-    let cx = (min_x + max_x) / 2;
-    let cy = (min_y + max_y) / 2;
+    let cx = ((min_x as i64 + max_x as i64) / 2) as i32;
+    let cy = ((min_y as i64 + max_y as i64) / 2) as i32;
     let rx = (width / 2).max(12);
     let ry = (height / 2).max(12);
     if end_gap <= diag * 0.55 || points.len() >= 6 {
@@ -397,6 +432,17 @@ impl DiveLensStore {
     pub fn append_gesture(&self, gesture: LensGesture, mode: LensMode, screen_revision: u64) -> LensSelection {
         let mut guard = self.active.write();
         if let Some(existing) = guard.as_mut() {
+            // Cap accumulated regions: unbounded appends cloned the
+            // whole gesture per append (quadratic) and previewed an
+            // unbounded annotation batch. Past the cap the newest
+            // gesture replaces the oldest region.
+            if let LensGesture::MultiSelect { regions } = &existing.gesture {
+                if regions.len() >= MAX_LENS_REGIONS {
+                    let mut regions = regions.clone();
+                    regions.remove(0);
+                    existing.gesture = LensGesture::MultiSelect { regions };
+                }
+            }
             let merged = match existing.gesture.clone() {
                 LensGesture::MultiSelect { mut regions } => {
                     regions.push(gesture);
@@ -472,6 +518,16 @@ mod tests {
     }
 
     #[test]
+    fn extreme_gesture_coordinates_do_not_overflow() {
+        let pt = LensGesture::Point { x: i32::MAX, y: i32::MIN };
+        assert_eq!(pt.physical_bounds(), (i32::MAX - 16, i32::MIN, i32::MAX, i32::MIN + 16));
+        let bx = LensGesture::Box { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX };
+        assert_eq!(bx.anchor_point(), (0, 0));
+        let ann = bx.to_preview_annotations("cyan");
+        assert!(matches!(&ann[0], AnnotationItem::Box { width, height, .. } if *width == i32::MAX && *height == i32::MAX));
+    }
+
+    #[test]
     fn detects_mixed_dpi_scaling_and_invalidates_moved_window_mid_selection() {
         let mon = MonitorBinding {
             monitor_id: 42,
@@ -500,6 +556,38 @@ mod tests {
         assert!(!sel.is_still_valid(777, (140, 100, 1540, 900), 4));
         // Different window took focus -> invalidated!
         assert!(!sel.is_still_valid(888, (100, 100, 1500, 900), 4));
+    }
+
+    #[test]
+    fn deeply_nested_multiselect_neither_recurses_nor_grows_unbounded() {
+        // Deserialised nesting depth 10k: bounds/anchor/preview are
+        // iterative and capped, not recursive.
+        let mut g = LensGesture::Point { x: -100, y: 50 };
+        for _ in 0..10_000 {
+            g = LensGesture::MultiSelect { regions: vec![g] };
+        }
+        assert_eq!(g.anchor_point(), (-100, 50));
+        assert_eq!(g.physical_bounds(), (-116, 34, -84, 66));
+        assert_eq!(g.to_preview_annotations("cyan").len(), 1);
+        // Appends cap at MAX_LENS_REGIONS, newest kept.
+        let store = DiveLensStore::new();
+        for i in 0..(MAX_LENS_REGIONS as i32 + 8) {
+            store.append_gesture(LensGesture::Point { x: i, y: 0 }, LensMode::DoIt, 1);
+        }
+        match store.current().unwrap().gesture {
+            LensGesture::MultiSelect { regions } => {
+                assert_eq!(regions.len(), MAX_LENS_REGIONS);
+                assert_eq!(regions.last(), Some(&LensGesture::Point { x: MAX_LENS_REGIONS as i32 + 7, y: 0 }));
+            }
+            other => panic!("{other:?}"),
+        }
+        // DPI logical conversion at 125/150/200% stays exact and
+        // extreme points do not overflow.
+        for (scale, phys, logical) in [(1.25f32, 1250, 1000.0f32), (1.5, 1500, 1000.0), (2.0, 2000, 1000.0)] {
+            let mon = MonitorBinding { monitor_id: 1, dpi_x: 96, dpi_y: 96, scale, monitor_rect: (-1920, 0, 0, 1080) };
+            assert_eq!(mon.to_logical(-1920 + phys, 0).0, logical);
+            assert!(mon.to_logical(i32::MAX, i32::MIN).0.is_finite());
+        }
     }
 
     #[test]

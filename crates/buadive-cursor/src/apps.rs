@@ -115,63 +115,53 @@ impl AppCatalog {
         // Direct path or exe/uri?
         if Path::new(q).exists() || q.contains("://") || q.starts_with("ms-") || q.starts_with("shell:") {
             shell_execute(q, args)?;
-            return Ok(format!("Launched '{}'", q));
+            return Ok(format!("Launched '{}'", display_launch_target(q)));
         }
 
         // Friendly aliases
         let alias = platform::alias(&q.to_ascii_lowercase());
         if let Some(target) = alias {
             if shell_execute(target, args).is_ok() {
-                return Ok(format!("Launched '{}' via {}", q, target));
+                return Ok(format!("Launched '{}' via {}", q, display_launch_target(target)));
             }
         }
 
         // Fuzzy lookup in indexed installed apps catalog
         if let Some(best) = self.search(Some(q), 1).into_iter().next() {
             shell_execute(&best.launch_target, args)?;
-            return Ok(format!("Launched '{}' ({})", best.name, best.launch_target));
+            return Ok(format!(
+                "Launched '{}' ({})",
+                best.name,
+                display_launch_target(&best.launch_target)
+            ));
         }
 
         // Final fallback: let Windows ShellExecute resolve via App Paths / PATH
         shell_execute(q, args)?;
-        Ok(format!("Launched '{}'", q))
+        Ok(format!("Launched '{}'", display_launch_target(q)))
     }
 
     pub fn open_url(url: &str) -> Result<String> {
-        let trimmed = url.trim();
-        let normalized = if trimmed.contains("://") || trimmed.contains(':') && !trimmed.starts_with('/') {
-            let low = trimmed.to_ascii_lowercase();
-            // Strict scheme allowlist (#62): block file://, javascript:, ms-msdt:, search-ms:, cmd:, etc.
-            let allowed = low.starts_with("https://")
-                || low.starts_with("http://")
-                || low.starts_with("mailto:")
-                || low.starts_with("ms-settings:");
-            if !allowed {
-                return Err(anyhow!(
-                    "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings allowed)",
-                    trimmed
-                ));
-            }
-            trimmed.to_string()
-        } else {
-            format!("https://{}", trimmed)
-        };
+        let normalized = normalize_url(url)?;
         shell_execute(&normalized, None)?;
-        Ok(format!("Opened URL {}", normalized))
+        Ok(format!("Opened URL {}", redact_url_for_display(&normalized)))
     }
 
     /// Launches a fresh incognito / private browser window directly to `url` (Chrome `--incognito`,
     /// Edge `--inprivate`, or Firefox `-private-window`) — ideal for clean sessions or daily web
     /// games already completed in the user's primary browser.
     pub fn open_url_incognito(url: &str) -> Result<String> {
-        let trimmed = url.trim();
-        let normalized = if trimmed.contains("://") {
-            trimmed.to_string()
-        } else {
-            format!("https://{}", trimmed)
-        };
+        // Same scheme allowlist as open_url: the private-window
+        // path used to pass any scheme (file://, javascript:) and
+        // any leading-dash string straight to the browser exe as an
+        // argument, bypassing the #62 check entirely.
+        let normalized = normalize_url(url)?;
         if let Some(label) = platform::open_private(&normalized)? {
-            return Ok(format!("Opened {} in {}", normalized, label));
+            return Ok(format!(
+                "Opened {} in {}",
+                redact_url_for_display(&normalized),
+                label
+            ));
         }
         Self::open_url(&normalized)
     }
@@ -240,9 +230,11 @@ impl AppCatalog {
         let q = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
         let mut entries = Vec::new();
         let max_depth = if q.is_some() { 3 } else { 1 };
-        // Scan up to 240 candidates before sorting by modified_secs so the newest file is NEVER missed!
+        // Scan a wide candidate set before sorting by modified_secs:
+        // capping the scan at 240 in directory order missed the
+        // newest file in any folder with more entries than that.
         let scan_cap = if sort_newest {
-            max_results.clamp(1, 80).max(240)
+            5000
         } else {
             max_results.clamp(1, 80)
         };
@@ -266,10 +258,16 @@ impl AppCatalog {
 
     pub fn read_file_preview(raw_path: &str, max_chars: usize) -> Result<String> {
         let resolved = Self::resolve_known_path(raw_path);
-        let bytes = std::fs::read(&resolved)
+        let limit = max_chars.clamp(100, 4000);
+        // Bounded read: a preview must not load a multi-GB file to
+        // show 4000 chars. (limit+1) chars need at most 4 bytes
+        // each, so this cap always decides truncation exactly.
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&resolved)
+            .and_then(|f| f.take((limit as u64 + 1) * 4).read_to_end(&mut bytes))
             .with_context(|| format!("failed to read {}", resolved.display()))?;
         let text = String::from_utf8_lossy(&bytes);
-        let limit = max_chars.clamp(100, 4000);
         if text.chars().count() <= limit {
             Ok(text.into_owned())
         } else {
@@ -277,6 +275,126 @@ impl AppCatalog {
             Ok(format!("{}\n... [truncated]", truncated))
         }
     }
+}
+
+/// Scheme + host only, for executor output and traces. A URL can
+/// carry credentials in userinfo and secrets in path/query/fragment
+/// (reset links, signed URLs, API keys); echoing the full string
+/// into tool output leaks them to every log/transcript downstream.
+/// Opaque schemes (`mailto:`, `ms-settings:`, blocked schemes) keep
+/// only the scheme — everything after the colon is payload.
+pub(crate) fn redact_url_for_display(url: &str) -> String {
+    let trimmed = url.trim();
+    let scheme_like = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 32
+            && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    };
+    // Host[:port] from an authority: drop userinfo, stop at the
+    // first character that cannot appear in a host/port.
+    let host_of = |authority: &str| -> String {
+        let hostport = authority.rsplit('@').next().unwrap_or("");
+        hostport
+            .chars()
+            .take_while(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']' | '%')
+            })
+            .collect()
+    };
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme_like(scheme) {
+            return "<redacted>".to_string();
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = host_of(authority);
+        return if host.is_empty() {
+            format!("{scheme}://")
+        } else {
+            format!("{scheme}://{host}")
+        };
+    }
+    if let Some((scheme, _)) = trimmed.split_once(':') {
+        if scheme_like(scheme) {
+            // host:port/path is a bare host, not an opaque scheme.
+            let after = &trimmed[scheme.len() + 1..];
+            let port_like = after
+                .split(['/', '?', '#'])
+                .next()
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            if !port_like {
+                return format!("{scheme}:");
+            }
+        }
+    }
+    // Bare host[/path]: keep the host, drop the rest. Anything that
+    // does not look like a host (a flag, free text) is not echoed.
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_of(authority);
+    if host.contains('.') || host.contains(':') {
+        host
+    } else {
+        "<redacted>".to_string()
+    }
+}
+
+/// Launch targets are usually paths/app names (safe to echo, and the
+/// model needs them to confirm what opened); only URI-shaped
+/// targets go through URL redaction.
+fn display_launch_target(target: &str) -> String {
+    if target.contains("://") {
+        redact_url_for_display(target)
+    } else {
+        target.to_string()
+    }
+}
+
+/// Validate + normalize a model-supplied URL. Strict scheme
+/// allowlist (#62): block file://, javascript:, ms-msdt:,
+/// search-ms:, cmd:, etc. A bare host (optionally host:port/path)
+/// gets https://; a leading dash is never a URL (it would reach a
+/// browser exe as a switch in the incognito path).
+fn normalize_url(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(anyhow!(
+            "Blocked unsafe URL '{}'",
+            redact_url_for_display(trimmed)
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("Blocked URL with control characters"));
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("https://")
+        || low.starts_with("http://")
+        || low.starts_with("mailto:")
+        || low.starts_with("ms-settings:")
+    {
+        return Ok(trimmed.to_string());
+    }
+    // scheme:... where the part before ':' looks like a scheme and
+    // what follows is not a port number => a real scheme, blocked.
+    // host:8080/path is a bare host with a port, not a scheme.
+    if let Some((before, after)) = trimmed.split_once(':') {
+        let scheme_like = !before.is_empty()
+            && before.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && before
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        let port_like = after
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if scheme_like && !port_like {
+            return Err(anyhow!(
+                "Blocked unsafe URL scheme in '{}' (only http/https/mailto/ms-settings allowed)",
+                redact_url_for_display(trimmed)
+            ));
+        }
+    }
+    Ok(format!("https://{}", trimmed))
 }
 
 pub(crate) fn home() -> PathBuf {
@@ -367,6 +485,33 @@ mod tests {
         // Unsafe URI schemes MUST be rejected by open_url (#62)
         for bad in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "ms-msdt:/id", "search-ms:query=pass"] {
             assert!(AppCatalog::open_url(bad).is_err(), "expected open_url to reject {bad}");
+            // The incognito path shares the allowlist (it used to
+            // hand any scheme to the browser exe unchecked).
+            assert!(normalize_url(bad).is_err(), "normalize_url must reject {bad}");
         }
+        assert!(normalize_url("--gpu-launcher=evil").is_err());
+        assert_eq!(normalize_url("example.com:8080/path").unwrap(), "https://example.com:8080/path");
+        assert_eq!(normalize_url("example.com").unwrap(), "https://example.com");
+        assert_eq!(normalize_url("https://example.com/x").unwrap(), "https://example.com/x");
+    }
+
+    #[test]
+    fn url_display_redacts_credentials_path_query_and_fragment() {
+        // Executor output/traces must never echo secrets a URL can
+        // carry: userinfo, path tokens, query keys, fragments.
+        assert_eq!(
+            redact_url_for_display("https://user:pass@example.com:8443/reset/SECRET?token=abc#frag"),
+            "https://example.com:8443"
+        );
+        assert_eq!(redact_url_for_display("http://[::1]:8080/a?b=c"), "http://[::1]:8080");
+        assert_eq!(redact_url_for_display("https://example.com/@user?x=1"), "https://example.com");
+        assert_eq!(redact_url_for_display("mailto:someone@example.com?subject=hi"), "mailto:");
+        assert_eq!(redact_url_for_display("ms-settings:privacy-location"), "ms-settings:");
+        assert_eq!(redact_url_for_display("javascript:alert(document.cookie)"), "javascript:");
+        assert_eq!(redact_url_for_display("example.com/path?token=abc"), "example.com");
+        assert_eq!(redact_url_for_display("--gpu-launcher=evil"), "<redacted>");
+        // Blocked-scheme errors go through the same redaction.
+        let err = normalize_url("javascript:alert(SECRET)").unwrap_err().to_string();
+        assert!(!err.contains("SECRET"), "{err}");
     }
 }
