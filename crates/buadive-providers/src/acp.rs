@@ -834,6 +834,9 @@ impl WarmAcpClient {
 
         match turn_res {
             Ok(res_val) => {
+                if let Some(err) = acp_stop_error(&res_val) {
+                    return Err(err);
+                }
                 if text.trim().is_empty() {
                     if let Some(fallback) = res_val.get("text").and_then(|v| v.as_str()) {
                         text = fallback.to_string();
@@ -851,6 +854,15 @@ impl WarmAcpClient {
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
         let started = Instant::now();
+        // User cancel/shutdown bump this generation. The busy/
+        // cancelling recovery below is for a PREVIOUS prompt's
+        // cancellation blocking a new turn — without the latch it
+        // also resurrected the very turn the user just cancelled
+        // when the server answered its prompt with that error.
+        let cancel_baseline = self.compaction_cancel_generation.load(Ordering::SeqCst);
+        let cancelled = |client: &Self| {
+            client.compaction_cancel_generation.load(Ordering::SeqCst) != cancel_baseline
+        };
 
         // If a previous prompt is still cancelling on the active session, wait briefly for it to
         // drain. If it still hasn't settled, seamlessly rotate to a fresh/standby session instead
@@ -981,6 +993,12 @@ impl WarmAcpClient {
 
             match turn_res {
                 Ok(res_val) => {
+                    if cancelled(self) {
+                        return Err(anyhow!("ACP turn cancelled"));
+                    }
+                    if let Some(err) = acp_stop_error(&res_val) {
+                        return Err(err);
+                    }
                     if text.trim().is_empty() {
                         if let Some(fallback) = res_val.get("text").and_then(|v| v.as_str()) {
                             text = fallback.to_string();
@@ -991,6 +1009,9 @@ impl WarmAcpClient {
                         thoughts,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     });
+                }
+                Err(_err) if cancelled(self) => {
+                    return Err(anyhow!("ACP turn cancelled"));
                 }
                 Err(err) if attempts < 3 && is_session_busy_or_cancelling(&err) => {
                     tracing::warn!(
@@ -1232,6 +1253,21 @@ impl WarmAcpClient {
     }
 }
 
+/// A prompt that ended cancelled / truncated is not a completed
+/// reply, however much partial text streamed first: returning Ok
+/// let the harness treat a partial plan (or a partial compaction
+/// summary) as complete. `end_turn`, `refusal` (the refusal text
+/// is the reply) and a missing stopReason (older servers) pass.
+fn acp_stop_error(res: &Value) -> Option<anyhow::Error> {
+    match res.get("stopReason").and_then(|v| v.as_str()) {
+        Some("cancelled") => Some(anyhow!("ACP turn cancelled")),
+        Some(reason @ ("max_tokens" | "max_turn_requests")) => {
+            Some(anyhow!("ACP turn stopped incomplete ({reason})"))
+        }
+        _ => None,
+    }
+}
+
 fn is_session_busy_or_cancelling(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}").to_ascii_lowercase();
     msg.contains("being cancelled")
@@ -1430,9 +1466,14 @@ mod tests {
                                 })
                             );
                             delayed.push((Instant::now() + Duration::from_millis(250), update));
+                            let stop = if text.contains("cancelled-stop") {
+                                "cancelled"
+                            } else {
+                                "end_turn"
+                            };
                             delayed.push((
                                 Instant::now() + Duration::from_millis(300),
-                                reply(json!({ "stopReason": "end_turn" })),
+                                reply(json!({ "stopReason": stop })),
                             ));
                         }
                         "session/cancel" => {
@@ -1600,5 +1641,24 @@ mod tests {
             fake.methods.lock().unwrap()
         );
         assert!(fake.client.session_streams.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_stop_reason_is_not_a_completed_reply() {
+        // ACP's terminal stopReason was ignored: a cancelled (or
+        // max_tokens) prompt with partial streamed text returned
+        // Ok, so the harness treated a partial plan as complete.
+        let fake = fake_acp();
+        let req = TurnRequest {
+            system_prompt: "SYS".into(),
+            prompt: "cancelled-stop goal".into(),
+            images: vec![],
+            model: "m".into(),
+            effort: ReasoningEffort::None,
+            codex_fast: false,
+            new_session: true,
+        };
+        let err = fake.client.send_turn(&req, None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
     }
 }

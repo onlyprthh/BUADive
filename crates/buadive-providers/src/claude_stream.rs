@@ -5,6 +5,7 @@ use buadive_core::{ProviderKind, ReasoningEffort};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -182,9 +183,41 @@ pub struct WarmClaudeClient {
     pub(crate) isolated: bool,
     active: Arc<Mutex<Option<LiveClaudeProcess>>>,
     standby: Arc<Mutex<Option<LiveClaudeProcess>>>,
+    /// Child handle of the process a turn is currently running
+    /// on. The process itself is taken out of `active` for the
+    /// turn, so without this registration cancel/shutdown from
+    /// another task could not reach it at all and the turn ran
+    /// to its deadline after Stop/disconnect.
+    inflight: Arc<std::sync::Mutex<Option<Arc<Mutex<Option<Child>>>>>>,
+    /// Bumped by cancel/shutdown; a turn captures it at start so
+    /// a killed process reports as cancelled, not as a generic
+    /// stream failure the engine would fall back from.
+    cancel_generation: Arc<AtomicU64>,
     /// The conversation lives in the process, which is killed when a turn is cancelled.
     /// Its replacement gets these turns.
     history: Mutex<Vec<PastTurn>>,
+}
+
+/// Clears the in-flight registration on every send_turn exit
+/// (finish, error, cancel, caller dropping the future).
+struct InflightGuard {
+    slot: Arc<std::sync::Mutex<Option<Arc<Mutex<Option<Child>>>>>>,
+    handle: Arc<Mutex<Option<Child>>>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap();
+        if slot.as_ref().is_some_and(|h| Arc::ptr_eq(h, &self.handle)) {
+            *slot = None;
+        }
+    }
+}
+
+async fn kill_child(handle: &Arc<Mutex<Option<Child>>>) {
+    if let Some(mut child) = handle.lock().await.take() {
+        let _ = child.kill().await;
+    }
 }
 
 impl WarmClaudeClient {
@@ -199,6 +232,8 @@ impl WarmClaudeClient {
             isolated: false,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
+            inflight: Arc::new(std::sync::Mutex::new(None)),
+            cancel_generation: Arc::new(AtomicU64::new(0)),
             history: Mutex::new(Vec::new()),
         })
     }
@@ -217,6 +252,8 @@ impl WarmClaudeClient {
             isolated: false,
             active: Arc::new(Mutex::new(None)),
             standby: Arc::new(Mutex::new(None)),
+            inflight: Arc::new(std::sync::Mutex::new(None)),
+            cancel_generation: Arc::new(AtomicU64::new(0)),
             history: Mutex::new(Vec::new()),
         }
     }
@@ -248,6 +285,10 @@ impl WarmClaudeClient {
     ) -> Result<TurnResponse> {
         let started = Instant::now();
         let clean_model = req.model.trim();
+        let cancel_baseline = self.cancel_generation.load(Ordering::SeqCst);
+        let cancelled = |client: &Self| {
+            client.cancel_generation.load(Ordering::SeqCst) != cancel_baseline
+        };
 
         // Record the request before anything can cancel it.
         let earlier = {
@@ -269,6 +310,18 @@ impl WarmClaudeClient {
         };
 
         let mut proc = self.take_or_spawn_active(clean_model, req.effort, req.new_session).await?;
+        // Publish the in-flight child before anything can hang:
+        // cancel/shutdown kill through this registration. A cancel
+        // that landed during spawn is honoured here, not lost.
+        let _inflight = {
+            let handle = Arc::clone(&proc.child);
+            *self.inflight.lock().unwrap() = Some(Arc::clone(&handle));
+            InflightGuard { slot: Arc::clone(&self.inflight), handle }
+        };
+        if cancelled(self) {
+            proc.shutdown().await;
+            return Err(anyhow!("Claude turn cancelled"));
+        }
 
         // Include full SYSTEM_PROMPT once on turn 1 (or if system_prompt switched mid-session),
         // then omit on follow-up turns so Claude reuses its persistent KV-cached conversation!
@@ -328,6 +381,9 @@ impl WarmClaudeClient {
             proc.active_turn.lock().await.take();
             let _ = collector.await;
             proc.shutdown().await;
+            if cancelled(self) {
+                return Err(anyhow!("Claude turn cancelled"));
+            }
             return Err(err);
         }
 
@@ -338,12 +394,18 @@ impl WarmClaudeClient {
                 proc.active_turn.lock().await.take();
                 let _ = collector.await;
                 proc.shutdown().await;
+                if cancelled(self) {
+                    return Err(anyhow!("Claude turn cancelled"));
+                }
                 return Err(anyhow!("Claude stream-json turn channel closed"));
             }
             Err(_) => {
                 proc.active_turn.lock().await.take();
                 let _ = collector.await;
                 proc.shutdown().await;
+                if cancelled(self) {
+                    return Err(anyhow!("Claude turn cancelled"));
+                }
                 return Err(anyhow!("Claude took more than 45 seconds to respond"));
             }
         };
@@ -359,6 +421,9 @@ impl WarmClaudeClient {
 
         if done.is_error {
             proc.shutdown().await;
+            if cancelled(self) {
+                return Err(anyhow!("Claude turn cancelled"));
+            }
             let msg = if !done.result_text.trim().is_empty() {
                 done.result_text
             } else {
@@ -418,14 +483,29 @@ impl WarmClaudeClient {
     }
 
     pub async fn cancel_active_turn(&self) {
+        self.cancel_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(proc) = self.active.lock().await.take() {
             tokio::spawn(async move {
                 proc.shutdown().await;
             });
         }
+        // The running turn's process is not in `active`; kill it
+        // through its in-flight registration so Stop/disconnect
+        // land now, not at the turn deadline.
+        let inflight = self.inflight.lock().unwrap().take();
+        if let Some(handle) = inflight {
+            tokio::spawn(async move {
+                kill_child(&handle).await;
+            });
+        }
     }
 
     pub async fn shutdown(&self) {
+        self.cancel_generation.fetch_add(1, Ordering::SeqCst);
+        let inflight = self.inflight.lock().unwrap().take();
+        if let Some(handle) = inflight {
+            kill_child(&handle).await;
+        }
         if let Some(proc) = self.active.lock().await.take() {
             proc.shutdown().await;
         }
@@ -797,6 +877,55 @@ for line in sys.stdin:
         let r = client.send_turn(&request("open maps", true), None).await.unwrap().raw_text;
         assert!(!r.contains("mail") && !r.contains("Ann"), "{r}");
 
+        client.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancel must reach the process a turn is running on even
+    /// while the send_turn future is still alive (disconnect /
+    /// Stop from another task): the process is taken out of
+    /// `active` for the turn, so cancelling only `active` was a
+    /// no-op and the turn ran to its 45s deadline.
+    #[tokio::test]
+    async fn cancel_reaches_the_inflight_process_without_dropping_the_turn() {
+        let dir = std::env::temp_dir().join(format!("buadive-mock-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock_claude.py");
+        std::fs::write(
+            &script,
+            r#"import sys, json
+for line in sys.stdin:
+    text = json.loads(line)["message"]["content"][-1]["text"]
+    print(json.dumps({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"received"}}}), flush=True)
+    if "HANG" not in text:
+        print(json.dumps({"type":"result","is_error":False,"result":"REPLY<" + text + ">"}), flush=True)
+"#,
+        )
+        .unwrap();
+        let client = Arc::new(WarmClaudeClient::for_test_exe(python_shim(&script)));
+        let request = |prompt: &str| TurnRequest {
+            system_prompt: "SYS".into(),
+            prompt: prompt.into(),
+            images: vec![],
+            model: "claude-sonnet-5-6".into(),
+            effort: ReasoningEffort::Low,
+            codex_fast: false,
+            new_session: true,
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let turn_client = Arc::clone(&client);
+        let turn = tokio::spawn(async move {
+            turn_client.send_turn(&request("HANG please"), Some(tx)).await
+        });
+        // The turn is in flight once its first delta streams.
+        assert!(rx.recv().await.is_some());
+        client.cancel_active_turn().await;
+        let err = tokio::time::timeout(Duration::from_secs(2), turn)
+            .await
+            .expect("cancel never reached the in-flight Claude process")
+            .unwrap()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "{err:#}");
         client.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -152,6 +152,11 @@ fn push_history_turn(turns: &mut Vec<(String, String)>, user: String, assistant:
 struct ByokSession {
     model: String,
     system_prompt: String,
+    /// Fingerprint of the effective endpoint+credential this history
+    /// was spoken to (never the raw key/base). A change means a new
+    /// gateway or credential: replaying the stored conversation to
+    /// it would leak prior goals/results across that boundary.
+    endpoint_fingerprint: Option<u64>,
     /// Stable conversation id for gateways that route by session (OpenCode Go's
     /// `x-opencode-session` header), regenerated whenever the session resets.
     session_id: String,
@@ -172,8 +177,22 @@ pub(crate) fn is_opencode_gateway(base: &str) -> bool {
 }
 
 /// Identifies BUA Dive to gateways that ask clients to send their own user agent.
-pub(crate) fn buadive_user_agent() -> String {
-    format!("buadive/{}", env!("CARGO_PKG_VERSION"))
+pub(crate) fn buadive_user_agent() -> &'static str {
+    concat!("buadive/", env!("CARGO_PKG_VERSION"))
+}
+
+/// Pre-serialize a request body once. Retries clone the `Bytes`
+/// (a refcount bump) instead of re-running serde over the whole
+/// body — screenshot base64 included — on every overload resend.
+/// Re-serialize only where a capability strip mutates the body.
+fn json_body_bytes(body: &Value) -> Result<bytes::Bytes> {
+    // Never an empty body on serialize failure: that sent a
+    // content-type: application/json request with no JSON, and the
+    // provider's 400 blamed the request shape instead of us.
+    Ok(bytes::Bytes::from(
+        serde_json::to_vec(body)
+            .map_err(|e| anyhow!("serialize provider request body: {e}"))?,
+    ))
 }
 
 /// Append `suffix` (starting with '/') to a configured base URL as a
@@ -381,6 +400,66 @@ impl Drop for InflightProbe {
     }
 }
 
+/// Cache identity for a named capability strip. Effort is part of
+/// the key: the controls a body carries (and their values) differ
+/// by effort, so a rejection at None says nothing about Low. The
+/// gateway base is too — the same model id behind another gateway
+/// is another capability surface — as are account and kind, whose
+/// credentials/entitlements differ.
+pub(crate) type CapabilityStripKey =
+    (Option<uuid::Uuid>, ProviderKind, u64, String, ReasoningEffort);
+
+pub(crate) fn capability_strip_key(
+    account: Option<uuid::Uuid>,
+    kind: &ProviderKind,
+    base: &str,
+    model: &str,
+    effort: ReasoningEffort,
+    key: &str,
+) -> CapabilityStripKey {
+    // Fingerprint, never the raw base/key: a base may carry
+    // userinfo or an api-key query, and storing it in the cache
+    // key retained that credential for the process lifetime.
+    // The key itself is part of the identity — entitlement is per
+    // key, so a strip learned under one key must not pre-strip
+    // the guard after rotation. The base is canonicalised
+    // (scheme/host case, default port, trailing slash, fragment)
+    // so spelling variants of one gateway share the entry, while
+    // path/query/userinfo still distinguish capability surfaces.
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let base = base.trim();
+    match reqwest::Url::parse(base) {
+        Ok(url) => {
+            url.scheme().hash(&mut h);
+            url.host_str().unwrap_or_default().to_ascii_lowercase().hash(&mut h);
+            url.port_or_known_default().hash(&mut h);
+            url.path().trim_end_matches('/').hash(&mut h);
+            url.query().hash(&mut h);
+            url.username().hash(&mut h);
+            url.password().hash(&mut h);
+        }
+        Err(_) => base.trim_end_matches('/').hash(&mut h),
+    }
+    key.trim().hash(&mut h);
+    (
+        account,
+        kind.clone(),
+        h.finish(),
+        model.trim().to_string(),
+        effort,
+    )
+}
+
+/// How long a named strip is trusted before re-probing: long
+/// enough to cover a working session's turns, short enough that a
+/// gateway which gains the control (or a model variant swap behind
+/// the same id) is not stripped forever.
+const CAPABILITY_STRIP_TTL: Duration = Duration::from_secs(15 * 60);
+/// Bound on cached strip identities; model/base strings are
+/// user-configured, so the map must not grow without limit.
+const MAX_CAPABILITY_STRIPS: usize = 128;
+
 pub struct WarmByokClient {
     http: reqwest::Client,
     sessions: Arc<Mutex<HashMap<ByokScope, ByokSession>>>,
@@ -393,6 +472,12 @@ pub struct WarmByokClient {
     /// Keyed by full scope (account + kind): concurrent turns of two
     /// kinds on one account must not clobber or clear each other's note.
     handover: std::sync::Mutex<HashMap<ByokScope, String>>,
+    /// Thinking controls a provider NAMED as rejected, per
+    /// account+kind+gateway+model+effort, with expiry. Only named
+    /// rejections land here (see `record_capability_strip`): an
+    /// unnamed generic rejection cannot be attributed to a control,
+    /// and caching it would strip every guard on later turns.
+    capability_strips: std::sync::Mutex<HashMap<CapabilityStripKey, (Vec<&'static str>, Instant)>>,
     gemini_patience: Duration,
     /// Test override for (first-content, wall-clock) turn deadlines.
     deadline_override: Option<(Duration, Duration)>,
@@ -445,6 +530,12 @@ fn gemini_rest(error: &anyhow::Error) -> Option<Duration> {
         Some(404) => HOUR,
         Some(500..=599) => 60,
         Some(_) => return None,
+        // An in-stream error that named its wait without a numeric
+        // status still rests the model for that wait.
+        None if retry_after_of(error).is_some() => retry_after_of(error)
+            .map(|wait| wait.as_secs_f64().ceil() as u64)
+            .unwrap_or(60)
+            .clamp(1, HOUR),
         None if format!("{error:#}").contains(SILENT) => 60,
         None => return None,
     };
@@ -475,6 +566,30 @@ const DEADLINE_MARKER: &str = "turn deadline exceeded";
 
 fn is_length_truncation_error(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("hit the output token limit")
+}
+
+/// The prompt (history + current screen) exceeded the model's
+/// context window, in each vendor's wording. Distinct from output
+/// truncation: resending the identical body cannot clear it, but
+/// dropping stored history can — and without that, the same history
+/// poisons every later turn identically.
+fn is_context_length_error(error: &anyhow::Error) -> bool {
+    let d = format!("{error:#}").to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "context length",
+        "context capacity",
+        "exceeds the context",
+        "prompt is too long",
+        "input is too long",
+        "too many tokens",
+        "input token count",
+        "exceeds the maximum number of tokens",
+    ]
+    .iter()
+    .any(|phrase| d.contains(phrase))
 }
 
 fn is_length_finish(finish_reason: Option<&str>) -> bool {
@@ -545,6 +660,7 @@ impl WarmByokClient {
             scopes: Default::default(),
             resting: Default::default(),
             handover: Default::default(),
+            capability_strips: Default::default(),
             gemini_patience: GEMINI_PATIENCE,
             deadline_override: None,
         }
@@ -598,6 +714,64 @@ impl WarmByokClient {
             .entry((account, kind.clone()))
             .or_default()
             .clone()
+    }
+
+    /// Controls to pre-strip for this identity, or empty when
+    /// nothing named was rejected (or the entry expired, which also
+    /// prunes it so the next turn re-probes).
+    fn cached_capability_strip(
+        &self,
+        key: &CapabilityStripKey,
+        now: Instant,
+    ) -> Vec<&'static str> {
+        let mut guard = self.capability_strips.lock().unwrap();
+        match guard.get(key) {
+            Some((controls, expiry)) if *expiry > now => controls.clone(),
+            Some(_) => {
+                guard.remove(key);
+                Vec::new()
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Remember a strip ONLY when the provider named the control.
+    /// The `named` gate lives here, at the cache boundary, so no
+    /// caller path can cache an unnamed generic strip by accident.
+    /// Repeated named rejections merge (each control once) and
+    /// refresh the TTL.
+    fn record_capability_strip(
+        &self,
+        key: &CapabilityStripKey,
+        controls: &[&'static str],
+        named: bool,
+        now: Instant,
+    ) {
+        if !named || controls.is_empty() {
+            return;
+        }
+        let mut guard = self.capability_strips.lock().unwrap();
+        guard.retain(|_, (_, expiry)| *expiry > now);
+        if !guard.contains_key(key) && guard.len() >= MAX_CAPABILITY_STRIPS {
+            // Evict the soonest to expire; a fresh named rejection
+            // is worth more than the stalest entry.
+            if let Some(stalest) = guard
+                .iter()
+                .min_by_key(|(_, (_, expiry))| *expiry)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&stalest);
+            }
+        }
+        let entry = guard
+            .entry(key.clone())
+            .or_insert_with(|| (Vec::new(), now + CAPABILITY_STRIP_TTL));
+        for control in controls {
+            if !entry.0.contains(control) {
+                entry.0.push(control);
+            }
+        }
+        entry.1 = now + CAPABILITY_STRIP_TTL;
     }
 
     /// The chosen model and its stand-ins, without those that are resting.
@@ -997,7 +1171,9 @@ impl WarmByokClient {
         state.activity.notify_waiters();
         let _inflight = InflightTurn(Arc::clone(&state));
         let started = Instant::now();
-        let (history, session_id, double_cap) = {
+        let fingerprint = crate::readiness::endpoint_fingerprint(kind, byok);
+        let mut endpoint_changed = false;
+        let (mut history, session_id, double_cap) = {
             let mut guard = self.sessions.lock().await;
             let entry = guard.entry(scope.clone()).or_default();
             if req.new_session
@@ -1009,6 +1185,20 @@ impl WarmByokClient {
                 entry.turns.clear();
                 entry.session_id.clear();
                 entry.double_cap_next = false;
+                entry.endpoint_fingerprint = Some(fingerprint);
+            } else if entry.endpoint_fingerprint.is_some()
+                && entry.endpoint_fingerprint != Some(fingerprint)
+            {
+                // Same model/system, new gateway or credential: the
+                // stored conversation belongs to the old endpoint and
+                // must not be replayed to the new one.
+                endpoint_changed = !entry.turns.is_empty();
+                entry.turns.clear();
+                entry.session_id.clear();
+                entry.double_cap_next = false;
+                entry.endpoint_fingerprint = Some(fingerprint);
+            } else {
+                entry.endpoint_fingerprint = Some(fingerprint);
             }
             if entry.session_id.is_empty() {
                 entry.session_id = format!("ses_{}", uuid::Uuid::new_v4().simple());
@@ -1016,6 +1206,13 @@ impl WarmByokClient {
             let double_cap = std::mem::take(&mut entry.double_cap_next);
             (entry.turns.clone(), entry.session_id.clone(), double_cap)
         };
+        if endpoint_changed {
+            self.record_handover(
+                account,
+                kind,
+                "The provider endpoint or credentials changed, so prior conversation                  history was not sent to the new endpoint; this turn started fresh.",
+            );
+        }
 
         // Bounded retries, each at most once: a deadline expiry cancels the
         // attempt and retries at effort None; a length truncation retries
@@ -1025,6 +1222,7 @@ impl WarmByokClient {
         let mut cap_mult: u32 = if double_cap { 2 } else { 1 };
         let mut deadline_retried = false;
         let mut length_retried = false;
+        let mut context_retried = false;
         let (raw_text, thoughts, finish) = loop {
             let mut attempt_req = req.clone();
             attempt_req.effort = effort;
@@ -1070,6 +1268,34 @@ impl WarmByokClient {
                     }
                     break (text, thoughts, finish);
                 }
+                // Context-window rejection with history attached:
+                // drop the stored history (locally and in the live
+                // session, so it cannot poison the next turn either)
+                // and resend once. With no history the prompt itself
+                // is too large and the error surfaces honestly.
+                Err(e)
+                    if is_context_length_error(&e)
+                        && !saw_text
+                        && !context_retried
+                        && !history.is_empty() =>
+                {
+                    context_retried = true;
+                    history.clear();
+                    {
+                        let mut guard = self.sessions.lock().await;
+                        if let Some(entry) = guard.get_mut(&scope) {
+                            if entry.session_id == session_id {
+                                entry.turns.clear();
+                            }
+                        }
+                    }
+                    self.record_handover(
+                        account,
+                        kind,
+                        "The provider rejected the turn for exceeding its context                          window, so stored conversation history was dropped and the                          turn was resent with only the current screen.",
+                    );
+                    continue;
+                }
                 Err(e) if is_length_truncation_error(&e) && !saw_text && !length_retried => {
                     length_retried = true;
                     cap_mult = cap_mult.saturating_mul(2);
@@ -1113,6 +1339,7 @@ impl WarmByokClient {
                 if entry.session_id == session_id
                     && entry.model == req.model
                     && entry.system_prompt == req.system_prompt
+                    && entry.endpoint_fingerprint == Some(fingerprint)
                 {
                     let compact_user = compact_history_user(&req.prompt, req.images.len());
                     push_history_turn(&mut entry.turns, compact_user, &raw_text);
@@ -1327,8 +1554,43 @@ impl WarmByokClient {
         // the screenshot parts (text-only model behind a vision-looking id)
         // gets one resend without them instead of a dead turn. The output
         // cap stays either way, so stripped thinking cannot run unbounded.
-        let mut overloads = 0u32;
+        // Hoisted out of the retry loop: endpoint_url and
+        // is_opencode_gateway each parse the base URL, and the body
+        // (screenshot base64 included) was re-serialized by .json()
+        // on every resend. Parse/serialize once; retries clone the
+        // endpoint string and the Bytes.
+        let endpoint = endpoint_url(base, "/chat/completions");
+        let user_agent = buadive_user_agent();
+        let opencode_gateway = is_opencode_gateway(base);
+        // Pre-strip controls this provider already NAMED as rejected
+        // for this account+gateway+model+effort, instead of paying
+        // the same 400 round-trip every turn. Unnamed generic strips
+        // are never in the cache (see record_capability_strip).
+        let strip_key = capability_strip_key(account, kind, base, &req.model, req.effort, key);
         let mut stripped_thinking: Vec<&'static str> = Vec::new();
+        if let Some(obj) = body.as_object_mut() {
+            for control in self.cached_capability_strip(&strip_key, Instant::now()) {
+                if obj.remove(control).is_some() {
+                    stripped_thinking.push(control);
+                }
+            }
+        }
+        if record_handover && !stripped_thinking.is_empty() {
+            let guard_kept = ["reasoning_effort", "reasoning_budget", "chat_template_kwargs"]
+                .iter()
+                .any(|c| body.get(c).is_some());
+            self.record_handover(
+                account,
+                kind,
+                if guard_kept {
+                    "The provider previously rejected a thinking control for this model, so it was omitted; the remaining thinking control was kept."
+                } else {
+                    "The provider previously rejected the thinking controls for this model, so they were omitted (output cap kept; thinking may re-enable within that cap); the selected effort may not have applied."
+                },
+            );
+        }
+        let mut body_bytes = json_body_bytes(&body)?;
+        let mut overloads = 0u32;
         let mut stripped_images = false;
         let mut stripped_detail = false;
         // The provider's own overload error outranks a later transport
@@ -1338,11 +1600,12 @@ impl WarmByokClient {
         loop {
             let mut request = self
                 .http
-                .post(endpoint_url(base, "/chat/completions"))
+                .post(&endpoint)
                 .bearer_auth(key)
-                .header("User-Agent", buadive_user_agent())
-                .json(&body);
-            if is_opencode_gateway(base) {
+                .header("User-Agent", user_agent)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body_bytes.clone());
+            if opencode_gateway {
                 request = request.header("x-opencode-session", session_id);
             }
             match request.send().await {
@@ -1399,7 +1662,7 @@ impl WarmByokClient {
                     let detail = format!("{err:#}");
                     if let Some(fix) = capability_rejection(status, &detail, &body) {
                         let applied = match fix {
-                            CapabilityFix::StripThinking(ref controls)
+                            CapabilityFix::StripThinking { ref controls, .. }
                                 if controls
                                     .iter()
                                     .any(|c| !stripped_thinking.contains(c)) =>
@@ -1456,6 +1719,15 @@ impl WarmByokClient {
                             _ => false,
                         };
                         if applied {
+                            // The body mutated: re-serialize once for
+                            // the resend (and any later overload
+                            // retry of the stripped shape).
+                            body_bytes = json_body_bytes(&body)?;
+                            if let CapabilityFix::StripThinking { controls, named } = &fix {
+                                self.record_capability_strip(
+                                    &strip_key, controls, *named, Instant::now(),
+                                );
+                            }
                             if record_handover {
                                 match fix {
                                     CapabilityFix::StripImages => self.record_handover(
@@ -1463,7 +1735,7 @@ impl WarmByokClient {
                                         kind,
                                         "The model rejected screenshot input, so this turn                                          continued text-only without the attached frame.",
                                     ),
-                                    CapabilityFix::StripThinking(_) => {
+                                    CapabilityFix::StripThinking { .. } => {
                                         // Honesty about what remains: a
                                         // surviving guard keeps the mode;
                                         // none left means thinking may
@@ -1586,6 +1858,9 @@ impl WarmByokClient {
             }]);
         }
 
+        // Endpoint already hoisted; the body never mutates in this
+        // loop, so serialize once and clone the Bytes per retry.
+        let body_bytes = json_body_bytes(&body)?;
         let mut overloads = 0u32;
         let mut last_overload: Option<anyhow::Error> = None;
         loop {
@@ -1594,7 +1869,8 @@ impl WarmByokClient {
                 .post(&endpoint)
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
-                .json(&body)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body_bytes.clone())
                 .send()
                 .await;
             match sent {
@@ -1737,7 +2013,8 @@ impl WarmByokClient {
             }
             let url = gemini_model_url(base, &model, "streamGenerateContent", Some("alt=sse"));
             let patience = (!last).then_some(self.gemini_patience);
-            let (answer, started) = self.ask_gemini(&url, key, &body, delta_tx, patience).await;
+            let (answer, started) =
+                self.ask_gemini(&url, key, json_body_bytes(&body)?, delta_tx, patience).await;
             let refusal = match &answer {
                 Ok((text, _, _)) if text.trim().is_empty() => Some("empty answer".to_string()),
                 // After the first word its actions may already run, so an error stands.
@@ -1768,14 +2045,16 @@ impl WarmByokClient {
         &self,
         url: &str,
         key: &str,
-        body: &Value,
+        body: bytes::Bytes,
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
         patience: Option<Duration>,
     ) -> (Result<(String, String, Option<String>)>, bool) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let answer = async {
             // reqwest errors include the URL, so the key must not be part of it.
-            let resp = self.http.post(url).header("x-goog-api-key", key).json(body).send().await.map_err(transport_error)?;
+            let resp = self.http.post(url).header("x-goog-api-key", key)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body).send().await.map_err(transport_error)?;
             read_sse_or_json(ensure_success(resp, key).await?, SseVendor::Gemini, Some(&tx), &mut false, key).await
         };
         let silence = tokio::time::sleep(patience.unwrap_or_default());
@@ -1822,7 +2101,7 @@ const MAX_ERROR_SNIPPET_CHARS: usize = 320;
 pub(crate) struct HttpStatusError {
     /// Kept as data for diagnosis/retry classification.
     #[allow(dead_code)]
-    pub status: u16,
+    pub status: Option<u16>,
     pub retry_after: Option<Duration>,
     message: String,
 }
@@ -1848,7 +2127,7 @@ pub(crate) fn http_status_of(error: &anyhow::Error) -> Option<u16> {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<HttpStatusError>())
-        .map(|e| e.status)
+        .and_then(|e| e.status)
 }
 
 /// Pause before a compaction transient retry: exponential-ish base,
@@ -1907,7 +2186,7 @@ pub(crate) async fn ensure_success(
     } else {
         format!("HTTP {} {}: {}", status.as_u16(), reason, detail)
     };
-    Err(HttpStatusError { status: status.as_u16(), retry_after, message }.into())
+    Err(HttpStatusError { status: Some(status.as_u16()), retry_after, message }.into())
 }
 
 /// Replace every occurrence of a credential in provider-echoed text.
@@ -1916,7 +2195,9 @@ pub(crate) async fn ensure_success(
 pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
     let secret = secret.trim();
     if secret.len() < 4 {
-        return text.to_string();
+        // No exact secret to chase, but credential shapes in
+        // provider-echoed text are still scrubbed below.
+        return buadive_core::redact_secrets(text);
     }
     let mut out = text.replace(secret, "[REDACTED]");
     // A gateway that echoes the credential inside a URL/query echoes
@@ -1927,6 +2208,46 @@ pub(crate) fn redact_secret(text: &str, secret: &str) -> String {
             out = replace_ascii_case_insensitive(&out, &encoded, "[REDACTED]");
         }
     }
+    // Inside a JSON string the echo is JSON-escaped (quote,
+    // backslash, slash, control and non-ASCII \u forms); the raw
+    // spelling never appears there.
+    for escaped in json_escaped_spellings(secret) {
+        if escaped != secret {
+            out = replace_ascii_case_insensitive(&out, &escaped, "[REDACTED]");
+        }
+    }
+    // Exact-secret spellings are not the only leak: a gateway
+    // echoing a DIFFERENT credential (api_key=…, Bearer …,
+    // URL userinfo) passed through verbatim. The core shape
+    // scrubber is the one root implementation for those.
+    buadive_core::redact_secrets(&out)
+}
+
+/// The spellings a credential takes inside a JSON string: standard
+/// escapes, the slash-escaped form some encoders emit, and the
+/// \u-escaped non-ASCII form.
+fn json_escaped_spellings(secret: &str) -> Vec<String> {
+    let quoted = serde_json::to_string(secret).unwrap_or_default();
+    let inner = quoted
+        .strip_prefix('"')
+        .and_then(|q| q.strip_suffix('"'))
+        .unwrap_or_default()
+        .to_string();
+    let slash = inner.replace('/', "\\/");
+    let mut unicode = String::with_capacity(inner.len());
+    for ch in inner.chars() {
+        if ch.is_ascii() {
+            unicode.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                unicode.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    let mut out = vec![inner, slash, unicode];
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -2102,7 +2423,14 @@ fn error_body_retry_after(body: &str) -> Option<Duration> {
             }
         }
         for key in ["retry_after_ms", "retryAfterMs"] {
-            if let Some(ms) = holder.get(key).and_then(|v| v.as_f64())
+            // Gateways emit the ms wait as a string as often as a
+            // number; reading only the numeric form dropped it.
+            let ms = holder.get(key).and_then(|v| match v {
+                Value::Number(_) => v.as_f64(),
+                Value::String(text) => text.trim().parse::<f64>().ok(),
+                _ => None,
+            });
+            if let Some(ms) = ms
                 && ms.is_finite()
                 && (0.0..=86_400_000.0).contains(&ms)
             {
@@ -2115,7 +2443,8 @@ fn error_body_retry_after(body: &str) -> Option<Duration> {
 }
 
 /// A retry delay as a duration, not any f64: a number of seconds, or
-/// a unit string (`"23.4s"`, `"1m30s"`, `"500ms"`). Negative,
+/// a unit string (`"23.4s"`, `"1m30s"`, `"500ms"`, spaced
+/// `"5 s"`, trailing-bare-seconds `"1m30"`). Negative,
 /// non-finite, unparseable, or over-a-day values from a broken
 /// gateway are rejected whole — never printed as a reset time and
 /// never fed into a resting/retry clock.
@@ -2132,6 +2461,7 @@ fn parse_retry_delay_value(value: &Value) -> Option<Duration> {
             } else {
                 let mut total = 0.0f64;
                 let mut rest = text;
+                let mut components = 0u32;
                 while !rest.is_empty() {
                     let split = rest
                         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
@@ -2140,19 +2470,54 @@ fn parse_retry_delay_value(value: &Value) -> Option<Duration> {
                         return None;
                     }
                     let amount: f64 = rest[..split].parse().ok()?;
-                    let (unit_secs, unit_len) = if rest[split..].starts_with("ms") {
-                        (0.001, 2)
-                    } else if rest[split..].starts_with('s') {
-                        (1.0, 1)
-                    } else if rest[split..].starts_with('m') {
-                        (60.0, 1)
-                    } else if rest[split..].starts_with('h') {
-                        (3600.0, 1)
-                    } else {
+                    // "5 s": whitespace may sit between amount and
+                    // unit. "1m30": a trailing bare component after
+                    // a unit component is seconds. Both spellings
+                    // previously read as "no wait named", so the
+                    // retry ignored the provider's backoff.
+                    let after_amount = rest[split..].trim_start();
+                    if after_amount.is_empty() {
+                        if components == 0 {
+                            return None;
+                        }
+                        total += amount;
+                        break;
+                    }
+                    let lower = after_amount.to_ascii_lowercase();
+                    // Longest unit first: "1min30sec" / "2 minutes"
+                    // are the same wait as "90s", and reading only
+                    // the single-letter units rejected them whole
+                    // ("no wait named") and retried immediately.
+                    const UNITS: [(&str, f64); 18] = [
+                        ("milliseconds", 0.001),
+                        ("millisecond", 0.001),
+                        ("seconds", 1.0),
+                        ("second", 1.0),
+                        ("minutes", 60.0),
+                        ("minute", 60.0),
+                        ("hours", 3600.0),
+                        ("hour", 3600.0),
+                        ("secs", 1.0),
+                        ("sec", 1.0),
+                        ("mins", 60.0),
+                        ("min", 60.0),
+                        ("hrs", 3600.0),
+                        ("hr", 3600.0),
+                        ("ms", 0.001),
+                        ("s", 1.0),
+                        ("m", 60.0),
+                        ("h", 3600.0),
+                    ];
+                    let Some((unit, unit_secs)) = UNITS
+                        .iter()
+                        .find(|(unit, _)| lower.starts_with(unit))
+                    else {
                         return None;
                     };
+                    let (unit_secs, unit_len) = (*unit_secs, unit.len());
                     total += amount * unit_secs;
-                    rest = rest[split + unit_len..].trim_start();
+                    components += 1;
+                    rest = after_amount[unit_len..].trim_start();
                 }
                 total
             }
@@ -2188,7 +2553,19 @@ pub(crate) enum SseVendor {
 const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
 
+/// Which channel the answer arrived on. One reply, one channel:
+/// gateways mirror the same answer into content and tool-call
+/// arguments, and concatenating both doubled every action in it.
+/// The first non-empty channel wins (non-stream extraction already
+/// prefers exactly one spelling); the other is a mirror, ignored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerChannel {
+    Content,
+    Tool,
+}
+
 struct SseState {
+    answer_channel: Option<AnswerChannel>,
     /// Credential to redact from provider-echoed error detail.
     secret: String,
     /// A `data:` payload was discarded unparseable; if nothing usable
@@ -2212,6 +2589,7 @@ struct SseState {
 impl SseState {
     fn new(secret: &str) -> Self {
         Self {
+            answer_channel: None,
             secret: secret.to_string(),
             malformed: false,
             text: String::new(),
@@ -2257,6 +2635,24 @@ impl SseState {
         Ok(())
     }
 
+    fn push_answer(
+        &mut self,
+        channel: AnswerChannel,
+        chunk: &str,
+        emitted: &mut bool,
+        delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
+    ) -> Result<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        match self.answer_channel {
+            None => self.answer_channel = Some(channel),
+            Some(active) if active != channel => return Ok(()),
+            _ => {}
+        }
+        self.push(false, chunk, emitted, delta_tx)
+    }
+
     fn consume(
         &mut self,
         evt: &Value,
@@ -2281,8 +2677,17 @@ impl SseState {
                 "{STREAM_ERROR_MARKER}: prompt blocked by the provider ({reason})"
             ));
         }
-        if let Some(reason) = extract_finish_reason(evt, vendor) {
-            self.finish_reason = Some(reason);
+        // A non-empty finish/stop reason is the protocol's
+        // terminal marker: the delta in this same event is the
+        // last one. Marking done after consuming it stops the
+        // reader here instead of waiting for a [DONE]/EOF a
+        // gateway may omit or a proxy may hold open — which
+        // pinned the completed reply to the wall deadline and
+        // then resent the whole turn.
+        let terminal = extract_finish_reason(evt, vendor)
+            .filter(|reason| !reason.trim().is_empty());
+        if let Some(reason) = &terminal {
+            self.finish_reason = Some(reason.clone());
         }
         match vendor {
             SseVendor::OpenAi => {
@@ -2310,13 +2715,13 @@ impl SseState {
                     if let Some(content) = delta.get("content") {
                         let c = content_parts_text(content);
                         got_text = !c.is_empty();
-                        self.push(false, &c, emitted, delta_tx)?;
+                        self.push_answer(AnswerChannel::Content, &c, emitted, delta_tx)?;
                     }
                     // A refusal is the reply, not an empty success.
                     if !got_text {
                         if let Some(r) = delta.get("refusal").and_then(|v| v.as_str()) {
                             got_text = !r.is_empty();
-                            self.push(false, r, emitted, delta_tx)?;
+                            self.push_answer(AnswerChannel::Content, r, emitted, delta_tx)?;
                         }
                     }
                     // Some NIM/gateway models answer through tool calls
@@ -2327,7 +2732,7 @@ impl SseState {
                     let tool_args = tool_call_arguments(delta);
                     if !tool_args.is_empty() {
                         got_text = true;
-                        self.push(false, &tool_args, emitted, delta_tx)?;
+                        self.push_answer(AnswerChannel::Tool, &tool_args, emitted, delta_tx)?;
                     }
                 } else if self.text.is_empty() {
                     // Some gateways send one whole-message chunk instead of
@@ -2336,15 +2741,21 @@ impl SseState {
                     let (text, thoughts) = extract_non_stream(evt, vendor);
                     got_text = !text.is_empty();
                     self.push(true, &thoughts, emitted, delta_tx)?;
-                    self.push(false, &text, emitted, delta_tx)?;
+                    self.push_answer(AnswerChannel::Content, &text, emitted, delta_tx)?;
                 }
                 if !got_text {
                     if let Some(c) = evt.pointer("/choices/0/text").and_then(|v| v.as_str()) {
-                        self.push(false, c, emitted, delta_tx)?;
+                        self.push_answer(AnswerChannel::Content, c, emitted, delta_tx)?;
                     }
                 }
             }
             SseVendor::Anthropic => {
+                if evt.get("type").and_then(|v| v.as_str()) == Some("message_stop") {
+                    // Terminal event, like OpenAI [DONE]: the reader
+                    // stops here instead of waiting for EOF on a
+                    // connection a proxy holds open.
+                    self.done = true;
+                }
                 if evt.get("type").and_then(|v| v.as_str()) == Some("content_block_delta") {
                     if let Some(delta) = evt.get("delta") {
                         match delta.get("type").and_then(|v| v.as_str()).unwrap_or("") {
@@ -2355,7 +2766,7 @@ impl SseState {
                             }
                             "text_delta" => {
                                 if let Some(c) = delta.get("text").and_then(|v| v.as_str()) {
-                                    self.push(false, c, emitted, delta_tx)?;
+                                    self.push_answer(AnswerChannel::Content, c, emitted, delta_tx)?;
                                 }
                             }
                             // Tool-use answer streamed as JSON fragments.
@@ -2363,7 +2774,7 @@ impl SseState {
                                 if let Some(c) =
                                     delta.get("partial_json").and_then(|v| v.as_str())
                                 {
-                                    self.push(false, c, emitted, delta_tx)?;
+                                    self.push_answer(AnswerChannel::Tool, c, emitted, delta_tx)?;
                                 }
                             }
                             _ => {}
@@ -2380,16 +2791,23 @@ impl SseState {
                         if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
                             let thought =
                                 part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
-                            self.push(thought, txt, emitted, delta_tx)?;
+                            if thought {
+                                self.push(true, txt, emitted, delta_tx)?;
+                            } else {
+                                self.push_answer(AnswerChannel::Content, txt, emitted, delta_tx)?;
+                            }
                         } else if let Some(args) =
                             part.pointer("/functionCall/args").filter(|a| !a.is_null())
                         {
                             // A function-call answer is still an answer.
-                            self.push(false, &args.to_string(), emitted, delta_tx)?;
+                            self.push_answer(AnswerChannel::Tool, &args.to_string(), emitted, delta_tx)?;
                         }
                     }
                 }
             }
+        }
+        if terminal.is_some() {
+            self.done = true;
         }
         Ok(())
     }
@@ -2580,17 +2998,39 @@ fn stream_error(evt: &Value, secret: &str) -> Option<anyhow::Error> {
             Value::String(s) => s.trim().parse::<u16>().ok(),
             _ => None,
         })
-        .filter(|status| (100..=599).contains(status));
-    match status {
-        Some(status) => Some(
+        .filter(|status| (100..=599).contains(status))
+        // Gemini/Anthropic name the status as a string without a
+        // numeric code; the typed status must not depend on which
+        // spelling the provider chose.
+        .or_else(|| {
+            let named = evt
+                .pointer("/error/status")
+                .or_else(|| evt.pointer("/error/type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            match named.as_str() {
+                "resource_exhausted" | "rate_limit_error" | "rate_limit_exceeded" => Some(429),
+                "unavailable" | "overloaded_error" | "overloaded" => Some(503),
+                "not_found" | "not_found_error" => Some(404),
+                _ => None,
+            }
+        });
+    let retry_after = error_body_retry_after(&evt.to_string());
+    if status.is_some() || retry_after.is_some() {
+        // The wait rides as data even with no status at all:
+        // flattening it to a string lost the floor every retry
+        // layer (handover rest, compaction pause) reads.
+        Some(
             HttpStatusError {
                 status,
-                retry_after: error_body_retry_after(&evt.to_string()),
+                retry_after,
                 message: format!("{STREAM_ERROR_MARKER}: {detail}"),
             }
             .into(),
-        ),
-        None => Some(anyhow!("{STREAM_ERROR_MARKER}: {detail}")),
+        )
+    } else {
+        Some(anyhow!("{STREAM_ERROR_MARKER}: {detail}"))
     }
 }
 
@@ -2874,6 +3314,16 @@ async fn read_sse_or_json(
             } else {
                 end + 1
             };
+            if state.done {
+                // [DONE] / message_stop is terminal: stop reading
+                // instead of waiting for EOF on a connection a
+                // gateway/proxy holds open (or drip-feeds trailing
+                // junk into) after the reply is already complete.
+                break;
+            }
+        }
+        if state.done {
+            break;
         }
         buf.drain(..start);
         if buf.len() > MAX_SSE_LINE_BYTES {
@@ -3063,6 +3513,22 @@ enum NvidiaControls {
     Lightning,
 }
 
+/// A name token delimited by non-alphanumerics: "super" in
+/// nemotron-super-vl, never the "super" inside supernova.
+fn has_name_token(model_lower: &str, token: &str) -> bool {
+    model_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+/// The VL marker as a token in any position: -vl, vl-, _vl, vl_
+/// are one vision family; a substring test missed the leading and
+/// underscore spellings and sent them Lightning controls (and
+/// stripped their screenshots at the image gate).
+fn has_vl_token(model_lower: &str) -> bool {
+    has_name_token(model_lower, "vl") || has_name_token(model_lower, "supervl")
+}
+
 fn nvidia_controls(kind: &ProviderKind, model: &str) -> Option<NvidiaControls> {
     if !is_nvidia_model(kind, model) {
         return None;
@@ -3070,10 +3536,15 @@ fn nvidia_controls(kind: &ProviderKind, model: &str) -> Option<NvidiaControls> {
     let m = model.trim().to_ascii_lowercase();
     if m.contains("lightning") {
         Some(NvidiaControls::Lightning)
-    } else if m.contains("-vl") || m.contains("vision") || m.contains("super") {
+    } else if has_vl_token(&m) || m.contains("vision") || has_name_token(&m, "super") {
         Some(NvidiaControls::SuperVl)
-    } else if m.split('/').any(|segment| segment == "nvidia" || segment.starts_with("nvidia-")) {
-        // Other nvidia/… Nemotron ids take the Lightning-style controls.
+    } else if m.split('/').any(|segment| {
+        segment == "nvidia" || segment.starts_with("nvidia-") || segment.starts_with("nemotron")
+    }) {
+        // Other nvidia/… Nemotron ids take the Lightning-style
+        // controls — bare `nemotron-…` spellings included: the
+        // same model through another gateway must not fall into
+        // the foreign branch and send both control families.
         Some(NvidiaControls::Lightning)
     } else {
         // NVIDIA kind with a foreign model id: no documented thinking
@@ -3220,8 +3691,11 @@ pub(crate) fn openai_ping_body(kind: &ProviderKind, model: &str) -> Value {
 /// 5xx is overload and always retryable; 429 only when the provider says
 /// when to come back (a bare 429 is usually quota, where retrying is futile).
 fn retryable_overload_status(status: u16, _retry_after: Option<Duration>) -> bool {
-    // NIM overload arrives as bare 429 too; bounded attempts cap quota waste.
-    (500..=599).contains(&status) || status == 429
+    // NIM overload arrives as bare 429 too; bounded attempts cap
+    // quota waste. 408 (request timeout) and 425 (too early) are
+    // the provider asking for the same request again, not a
+    // rejection of its shape.
+    (500..=599).contains(&status) || matches!(status, 408 | 425 | 429)
 }
 
 /// Longest provider `Retry-After` slept through inside one turn. Beyond
@@ -3267,21 +3741,197 @@ fn is_quota_error(detail: &str) -> bool {
 /// and arrived before any delta: safe to retry like an HTTP overload.
 fn is_retryable_stream_error(error: &anyhow::Error) -> bool {
     let d = format!("{error:#}").to_ascii_lowercase();
+    // A context-capacity refusal is about THIS prompt's size:
+    // resending the identical body cannot clear it, whatever
+    // overload-shaped words it carries.
+    let context_refusal = d.contains("context")
+        && ["capacity", "length", "window", "too long"]
+            .iter()
+            .any(|kw| d.contains(kw));
+    // Status codes match as whole numbers: "429" inside a longer
+    // number (a model build id) is not a rate limit.
+    let code_named = ["429", "500", "502", "503", "504"].iter().any(|code| {
+        d.match_indices(code).any(|(i, _)| {
+            let before_ok = i == 0 || !d.as_bytes()[i - 1].is_ascii_digit();
+            let after = i + code.len();
+            let after_ok = after >= d.len() || !d.as_bytes()[after].is_ascii_digit();
+            before_ok && after_ok
+        })
+    });
     d.contains(STREAM_ERROR_MARKER)
         && !is_quota_error(&d)
-        && ["429", "500", "502", "503", "504", "overload", "rate limit", "rate_limit", "too many requests", "temporarily unavailable", "capacity"]
-            .iter()
-            .any(|kw| d.contains(kw))
+        && !context_refusal
+        && (code_named
+            || ["overload", "rate limit", "rate_limit", "too many requests", "temporarily unavailable", "capacity"]
+                .iter()
+                .any(|kw| d.contains(kw)))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CapabilityFix {
-    /// Remove exactly these thinking controls (the ones the
-    /// provider named, or all present for an unnamed generic
-    /// rejection) — never a guard it did not reject.
-    StripThinking(Vec<&'static str>),
+    /// Remove exactly these thinking controls — never a guard the
+    /// provider did not reject. `named` is true only when the
+    /// provider named the control(s); an unnamed generic rejection
+    /// strips all present for this turn but is NEVER cached,
+    /// because the rejected field may not be a thinking control.
+    StripThinking { controls: Vec<&'static str>, named: bool },
     StripImages,
     StripDetail,
+}
+
+/// Whole-token occurrences of `token` in lowercased `d`: neither
+/// neighbour may be alphanumeric or `_`, so a longer field name
+/// (`reasoning_budget_exceeded`, `xreasoning_budget`) never counts
+/// as the control it merely contains.
+fn token_occurrences(d: &str, token: &str) -> Vec<(usize, usize)> {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(rel) = d[from..].find(token) {
+        let start = from + rel;
+        let end = start + token.len();
+        let before_ok = d[..start].chars().next_back().is_none_or(|c| !word(c));
+        let after_ok = d[end..].chars().next().is_none_or(|c| !word(c));
+        if before_ok && after_ok {
+            out.push((start, end));
+        }
+        from = start + 1;
+    }
+    out
+}
+
+/// Is a refusal phrase actually about one of `names`? The phrase
+/// must sit within a short gap of a whole-token name occurrence,
+/// with no clause boundary in between: a refusal of temperature
+/// in a neighbouring clause (comma, sentence, conjunction, JSON
+/// sibling error) must not strip a capability the provider
+/// accepted — the strip is cached, so a false positive silently
+/// re-enables thinking / blinds later turns for the TTL. The one
+/// comma that is not a boundary is the JSON loc/msg link
+/// (`"reasoning_budget"],"msg":"extra inputs…"`), where the gap
+/// carries the structural `"msg"`/`"loc"` key. A negated refusal
+/// ("is not unsupported") is an acceptance, not a refusal.
+fn refusal_near(d: &str, names: &[&str], phrases: &[&str]) -> bool {
+    // Longest legitimate gap is a FastAPI loc/msg link or
+    // "the <name> parameter is not supported" (~17 chars); a
+    // neighbouring clause's refusal sits further away or across
+    // a boundary.
+    const MAX_GAP: usize = 24;
+    for name in names {
+        for (ns, ne) in token_occurrences(d, name) {
+            for phrase in phrases {
+                for (ps, pe) in token_occurrences(d, phrase) {
+                    if ps < ne && ns < pe {
+                        return true; // phrase contains the name ("invalid image")
+                    }
+                    // Negated refusal: "not unsupported".
+                    let prev_word = d[..ps]
+                        .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_')
+                        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or("");
+                    if matches!(prev_word, "not" | "never")
+                        && !phrase.starts_with("not ")
+                        && !phrase.starts_with("no ")
+                    {
+                        continue;
+                    }
+                    let gap = if pe <= ns { &d[pe..ns] } else { &d[ne..ps] };
+                    if gap.len() > MAX_GAP {
+                        continue;
+                    }
+                    let json_link = gap.contains("\"msg\"") || gap.contains("\"loc\"");
+                    let boundary = gap.char_indices().any(|(i, c)| match c {
+                        // Braces: a JSON sibling error object is a
+                        // different clause however short the gap.
+                        ';' | '\n' | '!' | '?' | '|' | '{' | '}' => true,
+                        ',' => !json_link,
+                        // Sentence dot, not a dotted field path
+                        // ("body.reasoning_budget").
+                        '.' => gap[i + 1..].starts_with(char::is_whitespace),
+                        _ => false,
+                    });
+                    if boundary {
+                        continue;
+                    }
+                    if gap
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|w| {
+                            matches!(
+                                w,
+                                "and" | "but" | "while" | "whereas" | "however" | "accepted"
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A generic rejection ("unknown parameter", "extra inputs are
+/// not permitted") that actually names a different parameter —
+/// after a colon, in quotes, or as a FastAPI loc field — is about
+/// that parameter. Attributing it to the thinking controls
+/// strips guards the provider never refused and still fails.
+fn generic_names_other(d: &str) -> bool {
+    const GENERIC: [&str; 6] = [
+        "extra inputs are not permitted",
+        "unsupported parameter",
+        "unknown parameter",
+        "unrecognized parameter",
+        "unexpected keyword",
+        "additional properties are not allowed",
+    ];
+    for phrase in GENERIC {
+        for (_, pe) in token_occurrences(d, phrase) {
+            let rest = d[pe..].trim_start();
+            let rest = rest.strip_prefix("argument").map_or(rest, str::trim_start);
+            // Explicit naming syntax only: `: foo`, `= 'foo'`, `'foo'`.
+            let named = if let Some(after) = rest.strip_prefix([':', '=']) {
+                Some(after.trim_start())
+            } else if rest.starts_with(['\'', '"']) {
+                Some(rest)
+            } else {
+                None
+            };
+            if let Some(named) = named {
+                let token: String = named
+                    .trim_start_matches(['\'', '"'])
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !token.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    // FastAPI loc: the last path element is the rejected field.
+    let mut from = 0;
+    while let Some(rel) = d[from..].find("\"loc\"") {
+        let start = from + rel;
+        from = start + 5;
+        let Some(open) = d[start..].find('[').map(|i| start + i) else { continue };
+        let Some(close) = d[open..].find(']').map(|i| open + i) else { continue };
+        let path = &d[open..close];
+        let fields: Vec<&str> = path.split('"').skip(1).step_by(2).collect();
+        if let Some(field) = fields.last() {
+            if !matches!(
+                *field,
+                "body" | "reasoning_effort" | "reasoning_budget" | "chat_template_kwargs"
+                    | "enable_thinking"
+            ) && field.chars().any(|c| c.is_alphabetic())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A 400/422 that names a capability we sent — thinking controls the model
@@ -3313,50 +3963,58 @@ fn capability_rejection(status: u16, detail: &str, body: &Value) -> Option<Capab
     // exists to prevent. The provider must name detail as the
     // problem (a FastAPI loc path ends in "detail"), not merely
     // carry a top-level "detail" error envelope.
-    let detail_refused = [
-        "extra inputs are not permitted",
-        "unsupported",
-        "unknown parameter",
-        "unrecognized parameter",
-        "unexpected keyword",
-        "additional properties are not allowed",
-        "not permitted",
-        "invalid",
-    ]
-    .iter()
-    .any(|phrase| d.contains(phrase));
-    if sent_detail
-        && detail_refused
-        // Not merely a top-level "detail" error envelope: the field
-        // itself must be named (FastAPI loc path ends in "detail"],
-        // or the message names the detail field directly).
-        && (d.contains("\"detail\"]") || d.contains("image_url/detail")
-            || d.contains("detail is not") || d.contains("detail field")
-            || d.contains("'detail'"))
-    {
-        return Some(CapabilityFix::StripDetail);
+    // The refusal phrase must sit next to the detail field name
+    // (see `refusal_near`): "invalid messages; the detail field
+    // was accepted" dropped the hint over an unrelated error.
+    // A top-level `"detail":` error envelope is not the field, so
+    // it is renamed away before matching.
+    if sent_detail {
+        let d_detail = d.replace("\"detail\":", "\"envelope\":").replace("\"detail\" :", "\"envelope\" :");
+        if refusal_near(
+            &d_detail,
+            &["detail", "image_url/detail"],
+            &[
+                "extra inputs are not permitted",
+                "unsupported",
+                "not supported",
+                "unknown parameter",
+                "unrecognized parameter",
+                "unexpected keyword",
+                "additional properties are not allowed",
+                "not permitted",
+                "not allowed",
+                "invalid",
+            ],
+        ) {
+            return Some(CapabilityFix::StripDetail);
+        }
     }
     // Merely mentioning an image is not a capability rejection ("image
     // exceeds the maximum size" must surface, not silently blind the
-    // turn); the provider must say it cannot take image input.
-    let image_refused = d.contains("image")
-        && [
-            "not support",
-            "unsupported",
-            "does not accept",
-            "doesn't accept",
-            "cannot accept",
-            "can't accept",
-            "not accept",
-            "text-only",
-            "text only",
-            "invalid image",
-            "image_url is not",
-            "no image input",
-        ]
-        .iter()
-        .any(|phrase| d.contains(phrase));
-    if sent_images && image_refused {
+    // turn); the provider must say it cannot take image input, in
+    // the same clause as the image name.
+    if sent_images
+        && refusal_near(
+            &d,
+            &["image", "images", "image_url"],
+            &[
+                "not supported",
+                "not support",
+                "unsupported",
+                "does not accept",
+                "doesn't accept",
+                "cannot accept",
+                "can't accept",
+                "not accepted",
+                "not accept",
+                "text-only",
+                "text only",
+                "invalid image",
+                "image_url is not",
+                "no image input",
+            ],
+        )
+    {
         return Some(CapabilityFix::StripImages);
     }
     const CONTROLS: [&str; 3] = [
@@ -3372,20 +4030,46 @@ fn capability_rejection(status: u16, detail: &str, body: &Value) -> Option<Capab
     if present.is_empty() {
         return None;
     }
-    // Controls the provider actually named (`enable_thinking` is
-    // the field inside `chat_template_kwargs`). Only these strip:
-    // removing an unnamed second guard silently re-enables
-    // server-default thinking the selected effort forbade.
+    // Controls the provider actually REFUSED (`enable_thinking`
+    // is the field inside `chat_template_kwargs`). Only these
+    // strip: removing an unnamed second guard silently re-enables
+    // server-default thinking the selected effort forbade. A bare
+    // mention is not a refusal — a value error ("reasoning_budget
+    // must be positive"), an unrelated clause, a longer field
+    // name (reasoning_budget_exceeded), or a FastAPI loc whose msg
+    // is a value error stripped AND cached the strip for the TTL.
+    // The refusal phrase must sit next to the whole-token control
+    // name in the same clause (see `refusal_near`); a loc element
+    // counts only through its msg refusal next to it.
+    const REFUSALS: [&str; 16] = [
+        "extra inputs are not permitted",
+        "unsupported",
+        "not supported",
+        "not a supported",
+        "does not support",
+        "doesn't support",
+        "unknown parameter",
+        "unknown field",
+        "unrecognized",
+        "unexpected keyword",
+        "additional properties are not allowed",
+        "not permitted",
+        "not allowed",
+        "invalid parameter",
+        "invalid field",
+        "does not accept",
+    ];
+    let refused = |name: &str| refusal_near(&d, &[name], &REFUSALS);
     let named: Vec<&'static str> = present
         .iter()
         .copied()
         .filter(|control| {
-            d.contains(control)
-                || (*control == "chat_template_kwargs" && d.contains("enable_thinking"))
+            refused(control)
+                || (*control == "chat_template_kwargs" && refused("enable_thinking"))
         })
         .collect();
     if !named.is_empty() {
-        return Some(CapabilityFix::StripThinking(named));
+        return Some(CapabilityFix::StripThinking { controls: named, named: true });
     }
     let generic = [
         "extra inputs are not permitted",
@@ -3396,12 +4080,16 @@ fn capability_rejection(status: u16, detail: &str, body: &Value) -> Option<Capab
         "additional properties are not allowed",
     ]
     .iter()
-    .any(|k| d.contains(k));
+    .any(|k| !token_occurrences(&d, k).is_empty());
     // A generic rejection that names a different parameter is about that
     // parameter: stripping thinking controls would re-enable unbounded
     // thinking and still fail. Only an unnamed generic rejection (the
     // FastAPI "extra inputs" shape, whose field path is truncated away)
-    // is attributed to the controls.
+    // is attributed to the controls. A control merely mentioned
+    // without a refusal next to it ("unknown parameter;
+    // reasoning_budget was accepted") likewise blocks attribution:
+    // had the generic rejection been about that control, the named
+    // check above would have caught it.
     let other_named = [
         "temperature",
         "max_tokens",
@@ -3412,11 +4100,17 @@ fn capability_rejection(status: u16, detail: &str, body: &Value) -> Option<Capab
         "detail",
     ]
     .iter()
-    .any(|k| d.contains(k));
+    .any(|k| !token_occurrences(&d, k).is_empty())
+        || generic_names_other(&d)
+        || present
+            .iter()
+            .any(|c| !token_occurrences(&d, c).is_empty())
+        || !token_occurrences(&d, "enable_thinking").is_empty();
     // An unnamed generic rejection cannot be attributed to one
     // control, so all present strip — bounded by the output cap
     // that stays, and named as such in the handover note.
-    (generic && !other_named).then_some(CapabilityFix::StripThinking(present))
+    (generic && !other_named)
+        .then_some(CapabilityFix::StripThinking { controls: present, named: false })
 }
 
 fn parse_retry_after(value: &str) -> Option<Duration> {
@@ -3627,7 +4321,7 @@ pub(crate) fn model_accepts_images(kind: &ProviderKind, model: &str) -> bool {
     // silent failure (the model acts blind); a false positive here is
     // recovered by the one-shot StripImages capability fallback, so bias
     // toward sending to anything plausibly multimodal.
-    m.contains("-vl")
+    has_vl_token(&m)
         || m.contains("vision")
         || m.contains("multimodal")
         || m.contains("llama-4")
@@ -3649,12 +4343,18 @@ pub(crate) fn model_accepts_images(kind: &ProviderKind, model: &str) -> bool {
 }
 
 fn is_openai_reasoning_model(model: &str) -> bool {
+    // Segment-aware like the NVIDIA gate: a gateway prefix
+    // (openai/gpt-5…, models/openai/o3…) is the same reasoning
+    // model, and treating it generic sent temperature +
+    // max_tokens — exactly what it rejects — with no effort.
     let m = model.trim().to_ascii_lowercase();
-    m.starts_with("o1")
-        || m.starts_with("o3")
-        || m.starts_with("o4")
-        || m.starts_with("gpt-5")
-        || m.starts_with("gpt-6")
+    m.split('/').any(|segment| {
+        segment.starts_with("o1")
+            || segment.starts_with("o3")
+            || segment.starts_with("o4")
+            || segment.starts_with("gpt-5")
+            || segment.starts_with("gpt-6")
+    })
 }
 
 /// No-think output cap: 1024 by default, 2048 for long goals and
@@ -3687,7 +4387,11 @@ pub(crate) fn byok_max_output_tokens(prompt: &str) -> u32 {
 fn openai_reasoning_effort(model: &str, effort: ReasoningEffort) -> &'static str {
     if effort == ReasoningEffort::None {
         let m = model.trim().to_ascii_lowercase();
-        if m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") {
+        if m.split('/').any(|segment| {
+            segment.starts_with("o1")
+                || segment.starts_with("o3")
+                || segment.starts_with("o4")
+        }) {
             return "low";
         }
     }
@@ -4480,7 +5184,7 @@ mod tests {
         let minute = detail(r#"{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"},{"retryDelay":"23.4s"}"#);
         assert!(minute.ends_with("Quota exceeded Resets in 24s."), "{minute}");
         let typed = |retry_after: Option<Duration>, message: String| {
-            anyhow::Error::new(HttpStatusError { status: 429, retry_after, message })
+            anyhow::Error::new(HttpStatusError { status: Some(429), retry_after, message })
         };
         assert_eq!(
             gemini_rest(&typed(Some(Duration::from_millis(23_400)), minute.clone())),
@@ -4493,7 +5197,7 @@ mod tests {
             Some(Duration::from_secs(3600))
         );
         let forbidden = anyhow::Error::new(HttpStatusError {
-            status: 403,
+            status: Some(403),
             retry_after: None,
             message: "HTTP 403 Forbidden".into(),
         });
@@ -4591,6 +5295,156 @@ mod tests {
         assert_eq!(third["max_tokens"], 1024, "cap bounds re-enabled thinking");
         let note = client.take_handover(None).unwrap_or_default();
         assert!(note.contains("may re-enable"), "handover must not hide it: {note}");
+    }
+
+    #[tokio::test]
+    async fn named_capability_strip_is_cached_per_effort_but_generic_is_not() {
+        // A control the provider NAMED is a fact about that
+        // account+gateway+model+effort: the next turn must not pay
+        // the same 400 round-trip. A different effort is a different
+        // body shape and must re-probe. An UNNAMED generic rejection
+        // is unattributable (the rejected field may not be a
+        // thinking control at all), so it must never be cached:
+        // caching it would silently strip every guard on every
+        // later turn for the TTL.
+        let model = "nvidia/nemotron-3.5-lightning-30b-a3b";
+        let reject_budget = r#"{"detail":[{"loc":["body","reasoning_budget"],"msg":"Extra inputs are not permitted"}]}"#.to_string();
+        let (base, srv) = spawn_status_mock_http(vec![
+            ("400 Bad Request", "", reject_budget),
+            ("200 OK", "", OK_SSE.to_string()),
+            ("200 OK", "", OK_SSE.to_string()),
+            ("200 OK", "", OK_SSE.to_string()),
+        ]).await;
+        let client = WarmByokClient::new();
+        let cfg = nvidia_cfg(base);
+        for effort in [ReasoningEffort::None, ReasoningEffort::None, ReasoningEffort::Low] {
+            client
+                .send_turn(None, &ProviderKind::NvidiaByok, &cfg,
+                    &nvidia_turn(model, effort), None)
+                .await.unwrap();
+            let _ = client.take_handover(None);
+        }
+        let reqs = srv.await.unwrap();
+        assert_eq!(reqs.len(), 4, "cached turn pays no 400 round-trip: {reqs:?}");
+        let cached = body_of(&reqs[2]);
+        assert!(cached.get("reasoning_budget").is_none(),
+            "named strip pre-applied on the next same-effort turn: {cached}");
+        assert_eq!(cached["chat_template_kwargs"]["enable_thinking"], false,
+            "the guard the provider did not name stays: {cached}");
+        let other_effort = body_of(&reqs[3]);
+        assert_eq!(other_effort["reasoning_budget"], 256,
+            "cache key includes effort; Low re-probes: {other_effort}");
+        // Pre-serialized retry bodies keep the JSON content type and
+        // the client user agent on every attempt.
+        for req in &reqs {
+            let head = req.split("\r\n\r\n").next().unwrap().to_ascii_lowercase();
+            assert!(head.contains("content-type: application/json"), "{head}");
+            assert!(head.contains("user-agent: buadive/"), "{head}");
+        }
+
+        let generic = r#"{"detail":[{"loc":["body"],"msg":"Extra inputs are not permitted"}]}"#.to_string();
+        let (base, srv) = spawn_status_mock_http(vec![
+            ("400 Bad Request", "", generic.clone()),
+            ("200 OK", "", OK_SSE.to_string()),
+            ("400 Bad Request", "", generic),
+            ("200 OK", "", OK_SSE.to_string()),
+        ]).await;
+        let client = WarmByokClient::new();
+        let cfg = nvidia_cfg(base);
+        for _ in 0..2 {
+            client
+                .send_turn(None, &ProviderKind::NvidiaByok, &cfg,
+                    &nvidia_turn(model, ReasoningEffort::None), None)
+                .await.unwrap();
+            let _ = client.take_handover(None);
+        }
+        let reqs = srv.await.unwrap();
+        assert_eq!(reqs.len(), 4, "generic strip re-probes every turn");
+        let reprobe = body_of(&reqs[2]);
+        assert!(reprobe.get("reasoning_budget").is_some()
+            && reprobe.get("chat_template_kwargs").is_some(),
+            "unnamed generic strip must never be cached: {reprobe}");
+    }
+
+    #[test]
+    fn capability_strip_cache_expires_and_merges_named_controls() {
+        let client = WarmByokClient::new();
+        let key = capability_strip_key(
+            None, &ProviderKind::NvidiaByok, "https://gw.example/v1/",
+            "nvidia/nemotron-3.5-lightning-30b-a3b", ReasoningEffort::None, "nvapi-a",
+        );
+        let t0 = Instant::now();
+        // Unnamed records are refused at the cache boundary itself,
+        // not merely by caller discipline.
+        client.record_capability_strip(&key, &["reasoning_budget"], false, t0);
+        assert!(client.cached_capability_strip(&key, t0).is_empty());
+        client.record_capability_strip(&key, &["reasoning_budget"], true, t0);
+        client.record_capability_strip(
+            &key, &["chat_template_kwargs", "reasoning_budget"], true, t0);
+        assert_eq!(
+            client.cached_capability_strip(&key, t0 + Duration::from_secs(14 * 60)),
+            ["reasoning_budget", "chat_template_kwargs"],
+            "named controls merge without duplicates inside the TTL"
+        );
+        assert!(
+            client.cached_capability_strip(&key, t0 + Duration::from_secs(15 * 60 + 1)).is_empty(),
+            "~15m TTL: a gateway that gains the control is re-probed"
+        );
+        // Base spelling (trailing slash) is one gateway; effort and
+        // model are not.
+        client.record_capability_strip(&key, &["reasoning_budget"], true, t0);
+        // Canonical spellings of one gateway (trailing slash, host
+        // case, default port) share the entry.
+        for spelling in ["https://gw.example/v1", "https://GW.example:443/v1/"] {
+            let same_base = capability_strip_key(
+                None, &ProviderKind::NvidiaByok, spelling,
+                "nvidia/nemotron-3.5-lightning-30b-a3b", ReasoningEffort::None, "nvapi-a",
+            );
+            assert_eq!(client.cached_capability_strip(&same_base, t0),
+                ["reasoning_budget"], "{spelling}");
+        }
+        for other in [
+            capability_strip_key(None, &ProviderKind::NvidiaByok, "https://gw.example/v1",
+                "nvidia/nemotron-3.5-lightning-30b-a3b", ReasoningEffort::Low, "nvapi-a"),
+            capability_strip_key(None, &ProviderKind::NvidiaByok, "https://other.example/v1",
+                "nvidia/nemotron-3.5-lightning-30b-a3b", ReasoningEffort::None, "nvapi-a"),
+            capability_strip_key(None, &ProviderKind::OpenAiByok, "https://gw.example/v1",
+                "nvidia/nemotron-3.5-lightning-30b-a3b", ReasoningEffort::None, "nvapi-a"),
+            // A rotated key is a different entitlement surface.
+            capability_strip_key(None, &ProviderKind::NvidiaByok, "https://gw.example/v1",
+                "nvidia/nemotron-3.5-lightning-30b-a3b", ReasoningEffort::None, "nvapi-b"),
+        ] {
+            assert!(client.cached_capability_strip(&other, t0).is_empty(), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn retry_delay_accepts_spaced_and_trailing_bare_components() {
+        // Gateways emit "5 s" and "1m30" (trailing bare seconds) in
+        // the wild; rejecting them read as "no wait named" and the
+        // retry hammered the overload it was told to back off from.
+        for (raw, want_ms) in [
+            ("5 s", 5_000),
+            ("5  s", 5_000),
+            ("1m30", 90_000),
+            ("1m 30", 90_000),
+            ("1m30s", 90_000),
+            ("1h30m", 5_400_000),
+            ("500 ms", 500),
+            ("23.4s", 23_400),
+            ("90", 90_000),
+            ("1m30.5", 90_500),
+        ] {
+            assert_eq!(
+                parse_retry_delay_value(&json!(raw)),
+                Some(Duration::from_millis(want_ms)),
+                "{raw:?}"
+            );
+        }
+        // Still rejected whole: junk units, signs, trailing prose.
+        for raw in ["5 x", "1m30x", "-5s", "5 s later", "s", "1m30s junk", "", "inf", "1e30s"] {
+            assert_eq!(parse_retry_delay_value(&json!(raw)), None, "{raw:?}");
+        }
     }
 
     #[test]
@@ -5552,7 +6406,7 @@ mod tests {
         });
         assert_eq!(
             capability_rejection(400, "Extra inputs are not permitted: reasoning_budget", &body),
-            Some(CapabilityFix::StripThinking(vec!["reasoning_budget"]))
+            Some(CapabilityFix::StripThinking { controls: vec!["reasoning_budget"], named: true })
         );
         assert_eq!(
             capability_rejection(422, "image_url is not supported by this model", &body),
@@ -6657,5 +7511,454 @@ mod tests {
             &url("http://127.0.0.1:8080/v1"),
             &url("http://127.0.0.1:8080/v1/")
         ));
+    }
+
+    #[test]
+    fn capability_mention_without_refusal_never_strips_or_caches() {
+        // Wave9 round2 adversarial: "named" was a bare substring, so
+        // a VALUE error, an unrelated clause, or a longer field name
+        // mentioning a control stripped it AND cached the strip for
+        // 15 minutes — silently re-enabling thinking on later turns
+        // for a control the provider never refused.
+        let body = json!({
+            "reasoning_budget": 0,
+            "chat_template_kwargs": { "enable_thinking": false },
+            "messages": [{ "role": "user", "content": "x" }]
+        });
+        for detail in [
+            "reasoning_budget must be a positive integer",
+            "unsupported parameter: temperature; reasoning_budget was accepted",
+            "reasoning_budget_exceeded: prompt too long",
+            "messages[0] is invalid (enable_thinking=false noted)",
+            // Whole-token: a longer field name containing the control
+            // name is a different field, however it is refused.
+            "reasoning_budget_exceeded is unsupported",
+            "xreasoning_budget is unsupported",
+            "reasoning_budgets are not supported",
+            "enable_thinking_extra is unsupported",
+            // Clause proximity: a refusal of another parameter in a
+            // neighbouring clause (comma, sentence, conjunction)
+            // must not strip a control that was accepted.
+            "unsupported parameter: temperature, reasoning_budget was accepted",
+            "temperature is unsupported. reasoning_budget was accepted",
+            "temperature is unsupported and reasoning_budget was accepted",
+            "reasoning_budget was accepted but temperature is unsupported",
+            "temperature unsupported, reasoning_budget was accepted",
+            // A negated refusal is an acceptance.
+            "reasoning_budget is not unsupported",
+            // FastAPI loc alone is a validation error, not a
+            // capability refusal: a value error at that loc, and a
+            // multi-error body refusing temperature while only
+            // value-checking the budget, strip nothing.
+            r#"{"detail":[{"loc":["body","reasoning_budget"],"msg":"input should be greater than 0"}]}"#,
+            r#"{"detail":[{"loc":["body","temperature"],"msg":"unsupported"},{"loc":["body","reasoning_budget"],"msg":"must be positive"}]}"#,
+            // A generic rejection naming a different parameter —
+            // in prose or in a FastAPI loc — is about that
+            // parameter, not an unnamed rejection of the controls.
+            "unknown parameter: foo",
+            "unknown parameter; reasoning_budget was accepted",
+            r#"{"detail":[{"loc":["body","foo"],"msg":"extra inputs are not permitted"}]}"#,
+        ] {
+            assert_eq!(capability_rejection(400, detail, &body), None, "{detail}");
+        }
+        // A real refusal naming the control in the same clause, and
+        // the FastAPI loc shape, still strip exactly that control.
+        for detail in [
+            "reasoning_budget is not supported by this model",
+            "Unknown parameter: 'reasoning_budget'",
+            "[\"body\",\"reasoning_budget\"] Extra inputs are not permitted",
+            "enable_thinking is not a supported parameter",
+            "the reasoning_budget parameter is not supported by this endpoint",
+            r#"{"detail":[{"loc":["body","reasoning_budget"],"msg":"extra inputs are not permitted"}]}"#,
+        ] {
+            let fix = capability_rejection(400, detail, &body);
+            assert!(
+                matches!(fix, Some(CapabilityFix::StripThinking { named: true, .. })),
+                "{detail}: {fix:?}"
+            );
+        }
+        // An unnamed generic rejection still strips all present.
+        assert!(matches!(
+            capability_rejection(400, "extra inputs are not permitted", &body),
+            Some(CapabilityFix::StripThinking { named: false, .. })
+        ));
+        // Image/detail refusals obey the same proximity: a refusal
+        // of something else must not blind the turn or drop the
+        // detail hint the provider accepted.
+        let img = json!({
+            "messages": [{ "role": "user", "content": [
+                { "type": "image_url", "image_url": { "url": "data:,", "detail": "high" } }
+            ]}]
+        });
+        for detail in [
+            "temperature is unsupported; image was accepted",
+            "invalid messages; the detail field was accepted",
+        ] {
+            assert_eq!(capability_rejection(400, detail, &img), None, "{detail}");
+        }
+        assert_eq!(
+            capability_rejection(400, "image_url/detail is unsupported", &img),
+            Some(CapabilityFix::StripDetail)
+        );
+        assert_eq!(
+            capability_rejection(400, "images are not supported by this model", &img),
+            Some(CapabilityFix::StripImages)
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_strip_cache_reprobes_after_key_rotation() {
+        // Entitlement is per key: a strip learned under one key must
+        // not pre-strip the guard for a different key on the same
+        // account+gateway+model+effort (the user may have rotated
+        // the key precisely to fix the rejection).
+        let model = "nvidia/nemotron-3.5-lightning-30b-a3b";
+        let reject = r#"{"detail":[{"loc":["body","reasoning_budget"],"msg":"Extra inputs are not permitted"}]}"#.to_string();
+        let (base, srv) = spawn_status_mock_http(vec![
+            ("400 Bad Request", "", reject),
+            ("200 OK", "", OK_SSE.to_string()),
+            ("200 OK", "", OK_SSE.to_string()),
+        ]).await;
+        let client = WarmByokClient::new();
+        let mut cfg = nvidia_cfg(base);
+        client.send_turn(None, &ProviderKind::NvidiaByok, &cfg,
+            &nvidia_turn(model, ReasoningEffort::None), None).await.unwrap();
+        cfg.nvidia_api_key = "nvapi-rotated-key".into();
+        client.send_turn(None, &ProviderKind::NvidiaByok, &cfg,
+            &nvidia_turn(model, ReasoningEffort::None), None).await.unwrap();
+        let reqs = srv.await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        let reprobe = body_of(&reqs[2]);
+        assert!(reprobe.get("reasoning_budget").is_some(),
+            "rotated key must re-probe the control: {reprobe}");
+    }
+
+    #[test]
+    fn stream_error_retry_delay_survives_without_numeric_code() {
+        // Gemini/Anthropic in-stream errors name the wait and the
+        // status string without a numeric code; flattening those to
+        // a plain string lost the typed floor every retry layer
+        // (handover rest, compaction pause) reads.
+        let evt = json!({ "error": {
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Quota exceeded",
+            "details": [{ "retryDelay": "23.4s" }]
+        }});
+        let err = stream_error(&evt, "").unwrap();
+        assert_eq!(retry_after_of(&err), Some(Duration::from_millis(23_400)), "{err:#}");
+        assert_eq!(http_status_of(&err), Some(429), "{err:#}");
+        assert_eq!(gemini_rest(&err), Some(Duration::from_secs(24)));
+
+        let evt = json!({ "error": {
+            "type": "overloaded_error",
+            "message": "Overloaded",
+            "retry_after": 7
+        }});
+        let err = stream_error(&evt, "").unwrap();
+        assert_eq!(retry_after_of(&err), Some(Duration::from_secs(7)), "{err:#}");
+        assert!(is_retryable_stream_error(&err), "{err:#}");
+    }
+
+    #[test]
+    fn retry_delay_accepts_unit_words_and_string_ms() {
+        for (raw, want_ms) in [
+            ("1min30sec", 90_000),
+            ("2 minutes", 120_000),
+            ("500 milliseconds", 500),
+            ("1hr", 3_600_000),
+            ("30 secs", 30_000),
+        ] {
+            assert_eq!(
+                parse_retry_delay_value(&json!(raw)),
+                Some(Duration::from_millis(want_ms)),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(
+            error_body_retry_after(r#"{"error":{"retry_after_ms":"2500"}}"#),
+            Some(Duration::from_millis(2500))
+        );
+        // Junk still rejected whole.
+        for raw in ["1minx", "5 fortnights", "1m30junk"] {
+            assert_eq!(parse_retry_delay_value(&json!(raw)), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn gateway_prefixed_reasoning_and_vl_spellings_keep_their_controls() {
+        let msgs = || vec![json!({ "role": "user", "content": "Go" })];
+        // A gateway prefix must not turn a reasoning model generic:
+        // temperature + max_tokens is exactly what it rejects, and
+        // effort None must still send its no-think level.
+        for model in ["openai/gpt-5.4-mini", "models/openai/gpt-5.4-mini"] {
+            let body = openai_chat_body(
+                &ProviderKind::OpenAiByok, model, ReasoningEffort::None, "Go", msgs(), true,
+            );
+            assert_eq!(body["reasoning_effort"], "none", "{model}: {body}");
+            assert!(body.get("temperature").is_none(), "{model}: {body}");
+            assert!(body.get("max_tokens").is_none(), "{model}: {body}");
+            assert!(body.get("max_completion_tokens").is_some(), "{model}: {body}");
+        }
+        // o-series behind a prefix floors None at low, like the bare id.
+        let body = openai_chat_body(
+            &ProviderKind::OpenAiByok, "openai/o3-mini", ReasoningEffort::None, "Go", msgs(), true,
+        );
+        assert_eq!(body["reasoning_effort"], "low", "{body}");
+        // VL as a leading token is the same vision model: Super VL
+        // controls and the screenshot gate must agree.
+        for model in ["nvidia/vl-nemotron-120b", "nvidia/nemotron_vl_120b"] {
+            let body = openai_chat_body(
+                &ProviderKind::NvidiaByok, model, ReasoningEffort::None, "Go", msgs(), true,
+            );
+            assert_eq!(body["reasoning_effort"], "none", "{model}: {body}");
+            assert!(body.get("reasoning_budget").is_none(), "{model}: {body}");
+            assert!(model_accepts_images(&ProviderKind::NvidiaByok, model), "{model}");
+        }
+        // "super" inside another word is not the Super VL family.
+        let body = openai_chat_body(
+            &ProviderKind::NvidiaByok, "nvidia/supernova-70b", ReasoningEffort::None, "Go", msgs(), true,
+        );
+        assert!(body.get("chat_template_kwargs").is_some(),
+            "unknown NVIDIA id keeps both guards: {body}");
+    }
+
+    #[test]
+    fn overload_status_and_stream_code_boundaries_are_exact() {
+        assert!(retryable_overload_status(408, None), "request timeout is retryable");
+        assert!(retryable_overload_status(425, None), "too early is retryable");
+        assert!(!retryable_overload_status(400, None));
+        // A code-shaped substring inside a longer number, or a
+        // context-capacity refusal, is not overload: retrying the
+        // identical body cannot clear either.
+        assert!(!is_retryable_stream_error(
+            &anyhow!("{STREAM_ERROR_MARKER}: model build 4290 is invalid")
+        ));
+        assert!(!is_retryable_stream_error(
+            &anyhow!("{STREAM_ERROR_MARKER}: context capacity exceeded for this prompt")
+        ));
+        assert!(is_retryable_stream_error(
+            &anyhow!("{STREAM_ERROR_MARKER}: 503 overloaded")
+        ));
+    }
+
+    #[tokio::test]
+    async fn finish_reason_is_terminal_even_without_done() {
+        // A gateway that omits [DONE] (or a proxy holding the
+        // connection open after the finish chunk) pinned the
+        // completed reply until the wall deadline, then the
+        // deadline path resent the whole turn. finish_reason is
+        // the protocol's terminal marker, like [DONE].
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let r = tokio::time::timeout(
+            Duration::from_secs(2),
+            WarmByokClient::new().send_turn(
+                None,
+                &ProviderKind::NvidiaByok,
+                &nvidia_cfg(base),
+                &nvidia_turn("nvidia/nemotron-3.5-super-vl-120b-a12b", ReasoningEffort::None),
+                None,
+            ),
+        )
+        .await
+        .expect("completed reply waited for EOF after finish_reason")
+        .unwrap();
+        assert_eq!(r.raw_text, "ok");
+
+        // Bare vs prefixed spelling of the same generic Nemotron
+        // id must carry identical thinking controls: the bare id
+        // fell into the foreign-model branch and sent both control
+        // families while the prefixed id sent Lightning's only.
+        let msgs = || vec![json!({ "role": "user", "content": "Go" })];
+        for effort in ReasoningEffort::ALL {
+            let bare = openai_chat_body(
+                &ProviderKind::OpenAiByok, "nemotron-3.5-30b-a3b", effort, "Go", msgs(), true,
+            );
+            let prefixed = openai_chat_body(
+                &ProviderKind::OpenAiByok, "nvidia/nemotron-3.5-30b-a3b", effort, "Go", msgs(), true,
+            );
+            for key in ["reasoning_effort", "reasoning_budget", "chat_template_kwargs"] {
+                assert_eq!(bare.get(key), prefixed.get(key), "{effort:?} {key}: {bare} vs {prefixed}");
+            }
+        }
+        // Provider-echoed error text is scrubbed for credential
+        // SHAPES too, not only the exact key we sent: a gateway
+        // echoing another credential leaked it verbatim.
+        let clean = redact_secret(
+            "upstream said api_key=other-secret-123456 and Bearer bearer-secret-123456",
+            "nvapi-our-own-key-123456",
+        );
+        assert!(!clean.contains("other-secret-123456"), "{clean}");
+        assert!(!clean.contains("bearer-secret-123456"), "{clean}");
+    }
+
+    #[tokio::test]
+    async fn done_is_terminal_even_when_gateway_holds_stream_open() {
+        // [DONE] is the reply's end, not a hint: a proxy that holds
+        // the connection open (or drip-feeds trailing junk) after it
+        // must not pin the completed turn until the wall deadline.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ = sock.read(&mut buf).await;
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let r = tokio::time::timeout(
+            Duration::from_secs(2),
+            WarmByokClient::new().send_turn(
+                None,
+                &ProviderKind::NvidiaByok,
+                &nvidia_cfg(base),
+                &nvidia_turn("nvidia/nemotron-3.5-super-vl-120b-a12b", ReasoningEffort::None),
+                None,
+            ),
+        )
+        .await
+        .expect("completed reply waited for EOF after [DONE]")
+        .unwrap();
+        assert_eq!(r.raw_text, "ok");
+    }
+
+    #[test]
+    fn one_answer_channel_wins_content_and_tool_mirrors_never_double() {
+        // Gateways mirror the same answer into delta.content AND
+        // tool_calls[].function.arguments; concatenating both doubled
+        // the reply (and every action in it). The first answer
+        // channel wins, matching non-stream extraction precedence.
+        let mut state = SseState::new("");
+        let mut emitted = false;
+        for line in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\",\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"done\\\":\\\"ok\\\"}\"}}]}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"\\\"ok\\\"}\",\"tool_calls\":[{\"function\":{\"arguments\":\"extra\"}}]},\"finish_reason\":\"stop\"}]}",
+            "data: [DONE]",
+        ] {
+            state.handle_line(line, SseVendor::OpenAi, &mut emitted, None).unwrap();
+        }
+        let (text, _, _) = state.finish(SseVendor::OpenAi, &mut emitted, None).unwrap();
+        assert_eq!(text, "{\"done\":\"ok\"}");
+
+        // Tool-first: fragments keep flowing, a later content mirror
+        // of the same answer is not appended.
+        let mut state = SseState::new("");
+        let mut emitted = false;
+        for line in [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\"{\\\"done\\\":\"}}]}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"done\\\":\\\"ok\\\"}\",\"tool_calls\":[{\"function\":{\"arguments\":\"\\\"ok\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+            "data: [DONE]",
+        ] {
+            state.handle_line(line, SseVendor::OpenAi, &mut emitted, None).unwrap();
+        }
+        let (text, _, _) = state.finish(SseVendor::OpenAi, &mut emitted, None).unwrap();
+        assert_eq!(text, "{\"done\":\"ok\"}");
+
+        // Gemini text + functionCall in one candidate is one answer.
+        let mut state = SseState::new("");
+        let mut emitted = false;
+        state.handle_line(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"done\\\":\\\"ok\\\"}\"},{\"functionCall\":{\"args\":{\"done\":\"ok\"}}}]},\"finishReason\":\"STOP\"}]}",
+            SseVendor::Gemini, &mut emitted, None,
+        ).unwrap();
+        let (text, _, _) = state.finish(SseVendor::Gemini, &mut emitted, None).unwrap();
+        assert_eq!(text, "{\"done\":\"ok\"}");
+    }
+
+    #[tokio::test]
+    async fn context_length_rejection_drops_poisoned_history_and_retries_once() {
+        // History is capped, but history + a large screen prompt can
+        // still exceed a small-context NIM model. The stored history
+        // then poisons every later turn identically: the rejection
+        // must drop it and resend once, not fail the task forever.
+        let context_err = r#"{"error":{"message":"This model maximum context length is 8192 tokens; the prompt exceeds the context window.","code":"context_length_exceeded"}}"#.to_string();
+        let (base, srv) = spawn_status_mock_http(vec![
+            ("200 OK", "", OK_SSE.to_string()),
+            ("400 Bad Request", "", context_err),
+            ("200 OK", "", OK_SSE.to_string()),
+        ]).await;
+        let client = WarmByokClient::new();
+        let cfg = nvidia_cfg(base);
+        let mut first = nvidia_turn("nvidia/nemotron-3.5-super-vl-120b-a12b", ReasoningEffort::None);
+        first.prompt = "USER GOAL: first unique goal\n\nCURRENT SCREEN UIA DOM:\n[item] Chat".into();
+        client.send_turn(None, &ProviderKind::NvidiaByok, &cfg, &first, None).await.unwrap();
+        let mut second = nvidia_turn("nvidia/nemotron-3.5-super-vl-120b-a12b", ReasoningEffort::None);
+        second.new_session = false;
+        second.prompt = "USER GOAL: second goal\n\nCURRENT SCREEN UIA DOM:\n[item] Chat".into();
+        let r = client.send_turn(None, &ProviderKind::NvidiaByok, &cfg, &second, None).await.unwrap();
+        assert_eq!(r.raw_text, "{\"done\":\"ok\"}");
+        let reqs = srv.await.unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[1].contains("first unique goal"), "history rides turn 2: {}", reqs[1]);
+        assert!(!reqs[2].contains("first unique goal"), "retry must drop history: {}", reqs[2]);
+        let note = client.take_handover(None).unwrap_or_default();
+        assert!(note.to_ascii_lowercase().contains("context"), "handover must name the drop: {note}");
+    }
+
+    #[tokio::test]
+    async fn endpoint_or_key_change_never_inherits_session_history() {
+        // Same account+kind+model+system, new gateway (or new key at
+        // the same gateway): the stored conversation was spoken to
+        // the old endpoint/credential and must not be replayed to
+        // the new one.
+        let (base_a, srv_a) = spawn_mock_http(vec![
+            ("text/event-stream", OK_SSE.to_string()),
+        ]).await;
+        let (base_b, srv_b) = spawn_mock_http(vec![
+            ("text/event-stream", OK_SSE.to_string()),
+            ("text/event-stream", OK_SSE.to_string()),
+        ]).await;
+        let client = WarmByokClient::new();
+        let mut first = nvidia_turn("nvidia/nemotron-3.5-super-vl-120b-a12b", ReasoningEffort::None);
+        first.prompt = "USER GOAL: private first goal\n\nCURRENT SCREEN UIA DOM:\n[item] Chat".into();
+        client.send_turn(None, &ProviderKind::NvidiaByok, &nvidia_cfg(base_a), &first, None)
+            .await.unwrap();
+        srv_a.await.unwrap();
+        let mut second = nvidia_turn("nvidia/nemotron-3.5-super-vl-120b-a12b", ReasoningEffort::None);
+        second.new_session = false;
+        client.send_turn(None, &ProviderKind::NvidiaByok, &nvidia_cfg(base_b.clone()), &second, None)
+            .await.unwrap();
+        // Key rotation at the same gateway is a new credential too.
+        let mut rotated = nvidia_cfg(base_b);
+        rotated.nvidia_api_key = "nvapi-rotated".into();
+        client.send_turn(None, &ProviderKind::NvidiaByok, &rotated, &second, None)
+            .await.unwrap();
+        let reqs_b = srv_b.await.unwrap();
+        for req in &reqs_b {
+            assert!(!req.contains("private first goal"), "history leaked across endpoint/key: {req}");
+            let messages = body_of(req)["messages"].as_array().unwrap().clone();
+            assert_eq!(messages.len(), 2, "system + user only: {messages:?}");
+        }
+        let note = client.take_handover(None).unwrap_or_default();
+        assert!(!note.is_empty(), "history drop must be named, not silent");
+    }
+
+    #[test]
+    fn redact_secret_covers_json_escaped_echo() {
+        // A gateway echoing the key inside a JSON string escapes it;
+        // the raw/percent spellings alone left that echo readable.
+        let key = "sk-test\"slash/key-123456";
+        let echoed = format!(r#"{{"error":"bad key sk-test\"slash\/key-123456 end"}}"#);
+        let clean = redact_secret(&echoed, key);
+        assert!(!clean.contains("slash"), "{clean}");
+        assert!(clean.contains("[REDACTED]"), "{clean}");
     }
 }
