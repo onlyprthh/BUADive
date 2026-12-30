@@ -2,7 +2,8 @@ use anyhow::{anyhow, Result};
 use buadive_core::{AppCommand, AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     apply_set_of_mark, candidates_to_number_annotations, capture_cv_region, capture_screenshot,
-    capture_screenshot_with_som, capture_snippet, capture_snippet_sized, clear_screen_annotations,
+    capture_screenshot_bound, capture_screenshot_with_som_bound, capture_snippet_bound,
+    capture_snippet_sized_bound, clear_screen_annotations,
     clipboard_read,
     clipboard_write_files, clipboard_write_image_file, clipboard_write_text,
     emergency_release_all_inputs, ensure_foreground_pointer_allowed, focus_window_by_hwnd,
@@ -14,7 +15,7 @@ use buadive_cursor::{
     EaseCurve, MouseButton, ScreenResolution, ScreenshotScope, WindowAction,
 };
 use buadive_cursor::input::{mouse_drag_drop_tracked, mouse_multi_drag_drop_tracked, draw_paced};
-use buadive_providers::ChatImage;
+use buadive_providers::{is_consequential_label, ChatImage};
 use buadive_uia::{BrowserTab, UiNode, UiSnapshot, UiaChangeSignal, UiaEngine, WindowInfo};
 use serde_json::Value;
 use std::sync::Arc;
@@ -26,9 +27,49 @@ mod repeat_game;
 #[cfg(target_os = "linux")]
 pub(crate) use repeat_game::{game_window as cookie_window, repeat_game_requested, repeat_game_target};
 
+/// Transition fence for one in-flight step. A full cancel was never
+/// the only barge-in: a spoken correction ("nahi, dusra wala") or a
+/// Hold opening ("ruko") arrives while a step is between input
+/// stages, and the old checkpoints only tested `is_cancelled`, so
+/// the step kept going — typing the corrected-away text, pressing
+/// Enter, or holding Shift+mouse through the rest of a drag after
+/// the one-shot emergency release had already fired. The fence
+/// snapshots intent generation and pause state at step entry and
+/// trips on a *change*: intent bump (harness correction/route) or
+/// pause rising (voice Hold, set on the capture thread at speak
+/// time, so even synchronous drag/hold stages see it). A pause that
+/// predates the step never trips it, so later steps of the run are
+/// not aborted by a stale hold.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StepFence {
+    intent_generation: u64,
+    paused_at_entry: bool,
+}
+
+impl StepFence {
+    pub(crate) fn capture(hub: Option<&SteeringHub>) -> Self {
+        Self {
+            intent_generation: hub.map_or(0, |h| h.intent_generation()),
+            paused_at_entry: hub.is_some_and(|h| h.is_paused()),
+        }
+    }
+
+    pub(crate) fn trip_reason(&self, hub: Option<&SteeringHub>) -> Option<&'static str> {
+        let hub = hub?;
+        if hub.is_cancelled() {
+            Some("Cancelled by user")
+        } else if hub.intent_generation() != self.intent_generation {
+            Some("Interrupted by user correction — step stopped before its next input stage")
+        } else if !self.paused_at_entry && hub.is_paused() {
+            Some("Held by user mid-step — step stopped before its next input stage")
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutedImageMeta {
-    #[cfg(target_os = "linux")]
     pub(crate) progress_frame: Option<buadive_cursor::LumaFrame>,
     pub width: u32,
     pub height: u32,
@@ -53,7 +94,6 @@ pub struct ExecutedAction {
     pub observed_effect: bool,
     pub cv_checked: bool,
     /// Multi-frame visual transition on one window, distinct from a moving animation.
-    #[cfg(target_os = "linux")]
     pub(crate) settled_visual_change: bool,
     pub uia_full_snapshots: usize,
     pub image_meta: Option<ExecutedImageMeta>,
@@ -61,6 +101,10 @@ pub struct ExecutedAction {
     pub scroll_panel_rect: Option<buadive_uia::Rect>,
     pub scroll_point: Option<(i32, i32)>,
     pub new_snapshot: Option<UiSnapshot>,
+    /// `new_snapshot` is the pre-action snapshot reused for a sparse GPU
+    /// window, not a fresh observation: it must not clear the navigation
+    /// barrier or prove postconditions.
+    pub(crate) snapshot_reused: bool,
     pub attached_image: Option<ChatImage>,
     pub aborted_by_user: bool,
 }
@@ -220,7 +264,59 @@ pub(crate) fn action_caption(tool: &str, args: &Value) -> String {
         "clipboard_write" | "clipboard_copy_files" if args["paste"] == true => return "Pasting".into(),
         _ => return action_label(tool).into(),
     };
-    if target.is_empty() { action_label(tool).into() } else { format!("{verb} {}", short_label(target, 30)) }
+    if target.is_empty() {
+        action_label(tool).into()
+    } else {
+        // Targets are free text (control names, tab titles, app
+        // targets): redact before truncating so a secret cut by the
+        // cap cannot leak its prefix into the notch/consent caption.
+        let clean = buadive_core::redact_secrets(target);
+        buadive_core::redact_secrets(&format!("{verb} {}", short_label(&clean, 30)))
+    }
+}
+
+/// Partial-capture honesty for model-bound screenshot/snippet output:
+/// annotate outlines dropped by the cap and snippet leg failures
+/// (save/clipboard) must reach the model — a missing outline is not
+/// evidence a control is absent, and a failed save leg is not a save.
+/// Empty when the capture was complete.
+pub(crate) fn capture_honesty_note(annotate_rects_omitted: usize, warnings: &[String]) -> String {
+    let mut parts = Vec::new();
+    if annotate_rects_omitted > 0 {
+        parts.push(format!(
+            "NOTE: {annotate_rects_omitted} annotate outline(s) were omitted by the outline cap; controls without an outline may still exist — do not treat a missing outline as absence."
+        ));
+    }
+    for warning in warnings {
+        parts.push(format!("WARNING: {}", buadive_core::redact_secrets(warning)));
+    }
+    parts.join(" ")
+}
+
+/// Summaries reach the cursor caption, live status, task record and
+/// traces, so they carry counts/hosts only — never the typed payload
+/// or a URL's userinfo/query (the caption already redacts; the
+/// summary must not re-leak what the caption hid).
+fn type_text_summary(text: &str) -> String {
+    format!("Typing {} chars", text.chars().count())
+}
+
+fn open_url_summary(url: &str, incognito: bool) -> String {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("www.");
+    if incognito {
+        format!("Opening {} (incognito)", short_label(host, 20))
+    } else {
+        format!("Opening {}", short_label(host, 26))
+    }
 }
 
 /// Hands a command for BUA Dive itself to the app and says what happens next.
@@ -290,9 +386,13 @@ impl ToolExecutor {
         #[cfg(not(target_os = "linux"))]
         let frame_follows_keys = false;
         let independent = cfg.pointer_independent_mode;
+        let fence = StepFence::capture(cancel_hub.as_ref());
+        let step_aborted = || fence.trip_reason(cancel_hub.as_ref()).is_some();
         let check_cancel = || -> Result<()> {
-            anyhow::ensure!(!cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()), "Cancelled by user");
-            Ok(())
+            match fence.trip_reason(cancel_hub.as_ref()) {
+                Some(reason) => Err(anyhow!(reason)),
+                None => Ok(()),
+            }
         };
         let check_pointer_fallback = || -> Result<()> {
             ensure_foreground_pointer_allowed(cfg.pointer_independent_mode, tool)?;
@@ -323,10 +423,10 @@ impl ToolExecutor {
         let mut aborted_by_user = false;
         let mut cv_checked = false;
         let mut cv_saw_change = false;
-        #[cfg(target_os = "linux")]
         let mut settled_visual_change = false;
         let mut uia_full_snapshots = 0usize;
         let mut dom_watch_hit = false;
+        let mut snapshot_reused = false;
         let mut scroll_panel_rect: Option<buadive_uia::Rect> = None;
         let mut scroll_point: Option<(i32, i32)> = None;
         let summary: String;
@@ -437,17 +537,13 @@ impl ToolExecutor {
                 if let Some((win, tab)) = reused_tab {
                     summary = format!("Switched to {}", short_label(&tab.title, 22));
                     output = format!(
-                        "Switched to already-open tab \"{}\" in {} (avoided duplicate tab for {})",
-                        tab.title, win.process_name, url
+                        "Switched to already-open tab \"{}\" in {} (avoided duplicate tab)",
+                        tab.title, win.process_name
                     );
                     need_dom_refresh = true;
                     settle_ms = 65;
                 } else {
-                    summary = if incognito {
-                        format!("Opening {} (incognito)", short_label(url, 20))
-                    } else {
-                        format!("Opening {}", short_label(url, 26))
-                    };
+                    summary = open_url_summary(url, incognito);
                     output = if incognito {
                         AppCatalog::open_url_incognito(url)?
                     } else {
@@ -458,7 +554,7 @@ impl ToolExecutor {
                         let wait_ms = if incognito { 2200 } else { 1200 };
                         let deadline = Instant::now() + Duration::from_millis(wait_ms);
                         loop {
-                            if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                            if step_aborted() {
                                 break;
                             }
                             // Check first, then sleep: no fixed delay when the
@@ -553,7 +649,7 @@ impl ToolExecutor {
                         if observe_after {
                             let deadline = Instant::now() + Duration::from_millis(1600);
                             loop {
-                                if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                                if step_aborted() {
                                     break;
                                 }
                                 if let Ok(wins) = self.uia.list_windows().await {
@@ -646,7 +742,7 @@ impl ToolExecutor {
                         let wait_budget_ms = if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
                         let deadline = Instant::now() + Duration::from_millis(wait_budget_ms);
                         loop {
-                            if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                            if step_aborted() {
                                 break;
                             }
                             if let Ok(wins) = self.uia.list_windows().await {
@@ -735,7 +831,7 @@ impl ToolExecutor {
 
             "read_file" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(1500) as usize;
+                let max_chars = capped_arg(args, "max_chars", 1500, 20_000);
                 summary = format!("Reading {}", short_label(path, 22));
                 output = AppCatalog::read_file_preview(path, max_chars)?;
             }
@@ -884,7 +980,7 @@ impl ToolExecutor {
                     if is_generic_browser && action_str.eq_ignore_ascii_case("focus") {
                         let deadline = Instant::now() + Duration::from_millis(200);
                         while foreground_window_rect().map(|w| w.0) != Some(target.hwnd) {
-                            if Instant::now() >= deadline || cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                            if Instant::now() >= deadline || step_aborted() {
                                 return Err(anyhow!("Browser focus was not confirmed"));
                             }
                             tokio::time::sleep(Duration::from_millis(12)).await;
@@ -907,6 +1003,11 @@ impl ToolExecutor {
                     .filter(|s| !s.is_empty());
                 let double = args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
                 let right = args.get("right").and_then(|v| v.as_bool()).unwrap_or(false);
+                // Image-pixel and visually grounded points were never
+                // judged by consent (it cannot map them to a control):
+                // remember that so a consequential control under the
+                // point is refused below instead of clicked unasked.
+                let mut unjudged_point = false;
                 let mut explicit_xy = match (
                     args.get("x").and_then(|v| v.as_i64()),
                     args.get("y").and_then(|v| v.as_i64()),
@@ -917,6 +1018,7 @@ impl ToolExecutor {
                         args.get("iy").and_then(|v| v.as_f64()),
                     ) {
                         (Some(ix), Some(iy)) => {
+                            unjudged_point = true;
                             let shot = *self.last_shot.lock();
                             shot.map(|tr| tr.to_screen_point(ix, iy))
                         }
@@ -932,11 +1034,24 @@ impl ToolExecutor {
                 } else {
                     None
                 };
+                if let Some((badge_hwnd, _)) = &number_hit {
+                    // Badges belong to the window they were shown on: a
+                    // badge from another window must not resolve against
+                    // this window's element ids or geometry.
+                    anyhow::ensure!(
+                        badge_window_matches(*badge_hwnd, window),
+                        "Numbered badge belongs to a different window. Refresh controls before clicking."
+                    );
+                }
                 if matched_node.is_none() {
                     if let Some((_, ref cand)) = number_hit {
                         matched_node = last_snap.and_then(|s| s.find_node(Some(&cand.element_id), None));
                     }
                 }
+                // An identity target with geometry wins over any point
+                // in the same step: the point never lands, and consent
+                // judged the identity control by its label.
+                let identity_wins = matched_node.is_some_and(|n| !n.rect.is_empty());
                 explicit_xy = explicit_xy.or_else(|| number_hit.as_ref().map(|(_, c)| c.center()));
                 // Dive-Vision 2-Stage Foveated Local Hands: when `visual` is requested (or a `name`
                 // isn't in UIA) and local `Dive-Vision-0.8B` has vision ready, ground via 480p
@@ -951,6 +1066,7 @@ impl ToolExecutor {
                             .map(|s| (s.window.rect.left, s.window.rect.top, s.window.rect.right, s.window.rect.bottom))
                             .filter(|r| r.2 > r.0 && r.3 > r.1);
                         if let Some((pt, _ms, _zoomed)) = ground_visual_foveated(vis_desc, win_rect).await {
+                            unjudged_point = true;
                             explicit_xy = Some(pt);
                             if let Some(snap) = last_snap {
                                 matched_node = snap
@@ -997,6 +1113,25 @@ impl ToolExecutor {
                         }
                     }
                 }
+                if unjudged_point {
+                    let under = matched_node.or_else(|| {
+                        let (x, y) = explicit_xy?;
+                        last_snap.and_then(|snap| {
+                            snap.nodes
+                                .iter()
+                                .filter(|n| n.is_interactive() && n.rect.contains_point(x, y))
+                                .min_by_key(|n| n.rect.area())
+                        })
+                    });
+                    if let Some(node) = under {
+                        if unjudged_point_refused(name, &node.name, identity_wins) {
+                            return Err(anyhow!(
+                                "Refusing to click '{}' from image/visual coordinates: consent cannot judge that point. Click it by exact id or name so approval can ask first.",
+                                node.name
+                            ));
+                        }
+                    }
+                }
                 let target_label = matched_node
                     .map(|n| if !n.name.is_empty() { n.name.clone() } else { n.id.clone() })
                     .or_else(|| name.map(|s| s.to_string()))
@@ -1009,27 +1144,80 @@ impl ToolExecutor {
                     });
                 summary = format!("Clicking \"{}\"", short_label(&target_label, 20));
 
-                let coords = matched_node
-                    .filter(|n| !n.rect.is_empty())
-                    .map(|n| n.center()).or(explicit_xy);
+                // A click resolving to a window/tab Close X is rewritten
+                // or rejected, never clicked (duplicate Close ambiguity).
+                let is_browser = last_snap.is_some_and(|s| {
+                    buadive_uia::is_browser_process(&s.window.process_name)
+                });
+                let close_guard = matched_node.and_then(|n| {
+                    close_click_guard(
+                        &n.name,
+                        n.rect,
+                        last_snap.map(|s| s.window.rect),
+                        is_browser,
+                        n.layer.is_some() || n.dialog_title.is_some(),
+                        close_x_is_active_tab(last_snap, &n.name, n.rect),
+                    )
+                });
+                let identity_click =
+                    id.is_some() || name.is_some() || args.get("number").is_some();
+
+                // Glide first (visible mode waits for arrival), then
+                // verify live right before acting so the check is not
+                // stale by the time the click fires.
+                let coords = if close_guard.is_some() {
+                    None
+                } else {
+                    matched_node
+                        .filter(|n| !n.rect.is_empty())
+                        .map(|n| n.center())
+                        .or(explicit_xy)
+                };
                 if let Some((cx, cy)) = coords {
-                    if cfg.animate_cursor {
-                        if let Some(animator) = cursor {
-                            let glide_ms = if observe_after {
-                                cfg.cursor_glide_ms
-                            } else {
-                                cfg.cursor_glide_ms.min(55)
-                            };
-                            let ok = animator.glide_to(cx, cy, glide_ms, &summary, true);
-                            if !ok {
-                                aborted_by_user = true;
-                            }
-                        }
+                    let glide_ms = cfg.cursor_glide_ms;
+                    if !glide_and_await(
+                        cursor,
+                        cx,
+                        cy,
+                        glide_ms,
+                        &summary,
+                        independent,
+                        &cancel_hub,
+                    )
+                    .await?
+                    {
+                        aborted_by_user = true;
                     }
                 }
 
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
+                } else if let Some(guard) = close_guard {
+                    check_cancel()?;
+                    match guard {
+                        CloseRewrite::CloseTab => {
+                            // No observed window: ctrl+w would close a
+                            // tab in whatever is foreground.
+                            anyhow::ensure!(window != 0, "No window for close-tab hotkey");
+                            let _ = focus_window_by_hwnd(window);
+                            ensure_foreground_window(window, "close-tab hotkey")?;
+                            check_cancel()?;
+                            send_hotkey(CLOSE_TAB)?;
+                            output =
+                                "Closed the current tab via hotkey (never click a tab/window Close X)."
+                                    .into();
+                        }
+                        CloseRewrite::CloseWindow => {
+                            anyhow::ensure!(window != 0, "No window to close");
+                            manage_window_hwnd(window, WindowAction::Close)?;
+                            output =
+                                "Closed the window (rewritten from its Close X; never click duplicate Close elements)."
+                                    .into();
+                        }
+                        CloseRewrite::Reject(message) => {
+                            return Err(anyhow!(message));
+                        }
+                    }
                 } else if let Some(node) = matched_node {
                     if node.is_protected {
                         return Err(anyhow!(
@@ -1037,138 +1225,135 @@ impl ToolExecutor {
                             node.name
                         ));
                     }
-                    // DIVE3 §3.1: Re-verify live UIA properties right before clicking so
-                    // moving/reordering lists or morphed destructive labels abort safely.
-                    let mut live_center = node.center();
-                    let verification = self.uia.verify_target(&node.id, &node.role, &node.name, node.rect).await;
-                    if independent && matches!(&verification, Err(_) | Ok(buadive_uia::TargetVerification::NotCached)) {
-                        return Err(anyhow!("Stale accessibility target. Refresh controls before clicking."));
+                    // DIVE3 §3.1: re-verify live UIA properties right
+                    // before clicking so moving/reordering lists or
+                    // morphed destructive labels abort safely. An
+                    // unverifiable id/name/number target fails closed:
+                    // acting on snapshot geometry (or invoking a stale
+                    // cache id) can hit a different control entirely.
+                    let verified = verified_target(&self.uia, node, last_snap).await?;
+                    if verified.is_none() && identity_click {
+                        return Err(anyhow!(
+                            "Stale accessibility target. Refresh controls before clicking."
+                        ));
                     }
-                    if let Ok(ver) = verification {
-                        match ver {
-                            buadive_uia::TargetVerification::Matched { center } => {
-                                live_center = center;
-                            }
-                            buadive_uia::TargetVerification::StaleTarget { reason } => {
-                                // Chromium/Dia popup menus (e.g. YouTube "Switch account") often
-                                // rebuild transient UIA element handles on minor ticks while the
-                                // exact control is still visible in the same window. Attempt one
-                                // fast live exact-(role,name) re-resolution before failing!
-                                let mut rescued = None;
-                                if !independent && !node.name.trim().is_empty() {
-                                    if let Ok(fresh) = self.uia.snapshot_foreground(80).await {
-                                        let same_win = last_snap.map_or(true, |s| {
-                                            s.window.hwnd == fresh.window.hwnd
-                                                || s.window.process_name.eq_ignore_ascii_case(&fresh.window.process_name)
-                                        });
-                                        if same_win {
-                                            let matches: Vec<&buadive_uia::UiNode> = fresh
-                                                .nodes
-                                                .iter()
-                                                .filter(|n| {
-                                                    n.is_enabled
-                                                        && n.role == node.role
-                                                        && n.name.eq_ignore_ascii_case(&node.name)
-                                                        && !n.is_protected
-                                                        && !n.rect.is_empty()
-                                                })
-                                                .collect();
-                                            if matches.len() == 1 {
-                                                rescued = Some(matches[0].center());
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(center) = rescued {
-                                    live_center = center;
-                                } else {
-                                    return Err(anyhow!(
-                                        "stale_target: {reason}; refresh controls before clicking"
-                                    ));
-                                }
-                            }
-                            buadive_uia::TargetVerification::ProtectedField { name } => {
-                                return Err(anyhow!(
-                                    "Blocked: '{}' is a protected password field",
-                                    name
-                                ));
-                            }
-                            buadive_uia::TargetVerification::NotCached => {}
-                        }
-                    }
-                    // Chromium/Dia web apps (WhatsApp Web, Slack, Discord, Gmail) expose stub
-                    // LegacyIAccessible.DoDefaultAction on `item`/`group`/`text`/`custom` rows
-                    // that report S_OK without firing React onClick — use hardware mouse_click!
-                    #[cfg(target_os = "linux")]
-                    check_cancel()?;
-                    let is_explorer_file_item = last_snap.is_some_and(|s| {
-                        s.window.process_name.eq_ignore_ascii_case("explorer.exe")
-                            && matches!(node.role.as_str(), "item" | "edit" | "group")
-                    });
-                    let prefer_hw_click = double
-                        || right
-                        || (!independent && is_explorer_file_item)
-                        || !independent && last_snap.is_some_and(|s| {
-                            is_chromium_or_browser(&s.window.process_name)
-                                && !matches!(
-                                    node.role.as_str(),
-                                    "btn" | "link" | "tab" | "menu" | "chk" | "rad"
-                                )
+                    if let Some((effective_id, live_center)) = verified {
+                        #[cfg(target_os = "linux")]
+                        check_cancel()?;
+                        let is_explorer_file_item = last_snap.is_some_and(|s| {
+                            s.window.process_name.eq_ignore_ascii_case("explorer.exe")
+                                && matches!(node.role.as_str(), "item" | "edit" | "group")
                         });
-                    if !prefer_hw_click {
-                        // Prefer instant UIA pattern first, fall back cleanly to a real hardware click.
-                        // CRITICAL: On Chromium/Electron React apps (T3 Code, VS Code, Dia, Chrome, Discord),
-                        // `LegacyIAccessible.DoDefaultAction` often returns S_OK without firing React's
-                        // pointer `onClick` (e.g. "Show full message") — always use verified `mouse_click`
-                        // whenever invoke only fell back to `LegacyIAccessible`!
                         let is_chromium = last_snap
                             .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
-                        let activation = if independent && node.role == "edit" {
-                            self.uia.focus(&node.id).await
-                        } else if independent && node.actions.contains(&buadive_uia::UiAction::Select)
-                            && !node.actions.contains(&buadive_uia::UiAction::Invoke)
-                        {
-                            self.uia.select(&node.id).await
-                        } else {
-                            self.uia.invoke(&node.id).await
-                        };
-                        match activation {
-                            Ok(res)
-                                if res.used_pattern
-                                    && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
+                        let prefer_hw_click = prefer_hardware_click(
+                            independent,
+                            double,
+                            right,
+                            &node.role,
+                            is_chromium,
+                            is_explorer_file_item,
+                            true,
+                        );
+                        if !prefer_hw_click {
+                            // UIA pattern first (pointer-independent mode,
+                            // containers/text), hardware/touch fallback.
+                            // Chromium LegacyIAccessible stub success does
+                            // not count: it reports S_OK without firing
+                            // React onClick.
+                            let activation = if independent && node.role == "edit" {
+                                self.uia.focus(&effective_id).await
+                            } else if independent
+                                && node.actions.contains(&buadive_uia::UiAction::Select)
+                                && !node.actions.contains(&buadive_uia::UiAction::Invoke)
                             {
-                                output = format!("{} (\"{}\")", res.message, node.name);
+                                self.uia.select(&effective_id).await
+                            } else {
+                                self.uia.invoke(&effective_id).await
+                            };
+                            match activation {
+                                Ok(res)
+                                    if res.used_pattern
+                                        && !(is_chromium
+                                            && res.message.contains("LegacyIAccessible")) =>
+                                {
+                                    output = format!("{} (\"{}\")", res.message, node.name);
+                                }
+                                Ok(res)
+                                    if res.outcome == buadive_uia::InvokeOutcome::Unknown =>
+                                {
+                                    // May have fired: never a second activation.
+                                    output = format!(
+                                        "{} (\"{}\") Verify the result; do not click again.",
+                                        res.message, node.name
+                                    );
+                                }
+                                _ => {
+                                    let (cx, cy) = live_center;
+                                    check_cancel()?;
+                                    if !glide_to_live(cursor, coords, live_center, cfg.cursor_glide_ms, &summary, independent, &cancel_hub).await? {
+                                        aborted_by_user = true;
+                                        output = "Aborted by user override.".into();
+                                    } else {
+                                        let touched = click_fallback_dispatch(
+                                            independent,
+                                            window,
+                                            cx,
+                                            cy,
+                                            false,
+                                            false,
+                                            "click fallback",
+                                        )?;
+                                        output = if touched {
+                                            format!("UIA activation failed; sent independent touch to \"{}\" at ({cx},{cy}). Verify the result visually.", node.name)
+                                        } else {
+                                            format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy)
+                                        };
+                                    }
+                                }
                             }
-                            Ok(res) if res.outcome == buadive_uia::InvokeOutcome::Unknown => {
-                                // Invoke may have fired (timeout): never fall back to a
-                                // second activation; observation verifies the result.
-                                output = format!(
-                                    "{} (\"{}\") Verify the result; do not click again.",
-                                    res.message, node.name
-                                );
-                            }
-                            _ => {
-                                // UIA invoke/select/focus failed: in pointer-independent
-                                // mode try a window_tap touch contact before erroring.
-                                let (cx, cy) = live_center;
-                                check_cancel()?;
-                                let touched = click_fallback_dispatch(
-                                    independent, window, cx, cy, false, false, "click fallback",
+                        } else {
+                            let (cx, cy) = live_center;
+                            check_cancel()?;
+                            if !glide_to_live(cursor, coords, live_center, cfg.cursor_glide_ms, &summary, independent, &cancel_hub).await? {
+                                aborted_by_user = true;
+                                output = "Aborted by user override.".into();
+                            } else {
+                                click_fallback_dispatch(
+                                    independent,
+                                    window,
+                                    cx,
+                                    cy,
+                                    right,
+                                    double,
+                                    "pointer click",
                                 )?;
-                                output = if touched {
-                                    format!("UIA activation failed; sent independent touch to \"{}\" at ({cx},{cy}). Verify the result visually.", node.name)
-                                } else {
-                                    format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy)
-                                };
+                                output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
                             }
                         }
-                    } else {
-                        let (cx, cy) = live_center;
+                    } else if let Some((cx, cy)) = explicit_xy {
+                        // Unverified incidental node (coordinate/visual
+                        // click): act on the explicit point only, never
+                        // invoke the unverified element.
                         check_cancel()?;
-                        click_fallback_dispatch(
-                            independent, window, cx, cy, right, double, "pointer click",
+                        let touched = click_fallback_dispatch(
+                            independent,
+                            window,
+                            cx,
+                            cy,
+                            right,
+                            double,
+                            "coordinate click",
                         )?;
-                        output = format!("Sent click to \"{}\" at ({},{})", node.name, cx, cy);
+                        output = if touched {
+                            format!("Sent independent touch at ({cx},{cy}). Verify the result visually.")
+                        } else {
+                            format!("Sent click to ({},{})", cx, cy)
+                        };
+                    } else {
+                        return Err(anyhow!(
+                            "Stale accessibility target. Refresh controls before clicking."
+                        ));
                     }
                 } else if let Some((cx, cy)) = explicit_xy {
                     // Pointer-independent coordinate click: a touch contact on
@@ -1237,14 +1422,14 @@ impl ToolExecutor {
 
             "type_text" => {
                 let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                ensure_text_within_cap("type_text", text)?;
                 let id = args.get("id").and_then(|v| v.as_str());
                 let name = args.get("name").and_then(|v| v.as_str());
                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                 let press_enter = args.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false);
 
-                summary = format!("Typing \"{}\"", short_label(text, 18));
+                summary = type_text_summary(text);
                 let matched_node = last_snap.and_then(|s| s.find_node(id, name));
-
 
                 if let Some(node) = matched_node.filter(|n| n.role == "edit" && n.name.to_lowercase().contains("comment")) {
                     if !matches!(self.uia.verify_target(&node.id,&node.role,&node.name,node.rect).await,
@@ -1260,7 +1445,15 @@ impl ToolExecutor {
                             node.name
                         ));
                     }
-                    let (cx, cy) = node.center();
+                    // Act on the live-verified (possibly rescued) id and
+                    // centre; an unverifiable typing target fails closed
+                    // instead of clicking/typing at snapshot geometry.
+                    let (effective_id, (cx, cy)) =
+                        verified_target(&self.uia, node, last_snap)
+                            .await?
+                            .ok_or_else(|| {
+                                anyhow!("Stale typing target. Refresh controls before typing.")
+                            })?;
                     if !aborted_by_user {
                         // NEVER use UIA `ValuePattern::SetValue` on Chromium/Electron/browser editors
                         // (WhatsApp Web Lexical, Slack, Discord, Docs, Gmail) — Chromium returns S_OK
@@ -1268,25 +1461,64 @@ impl ToolExecutor {
                         let is_browser_editor = last_snap
                             .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                         if clear && node.role == "edit" && !press_enter && !is_browser_editor {
-                            value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
+                            let res = self.uia.set_value(&effective_id, text).await?;
+                            if res.outcome == buadive_uia::InvokeOutcome::Unknown {
+                                // The value may already have landed: a
+                                // clear+retype fallback could duplicate
+                                // or clobber it. Verify, never retype.
+                                return Err(anyhow!(
+                                    "{} Verify the field contents before typing again.",
+                                    res.message
+                                ));
+                            }
+                            value_set = res.used_pattern;
                         }
                         if !value_set {
                             if window != 0 {
                                 let _ = focus_window_by_hwnd(window);
                             }
-                            let focused = self.uia.focus(&node.id).await;
-                            #[cfg(target_os = "linux")]
+                            let focused = self.uia.focus(&effective_id).await;
                             check_cancel()?;
                             if independent {
                                 anyhow::ensure!(focused?.used_pattern, "Unable to focus the requested field");
                             } else {
-                                let _ = mouse_click(window, cx, cy, false, false);
+                                // Visible mode: glide there, wait for
+                                // arrival, then a real click — and if
+                                // that click fails, typing must not
+                                // proceed into whatever had focus.
+                                if !glide_and_await(
+                                    cursor,
+                                    cx,
+                                    cy,
+                                    cfg.cursor_glide_ms,
+                                    &summary,
+                                    independent,
+                                    &cancel_hub,
+                                )
+                                .await?
+                                {
+                                    aborted_by_user = true;
+                                } else {
+                                    check_cancel()?;
+                                    mouse_click(window, cx, cy, false, false).map_err(|e| {
+                                        anyhow!("Could not click the typing target \"{}\" at ({cx},{cy}): {e}. Not typing.", node.name)
+                                    })?;
+                                }
                             }
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     }
                 } else if id.is_some() || name.is_some() {
                     return Err(anyhow!("Typing target missing from the observed window"));
+                } else if last_snap.is_some_and(|s| {
+                    s.nodes.iter().any(|n| n.has_focus && n.is_protected)
+                }) {
+                    // Untargeted typing lands in the focused field:
+                    // a focused password field is blocked exactly
+                    // like a named one, never typed into by omission.
+                    return Err(anyhow!(
+                        "Blocked: the focused field is a protected password field; enter credentials manually"
+                    ));
                 } else {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
@@ -1296,20 +1528,27 @@ impl ToolExecutor {
                 if aborted_by_user {
                     output = "Aborted by user override.".into();
                 } else {
-                    #[cfg(target_os = "linux")]
-                    check_cancel()?;
+                    // Keyboard input lands in the foreground window:
+                    // re-check foreground + cancel immediately before
+                    // each keyboard stage, on every platform.
                     if clear && !value_set {
+                        check_cancel()?;
+                        ensure_foreground_window(window, "clearing the field")?;
                         send_hotkey(SELECT_ALL)?;
-                        if text.is_empty() { send_hotkey("backspace")?; }
+                        if text.is_empty() {
+                            check_cancel()?;
+                            ensure_foreground_window(window, "clearing the field")?;
+                            send_hotkey("backspace")?;
+                        }
                     }
                     if !value_set && !text.is_empty() {
-                        #[cfg(target_os = "linux")]
                         check_cancel()?;
+                        ensure_foreground_window(window, "typing")?;
                         type_unicode_text(text)?;
                     }
                     if press_enter {
-                        #[cfg(target_os = "linux")]
                         check_cancel()?;
+                        ensure_foreground_window(window, "pressing Enter")?;
                         send_hotkey("enter")?;
                     }
                     output = format!(
@@ -1335,25 +1574,52 @@ impl ToolExecutor {
                     return Err(anyhow!("Cannot verify current toggle state. Refresh before changing it."));
                 }
                 summary = format!("Toggling \"{}\"", short_label(&node.name, 20));
-                if !already_set && cfg.animate_cursor {
-                    if let Some(animator) = cursor.filter(|_| !node.rect.is_empty()) {
+                if already_set {
+                    output = format!("{} is already in the requested state", node.name);
+                } else {
+                    if !node.rect.is_empty() {
                         let (cx, cy) = node.center();
-                        if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) {
+                        if !glide_and_await(
+                            cursor,
+                            cx,
+                            cy,
+                            cfg.cursor_glide_ms,
+                            &summary,
+                            independent,
+                            &cancel_hub,
+                        )
+                        .await?
+                        {
                             aborted_by_user = true;
                         }
                     }
-                }
-                if aborted_by_user {
-                    output = "Aborted by user override.".into();
-                } else {
-                    if already_set {
-                        output = format!("{} is already in the requested state", node.name);
+                    if aborted_by_user {
+                        output = "Aborted by user override.".into();
                     } else {
-                        match self.uia.toggle(&node.id).await {
+                        let (effective_id, live_center) =
+                            verified_target(&self.uia, node, last_snap)
+                                .await?
+                                .ok_or_else(|| {
+                                    anyhow!("Stale accessibility target. Refresh controls before toggling.")
+                                })?;
+                        match self.uia.toggle(&effective_id).await {
                             Ok(res) if res.used_pattern => output = res.message,
+                            Ok(res) if res.outcome == buadive_uia::InvokeOutcome::Unknown => {
+                                // Toggle may have fired: a fallback click
+                                // would toggle it straight back.
+                                output = format!(
+                                    "{} (\"{}\") Verify the state; do not toggle again.",
+                                    res.message, node.name
+                                );
+                            }
                             _ => {
-                                let (cx, cy) = node.center();
+                                let (cx, cy) = live_center;
                                 check_cancel()?;
+                                let glide_from = (!node.rect.is_empty()).then(|| node.center());
+                                if !glide_to_live(cursor, glide_from, live_center, cfg.cursor_glide_ms, &summary, independent, &cancel_hub).await? {
+                                    aborted_by_user = true;
+                                    output = "Aborted by user override.".into();
+                                } else {
                                 let touched = click_fallback_dispatch(
                                     independent, window, cx, cy, false, false, "toggle fallback",
                                 )?;
@@ -1362,6 +1628,7 @@ impl ToolExecutor {
                                 } else {
                                     format!("Clicked to toggle \"{}\"", node.name)
                                 };
+                                }
                             }
                         }
                     }
@@ -1377,23 +1644,60 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
-                cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
-                match self.uia.select(&node.id).await {
-                    Ok(res) if res.used_pattern => output = res.message,
-                    _ => {
-                        let (cx, cy) = node.center();
-                        check_cancel()?;
-                        let touched = click_fallback_dispatch(
-                            independent, window, cx, cy, false, false, "select fallback",
-                        )?;
-                        output = if touched {
-                            format!("UIA select failed; sent independent touch to \"{}\" at ({cx},{cy}). Verify the result visually.", node.name)
-                        } else {
-                            format!("Clicked to select \"{}\"", node.name)
-                        };
+                if !node.rect.is_empty() {
+                    let (cx, cy) = node.center();
+                    if !glide_and_await(
+                        cursor,
+                        cx,
+                        cy,
+                        cfg.cursor_glide_ms,
+                        &summary,
+                        independent,
+                        &cancel_hub,
+                    )
+                    .await?
+                    {
+                        aborted_by_user = true;
                     }
                 }
-                need_dom_refresh = true;
+                if aborted_by_user {
+                    output = "Aborted by user override.".into();
+                } else {
+                    let (effective_id, live_center) =
+                        verified_target(&self.uia, node, last_snap)
+                            .await?
+                            .ok_or_else(|| {
+                                anyhow!("Stale accessibility target. Refresh controls before selecting.")
+                            })?;
+                    match self.uia.select(&effective_id).await {
+                        Ok(res) if res.used_pattern => output = res.message,
+                        Ok(res) if res.outcome == buadive_uia::InvokeOutcome::Unknown => {
+                            output = format!(
+                                "{} (\"{}\") Verify the selection; do not select again.",
+                                res.message, node.name
+                            );
+                        }
+                        _ => {
+                            let (cx, cy) = live_center;
+                            check_cancel()?;
+                            let glide_from = (!node.rect.is_empty()).then(|| node.center());
+                            if !glide_to_live(cursor, glide_from, live_center, cfg.cursor_glide_ms, &summary, independent, &cancel_hub).await? {
+                                aborted_by_user = true;
+                                output = "Aborted by user override.".into();
+                            } else {
+                            let touched = click_fallback_dispatch(
+                                independent, window, cx, cy, false, false, "select fallback",
+                            )?;
+                            output = if touched {
+                                format!("UIA select failed; sent independent touch to \"{}\" at ({cx},{cy}). Verify the result visually.", node.name)
+                            } else {
+                                format!("Clicked to select \"{}\"", node.name)
+                            };
+                            }
+                        }
+                    }
+                }
+                need_dom_refresh = !aborted_by_user;
                 settle_ms = 24;
             }
 
@@ -1405,23 +1709,60 @@ impl ToolExecutor {
                     .and_then(|s| s.find_node(id, name))
                     .ok_or_else(|| anyhow!("expand target not found"))?;
                 summary = format!("{} \"{}\"", if expand { "Expanding" } else { "Collapsing" }, short_label(&node.name, 18));
-                cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
-                match self.uia.expand(&node.id, expand).await {
-                    Ok(res) if res.used_pattern => output = res.message,
-                    _ => {
-                        let (cx, cy) = node.center();
-                        check_cancel()?;
-                        let touched = click_fallback_dispatch(
-                            independent, window, cx, cy, false, false, "expand fallback",
-                        )?;
-                        output = if touched {
-                            format!("UIA expand failed; sent independent touch to \"{}\" at ({cx},{cy}). Verify the result visually.", node.name)
-                        } else {
-                            format!("Clicked to toggle expand \"{}\"", node.name)
-                        };
+                if !node.rect.is_empty() {
+                    let (cx, cy) = node.center();
+                    if !glide_and_await(
+                        cursor,
+                        cx,
+                        cy,
+                        cfg.cursor_glide_ms,
+                        &summary,
+                        independent,
+                        &cancel_hub,
+                    )
+                    .await?
+                    {
+                        aborted_by_user = true;
                     }
                 }
-                need_dom_refresh = true;
+                if aborted_by_user {
+                    output = "Aborted by user override.".into();
+                } else {
+                    let (effective_id, live_center) =
+                        verified_target(&self.uia, node, last_snap)
+                            .await?
+                            .ok_or_else(|| {
+                                anyhow!("Stale accessibility target. Refresh controls before expanding.")
+                            })?;
+                    match self.uia.expand(&effective_id, expand).await {
+                        Ok(res) if res.used_pattern => output = res.message,
+                        Ok(res) if res.outcome == buadive_uia::InvokeOutcome::Unknown => {
+                            output = format!(
+                                "{} (\"{}\") Verify the state; do not expand again.",
+                                res.message, node.name
+                            );
+                        }
+                        _ => {
+                            let (cx, cy) = live_center;
+                            check_cancel()?;
+                            let glide_from = (!node.rect.is_empty()).then(|| node.center());
+                            if !glide_to_live(cursor, glide_from, live_center, cfg.cursor_glide_ms, &summary, independent, &cancel_hub).await? {
+                                aborted_by_user = true;
+                                output = "Aborted by user override.".into();
+                            } else {
+                            let touched = click_fallback_dispatch(
+                                independent, window, cx, cy, false, false, "expand fallback",
+                            )?;
+                            output = if touched {
+                                format!("UIA expand failed; sent independent touch to \"{}\" at ({cx},{cy}). Verify the result visually.", node.name)
+                            } else {
+                                format!("Clicked to toggle expand \"{}\"", node.name)
+                            };
+                            }
+                        }
+                    }
+                }
+                need_dom_refresh = !aborted_by_user;
                 settle_ms = 24;
             }
 
@@ -1460,11 +1801,27 @@ impl ToolExecutor {
                 if window != 0 && !frame_follows_keys {
                     let _ = focus_window_by_hwnd(window);
                 }
+                // The hotkey lands in the foreground window: verify it
+                // is still the observed one (after the focus attempt)
+                // and that the user has not cancelled, immediately
+                // before sending. Pure Escape is exempt from the
+                // foreground block — it must reach whatever popup or
+                // dialog currently holds focus.
+                let check_before_keys = || -> Result<()> {
+                    check_cancel()?;
+                    let k = keys.trim().to_ascii_lowercase();
+                    if k != "escape" && k != "esc" {
+                        ensure_foreground_window(window, "sending the hotkey")?;
+                    }
+                    Ok(())
+                };
                 if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                     let _scope = BatchCursorScope::enter();
                     let _ = hover_point(window, hx, hy);
+                    check_before_keys()?;
                     send_hotkey(keys)?;
                 } else {
+                    check_before_keys()?;
                     send_hotkey(keys)?;
                 }
                 if last_snap.is_some_and(is_3d_viewport_app) {
@@ -1490,7 +1847,7 @@ impl ToolExecutor {
                     .get("direction")
                     .and_then(|v| v.as_str())
                     .unwrap_or("down");
-                let raw_amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+                let raw_amount = args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3).clamp(-10_000, 10_000) as i32;
                 let amount = normalize_scroll_ticks(raw_amount);
                 let id = args.get("id").and_then(|v| v.as_str());
                 let name = args.get("name").and_then(|v| v.as_str());
@@ -1498,7 +1855,7 @@ impl ToolExecutor {
                     .get("x")
                     .and_then(|v| v.as_i64())
                     .zip(args.get("y").and_then(|v| v.as_i64()))
-                    .map(|(x, y)| (x as i32, y as i32));
+                    .map(|(x, y)| (x.clamp(-100_000, 100_000) as i32, y.clamp(-100_000, 100_000) as i32));
                 let require_panel = args
                     .get("require_panel")
                     .and_then(|v| v.as_bool())
@@ -1540,11 +1897,27 @@ impl ToolExecutor {
                     } else {
                         id.filter(|_| explicit_xy.is_none() && !is_chromium_or_browser(&snap.window.process_name))
                     };
-                    let scrolled = if let Some(elem_id) = accessible {
-                        self.uia.scroll(elem_id, dir).await.ok().filter(|res| res.used_pattern)
-                    } else { None };
+                    // Unknown means the pattern scroll may already have
+                    // moved the panel: falling through to keyboard/wheel
+                    // would double-scroll. Only a definitive NotInvoked
+                    // (or a send failure that never queued) may fall back.
+                    let scrolled = match accessible {
+                        Some(elem_id) => match self.uia.scroll(elem_id, dir).await {
+                            Ok(res) if res.used_pattern
+                                || res.outcome == buadive_uia::InvokeOutcome::Unknown =>
+                            {
+                                Some(res)
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    };
                     if let Some(res) = scrolled {
-                        output = res.message;
+                        output = if res.outcome == buadive_uia::InvokeOutcome::Unknown {
+                            format!("{} Verify the scroll position; do not scroll again.", res.message)
+                        } else {
+                            res.message
+                        };
                     } else if cfg!(target_os = "linux") && independent && id.is_none() && name.is_none()
                         && explicit_xy.is_none() && !require_panel && snap.window.is_foreground
                         && matches!(dir, "up" | "down")
@@ -1605,7 +1978,7 @@ impl ToolExecutor {
                     hold_ms: req.hold_ms,
                     step_ms: req.step_ms,
                     steps: req.steps,
-                    duration_ms: args.get("duration_ms").and_then(|v| v.as_u64()),
+                    duration_ms: args.get("duration_ms").and_then(|v| v.as_u64()).map(|v| v.min(10_000)),
                     easing: args
                         .get("easing")
                         .and_then(|v| v.as_str())
@@ -1615,7 +1988,7 @@ impl ToolExecutor {
                 };
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
                 let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                    step_aborted()
                 });
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
@@ -1643,7 +2016,7 @@ impl ToolExecutor {
                     .clamp(20, 5000);
                 summary = format!("Holding '{}' ({}ms)", key, duration_ms);
                 let res = hold_key(window, key, duration_ms, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                    step_aborted()
                 });
                 if res.is_err() {
                     let _ = emergency_release_all_inputs();
@@ -1670,7 +2043,7 @@ impl ToolExecutor {
                     .unwrap_or(EaseCurve::EaseInOut);
                 summary = format!("Moving pointer ({:+},{:+})", dx, dy);
                 relative_move(window, dx, dy, duration_ms, easing, || {
-                    cancel_hub.as_ref().is_some_and(|h| h.is_cancelled())
+                    step_aborted()
                 })?;
                 output = format!("Moved pointer relatively by ({:+},{:+}) over {}ms.", dx, dy, duration_ms);
                 need_dom_refresh = false;
@@ -1682,41 +2055,71 @@ impl ToolExecutor {
                 // Support dragging ONE OR MULTIPLE files/items natively without copy/paste!
                 let mut src_points: Vec<(i32, i32)> = Vec::new();
                 let mut src_labels: Vec<String> = Vec::new();
+                // Every requested source must resolve BEFORE anything is
+                // selected or dragged: silently dropping unresolved ids
+                // dragged a subset and reported full success, and a
+                // duplicated source ctrl-clicks the same file twice,
+                // toggling it back OUT of the multi-selection.
+                let mut unresolved: Vec<String> = Vec::new();
+                let push_src = |pt: (i32, i32), label: String,
+                                    points: &mut Vec<(i32, i32)>,
+                                    labels: &mut Vec<String>| {
+                    if !points.contains(&pt) {
+                        points.push(pt);
+                        labels.push(label);
+                    }
+                };
                 if let Some(arr) = args.get("from_ids").and_then(|v| v.as_array()) {
+                    anyhow::ensure!(arr.len() <= 256, "drag_drop from_ids has {} entries (max 256); split it. Nothing was dragged.", arr.len());
                     for v in arr {
-                        if let Some(id) = v.as_str() {
-                            if let Some(n) = last_snap.and_then(|s| s.find_node(Some(id), None)) {
-                                src_points.push(n.center());
-                                src_labels.push(short_label(&n.name, 14));
+                        match v.as_str().and_then(|id| {
+                            last_snap.and_then(|s| s.find_node(Some(id), None)).map(|n| (id, n))
+                        }) {
+                            Some((_, n)) => {
+                                let (pt, label) = (n.center(), short_label(&n.name, 14));
+                                push_src(pt, label, &mut src_points, &mut src_labels);
                             }
+                            None => unresolved.push(format!("id {}", v.as_str().unwrap_or("?"))),
                         }
                     }
                 }
                 if let Some(arr) = args.get("from_names").and_then(|v| v.as_array()) {
+                    anyhow::ensure!(arr.len() <= 256, "drag_drop from_names has {} entries (max 256); split it. Nothing was dragged.", arr.len());
                     for v in arr {
-                        if let Some(nm) = v.as_str() {
-                            if let Some(n) = last_snap.and_then(|s| s.find_node(None, Some(nm))) {
-                                let pt = n.center();
-                                if !src_points.contains(&pt) {
-                                    src_points.push(pt);
-                                    src_labels.push(short_label(&n.name, 14));
-                                }
+                        match v.as_str().and_then(|nm| {
+                            last_snap.and_then(|s| s.find_node(None, Some(nm))).map(|n| (nm, n))
+                        }) {
+                            Some((_, n)) => {
+                                let (pt, label) = (n.center(), short_label(&n.name, 14));
+                                push_src(pt, label, &mut src_points, &mut src_labels);
                             }
+                            None => unresolved.push(format!("name {}", v.as_str().unwrap_or("?"))),
                         }
                     }
                 }
                 if let Some(arr) = args.get("from_points").and_then(|v| v.as_array()) {
+                    anyhow::ensure!(arr.len() <= 256, "drag_drop from_points has {} entries (max 256); split it. Nothing was dragged.", arr.len());
                     for v in arr {
-                        if let Some(pair) = v.as_array() {
-                            if let (Some(x), Some(y)) = (
+                        let pt = v.as_array().and_then(|pair| {
+                            match (
                                 pair.first().and_then(|n| n.as_i64()),
                                 pair.get(1).and_then(|n| n.as_i64()),
                             ) {
-                                src_points.push((x as i32, y as i32));
+                                (Some(x), Some(y)) => Some((coord(x).ok()?, coord(y).ok()?)),
+                                _ => None,
                             }
+                        });
+                        match pt {
+                            Some(pt) => push_src(pt, format!("({},{})", pt.0, pt.1), &mut src_points, &mut src_labels),
+                            None => unresolved.push(format!("point {v}")),
                         }
                     }
                 }
+                anyhow::ensure!(
+                    unresolved.is_empty(),
+                    "drag_drop source(s) not found in the observed window: {}. Nothing was selected or dragged; re-inspect and retry with current ids.",
+                    unresolved.join(", ")
+                );
                 if src_points.is_empty() {
                     let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
                     let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
@@ -1725,12 +2128,12 @@ impl ToolExecutor {
                         src_labels.push(short_label(&n.name, 16));
                         n.center()
                     } else {
-                        let x = args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        let x = coord(args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
                             anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
-                        })? as i32;
-                        let y = args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
+                        })?)?;
+                        let y = coord(args.get("from_y").and_then(|v| v.as_i64()).ok_or_else(|| {
                             anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
-                        })? as i32;
+                        })?)?;
                         (x, y)
                     };
                     src_points.push((fx, fy));
@@ -1795,7 +2198,7 @@ impl ToolExecutor {
                     args.get("to_x").and_then(|v| v.as_i64()),
                     args.get("to_y").and_then(|v| v.as_i64()),
                 ) {
-                    (x as i32, y as i32)
+                    (coord(x)?, coord(y)?)
                 } else if let Some(n) = to_node {
                     n.center()
                 } else if let Some(xy) = default_dst_xy {
@@ -1821,14 +2224,24 @@ impl ToolExecutor {
                     .unwrap_or_else(|| format!("({tx},{ty})"));
                 summary = format!("Dropping {} -> {}", src_label, dst_label);
                 cue(Some((fx, fy)), "Dragging to destination", false)?;
+                // Same cleanup contract as drag/hold_key: a failed
+                // drag-drop may leave the button (and Ctrl, for
+                // multi-select) physically down.
+                let drop_res = if src_points.len() > 1 {
+                    mouse_multi_drag_drop_tracked(window, &src_points, dst_hwnd, tx, ty, cursor)
+                } else {
+                    mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)
+                };
+                if drop_res.is_err() {
+                    let _ = emergency_release_all_inputs();
+                }
+                drop_res?;
                 if src_points.len() > 1 {
-                    mouse_multi_drag_drop_tracked(window, &src_points, dst_hwnd, tx, ty, cursor)?;
                     output = format!(
                         "Multi-selected {} item(s) and dragged them directly onto {} at ({},{}) without copy/paste.",
                         src_points.len(), dst_label, tx, ty
                     );
                 } else {
-                    mouse_drag_drop_tracked(window, fx, fy, dst_hwnd, tx, ty, cursor)?;
                     output = format!(
                         "Dragged {} from ({},{}) and dropped onto {} at ({},{}).",
                         src_label, fx, fy, dst_label, tx, ty
@@ -1851,6 +2264,11 @@ impl ToolExecutor {
                         paths.push(single.to_string());
                     }
                 }
+                anyhow::ensure!(
+                    paths.len() <= 256,
+                    "clipboard_copy_files has {} paths (max 256); split it into multiple calls. Clipboard unchanged.",
+                    paths.len()
+                );
                 let paste = args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false);
                 let as_image = args.get("as_image").and_then(|v| v.as_bool()).unwrap_or(false);
                 let single_img = paths.len() == 1 && {
@@ -1868,6 +2286,10 @@ impl ToolExecutor {
                         if window != 0 {
                             let _ = focus_window_by_hwnd(window);
                         }
+                        // Paste lands in the foreground window: never
+                        // paste into whatever the user switched to.
+                        check_cancel()?;
+                        ensure_foreground_window(window, "pasting")?;
                         send_hotkey(PASTE)?;
                         need_dom_refresh = true;
                         settle_ms = 50;
@@ -1888,6 +2310,10 @@ impl ToolExecutor {
                         if window != 0 {
                             let _ = focus_window_by_hwnd(window);
                         }
+                        // Paste lands in the foreground window: never
+                        // paste into whatever the user switched to.
+                        check_cancel()?;
+                        ensure_foreground_window(window, "pasting")?;
                         send_hotkey(PASTE)?;
                         need_dom_refresh = true;
                         settle_ms = 50;
@@ -1913,17 +2339,18 @@ impl ToolExecutor {
                 cue(strokes.iter().flatten().next().copied(), "Drawing", false)?;
                 let browser = last_snap.is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                 let drawn = draw_paced(window, &strokes, smooth, cursor, browser,
-                    || cancel_hub.as_ref().is_some_and(|hub| hub.is_cancelled()))?;
+                    || step_aborted());
+                if drawn.is_err() {
+                    let _ = emergency_release_all_inputs();
+                }
+                let drawn = drawn?;
                 output = format!("Drew {} smooth stroke(s) on canvas.", drawn);
                 need_dom_refresh = true;
                 settle_ms = 24;
             }
 
             "clipboard_read" => {
-                let max_chars = args
-                    .get("max_chars")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(4000) as usize;
+                let max_chars = capped_arg(args, "max_chars", 4000, 20_000);
                 summary = "Reading clipboard".into();
                 output = match clipboard_read(max_chars)? {
                     ClipboardContent::Text(t) => {
@@ -1938,6 +2365,7 @@ impl ToolExecutor {
 
             "clipboard_write" => {
                 let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                ensure_text_within_cap("clipboard_write", text)?;
                 let paste = args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false);
                 let hover_xy = match (
                     args.get("x").and_then(|v| v.as_i64()),
@@ -1956,11 +2384,14 @@ impl ToolExecutor {
                     if window != 0 {
                         let _ = focus_window_by_hwnd(window);
                     }
+                    check_cancel()?;
+                    ensure_foreground_window(window, "pasting")?;
                     if let Some((hx, hy)) = hover_xy.filter(|_| !independent) {
                         let _scope = BatchCursorScope::enter();
                         let _ = hover_point(window, hx, hy);
+                        check_cancel()?;
+                        ensure_foreground_window(window, "pasting")?;
                         send_hotkey(PASTE)?;
-                        tokio::time::sleep(Duration::from_millis(120)).await;
                     } else {
                         send_hotkey(PASTE)?;
                     }
@@ -2074,23 +2505,39 @@ impl ToolExecutor {
                     ScreenshotScope::Window
                 };
 
+                // Window-scope pixels must be the snapshot's window, not
+                // wherever focus moved; region pixels are absolute and
+                // stay correct regardless of foreground.
+                let expected_hwnd = matches!(scope, ScreenshotScope::Window)
+                    .then(|| active_snap.map(|s| s.window.hwnd))
+                    .flatten();
                 let cap_t0 = Instant::now();
-                let res = capture_snippet_sized(
+                let res = capture_snippet_sized_bound(
                     resolution,
                     scope,
                     copy_to_clipboard,
                     save_path,
                     max_width,
+                    expected_hwnd,
                 )?;
                 let cap_ms = cap_t0.elapsed().as_millis() as u64;
+                let honesty = capture_honesty_note(
+                    res.screenshot.annotate_rects_omitted,
+                    &res.warnings,
+                );
+                let partial = !res.warnings.is_empty();
                 let shot = res.screenshot;
                 summary = format!(
-                    "Snippet {}x{}{}",
+                    "Snippet {}x{}{}{}",
                     shot.orig_width,
                     shot.orig_height,
-                    if res.copied_to_clipboard { " (copied)" } else { "" }
+                    if res.copied_to_clipboard { " (copied)" } else { "" },
+                    if partial { " (partial)" } else { "" }
                 );
                 let mut extra = Vec::new();
+                if !honesty.is_empty() {
+                    extra.push(honesty);
+                }
                 if res.copied_to_clipboard {
                     extra.push("Copied crisp PNG image to the clipboard (ready to paste).".to_string());
                 }
@@ -2126,7 +2573,6 @@ impl ToolExecutor {
                 if attach {
                     let b64_len = shot.base64_data.len() as u64;
                     image_meta = Some(ExecutedImageMeta {
-                        #[cfg(target_os = "linux")]
                         progress_frame: shot.progress_frame,
                         width: shot.img_width,
                         height: shot.img_height,
@@ -2340,7 +2786,7 @@ impl ToolExecutor {
                         snap.window.process_name
                     ));
                 }
-                let cands = crate::numbers::build_som_candidates(&snap);
+                let (cands, omitted) = crate::numbers::build_som_candidates_counted(&snap);
                 if cands.is_empty() {
                     self.numbers.clear();
                     summary = "No numbered controls found".into();
@@ -2355,9 +2801,14 @@ impl ToolExecutor {
                     self.numbers.set(snap.window.hwnd, cands.clone());
                     summary = format!("Showing {} numbered controls", count);
                     output = format!(
-                        "Displayed {} numbered badges (auto-clears in 20s). {}",
+                        "Displayed {} numbered badges (auto-clears in 20s). {}{}",
                         count,
-                        format_som_legend(&cands)
+                        format_som_legend(&cands),
+                        if omitted > 0 {
+                            format!(" NOTE: {omitted} more distinct control(s) got no badge (badge cap); absence of a number is not absence of a control.")
+                        } else {
+                            String::new()
+                        }
                     );
                 }
             }
@@ -2382,70 +2833,174 @@ impl ToolExecutor {
                         "Number #{num} is not active or has expired. Say 'Show numbers' first."
                     ));
                 };
+                if !badge_window_matches(badge_hwnd, window) {
+                    self.numbers.clear();
+                    let _ = clear_screen_annotations();
+                    return Err(anyhow!(
+                        "Number #{num} belongs to a different window. Say 'Show numbers' to refresh."
+                    ));
+                }
                 let (mut cx, mut cy) = cand.center();
+                let badge_center = (cx, cy);
                 let expected_rect = buadive_uia::Rect {
                     left: cand.rect.0,
                     top: cand.rect.1,
                     right: cand.rect.2,
                     bottom: cand.rect.3,
                 };
-                if let Ok(ver) = self
-                    .uia
-                    .verify_target(&cand.element_id, &cand.role, &cand.name, expected_rect)
-                    .await
-                {
-                    match ver {
-                        buadive_uia::TargetVerification::Matched { center } => {
+                summary = format!("Clicking #{} \"{}\"", num, short_label(&cand.name, 18));
+                // Same Close-X guard as click: a numbered tab/window
+                // Close is rewritten or rejected, never clicked.
+                let close_guard = close_click_guard(
+                    &cand.name,
+                    expected_rect,
+                    last_snap.map(|s| s.window.rect),
+                    last_snap.is_some_and(|s| {
+                        buadive_uia::is_browser_process(&s.window.process_name)
+                    }),
+                    last_snap
+                        .and_then(|s| s.nodes.iter().find(|n| n.id == cand.element_id))
+                        .is_some_and(|n| n.layer.is_some() || n.dialog_title.is_some()),
+                    close_x_is_active_tab(last_snap, &cand.name, expected_rect),
+                );
+                if let Some(guard) = close_guard {
+                    self.numbers.clear();
+                    let _ = clear_screen_annotations();
+                    check_cancel()?;
+                    match guard {
+                        CloseRewrite::CloseTab => {
+                            // No observed window: ctrl+w would close a
+                            // tab in whatever is foreground.
+                            anyhow::ensure!(window != 0, "No window for close-tab hotkey");
+                            let _ = focus_window_by_hwnd(window);
+                            ensure_foreground_window(window, "close-tab hotkey")?;
+                            check_cancel()?;
+                            send_hotkey(CLOSE_TAB)?;
+                            output =
+                                "Closed the current tab via hotkey (never click a tab/window Close X)."
+                                    .into();
+                        }
+                        CloseRewrite::CloseWindow => {
+                            let target_hwnd = if badge_hwnd != 0 { badge_hwnd } else { window };
+                            anyhow::ensure!(target_hwnd != 0, "No window to close");
+                            manage_window_hwnd(target_hwnd, WindowAction::Close)?;
+                            output =
+                                "Closed the window (rewritten from its Close X; never click duplicate Close elements)."
+                                    .into();
+                        }
+                        CloseRewrite::Reject(message) => {
+                            return Err(anyhow!(message));
+                        }
+                    }
+                    need_dom_refresh = true;
+                    settle_ms = 24;
+                } else {
+                    if !glide_and_await(
+                        cursor,
+                        cx,
+                        cy,
+                        cfg.cursor_glide_ms,
+                        &summary,
+                        independent,
+                        &cancel_hub,
+                    )
+                    .await?
+                    {
+                        aborted_by_user = true;
+                    }
+                    // Fail closed on any unverifiable badge target:
+                    // invoking a stale cache id or clicking stale badge
+                    // geometry can hit a different control.
+                    match self
+                        .uia
+                        .verify_target(&cand.element_id, &cand.role, &cand.name, expected_rect)
+                        .await
+                    {
+                        Ok(buadive_uia::TargetVerification::Matched { center }) => {
                             cx = center.0;
                             cy = center.1;
                         }
-                        buadive_uia::TargetVerification::StaleTarget { reason } => {
+                        Ok(buadive_uia::TargetVerification::StaleTarget { reason }) => {
                             self.numbers.clear();
                             let _ = clear_screen_annotations();
                             return Err(anyhow!(
                                 "stale_target for #{num}: {reason}; say 'Show numbers' to refresh"
                             ));
                         }
-                        buadive_uia::TargetVerification::ProtectedField { name } => {
+                        Ok(buadive_uia::TargetVerification::ProtectedField { name }) => {
                             return Err(anyhow!(
                                 "Blocked: '{}' is a protected password field",
                                 name
                             ));
                         }
-                        buadive_uia::TargetVerification::NotCached => {}
+                        Ok(buadive_uia::TargetVerification::NotCached) | Err(_) => {
+                            self.numbers.clear();
+                            let _ = clear_screen_annotations();
+                            return Err(anyhow!(
+                                "Stale numbered target #{num}. Say 'Show numbers' to refresh."
+                            ));
+                        }
                     }
-                }
-                self.numbers.clear();
-                let _ = clear_screen_annotations();
-                summary = format!("Clicking #{} \"{}\"", num, short_label(&cand.name, 18));
-                cue(Some((cx, cy)), &summary, true)?;
-                let is_chromium = last_snap
-                    .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
-                match self.uia.invoke(&cand.element_id).await {
-                    Ok(res)
-                        if res.used_pattern
-                            && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
-                    {
-                        output = format!("{} (#{} \"{}\")", res.message, num, cand.name);
-                    }
-                    Ok(res) if res.outcome == buadive_uia::InvokeOutcome::Unknown => {
-                        output = format!("{} (#{} \"{}\") Verify; do not click again.", res.message, num, cand.name);
-                    }
-                    _ => {
+                    self.numbers.clear();
+                    let _ = clear_screen_annotations();
+                    if aborted_by_user {
+                        output = "Aborted by user override.".into();
+                    } else {
+                        let is_chromium = last_snap
+                            .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                         let target_hwnd = if badge_hwnd != 0 { badge_hwnd } else { window };
-                        check_cancel()?;
-                        let touched = click_fallback_dispatch(
-                            independent, target_hwnd, cx, cy, false, false, "click_number",
-                        )?;
-                        output = if touched {
-                            format!("UIA invoke failed; sent independent touch to #{} \"{}\" at ({cx},{cy}). Verify the result visually.", num, cand.name)
+                        if prefer_hardware_click(
+                            independent,
+                            false,
+                            false,
+                            &cand.role,
+                            is_chromium,
+                            false,
+                            true,
+                        ) {
+                            check_cancel()?;
+                            if !glide_to_live(cursor, Some(badge_center), (cx, cy), cfg.cursor_glide_ms, &summary, independent, &cancel_hub).await? {
+                                aborted_by_user = true;
+                                output = "Aborted by user override.".into();
+                            } else {
+                                click_fallback_dispatch(
+                                    independent, target_hwnd, cx, cy, false, false, "click_number",
+                                )?;
+                                output = format!("Clicked #{} \"{}\" at ({},{})", num, cand.name, cx, cy);
+                            }
                         } else {
-                            format!("Clicked #{} \"{}\" at ({},{})", num, cand.name, cx, cy)
-                        };
+                            match self.uia.invoke(&cand.element_id).await {
+                                Ok(res)
+                                    if res.used_pattern
+                                        && !(is_chromium && res.message.contains("LegacyIAccessible")) =>
+                                {
+                                    output = format!("{} (#{} \"{}\")", res.message, num, cand.name);
+                                }
+                                Ok(res) if res.outcome == buadive_uia::InvokeOutcome::Unknown => {
+                                    output = format!("{} (#{} \"{}\") Verify; do not click again.", res.message, num, cand.name);
+                                }
+                                _ => {
+                                    check_cancel()?;
+                                    if !glide_to_live(cursor, Some(badge_center), (cx, cy), cfg.cursor_glide_ms, &summary, independent, &cancel_hub).await? {
+                                        aborted_by_user = true;
+                                        output = "Aborted by user override.".into();
+                                    } else {
+                                        let touched = click_fallback_dispatch(
+                                            independent, target_hwnd, cx, cy, false, false, "click_number",
+                                        )?;
+                                        output = if touched {
+                                            format!("UIA invoke failed; sent independent touch to #{} \"{}\" at ({cx},{cy}). Verify the result visually.", num, cand.name)
+                                        } else {
+                                            format!("Clicked #{} \"{}\" at ({},{})", num, cand.name, cx, cy)
+                                        };
+                                    }
+                                }
+                            }
+                        }
                     }
+                    need_dom_refresh = !aborted_by_user;
+                    settle_ms = 24;
                 }
-                need_dom_refresh = true;
-                settle_ms = 24;
             }
 
             "app_control" => {
@@ -2475,7 +3030,7 @@ impl ToolExecutor {
                 let ms = args
                     .get("ms")
                     .and_then(|v| v.as_u64())
-                    .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s * 1000))
+                    .or_else(|| args.get("seconds").and_then(|v| v.as_u64()).map(|s| s.saturating_mul(1000)))
                     .unwrap_or(default_ms)
                     .clamp(16, max_ms);
                 summary = if let Some(ref spec) = dom_watch_spec {
@@ -2572,18 +3127,52 @@ impl ToolExecutor {
                     .get("som")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(cfg.set_of_mark_enabled && !copy_to_clipboard && save_path.is_none());
-                let som_cands = if want_som {
+                let (som_cands, som_omitted) = if want_som {
                     last_snap
-                        .map(crate::numbers::build_som_candidates)
+                        .map(crate::numbers::build_som_candidates_counted)
                         .unwrap_or_default()
                 } else {
-                    Vec::new()
+                    (Vec::new(), 0)
                 };
 
+                // SoM candidates / annotate rects belong to last_snap's
+                // window: a capture of any other window would stamp
+                // badges on real but wrong controls (the duplicate
+                // close-button confusion). That holds for screen/region
+                // scopes too — their pixels are absolute, but the badges
+                // are not: if focus moved, the snapshot's controls may
+                // be covered or gone while badges still claim them.
+                // Bind whenever badges/rects ride along, any scope;
+                // plain screen/region shots stay unbound (Desktop).
+                let badges_ride_along = !som_cands.is_empty() || annotate;
+                let expected_hwnd = (matches!(scope, ScreenshotScope::Window)
+                    || badges_ride_along)
+                    .then(|| last_snap.map(|s| s.window.hwnd))
+                    .flatten()
+                    .filter(|h| *h != 0);
                 let cap_t0 = Instant::now();
                 let (shot, extra_note, applied_som) = if copy_to_clipboard || save_path.is_some() {
-                    let snip = capture_snippet(resolution, scope, copy_to_clipboard, save_path)?;
+                    let snip = capture_snippet_bound(
+                        resolution,
+                        scope,
+                        copy_to_clipboard,
+                        save_path,
+                        expected_hwnd,
+                    )?;
                     let mut notes = Vec::new();
+                    let honesty = capture_honesty_note(
+                        snip.screenshot.annotate_rects_omitted,
+                        &snip.warnings,
+                    );
+                    if !honesty.is_empty() {
+                        notes.push(honesty);
+                    }
+                    if annotate {
+                        notes.push(
+                            "NOTE: annotate outlines are not drawn on a copied/saved capture; absence of outlines is not evidence controls are absent."
+                                .to_string(),
+                        );
+                    }
                     if snip.copied_to_clipboard {
                         notes.push("Copied image to the clipboard.".to_string());
                     }
@@ -2612,9 +3201,35 @@ impl ToolExecutor {
                     } else {
                         Vec::new()
                     };
-                    let (s, applied) =
-                        capture_screenshot_with_som(resolution, scope, &boxes, &som_cands)?;
-                    (s, String::new(), applied)
+                    let (s, applied) = capture_screenshot_with_som_bound(
+                        resolution,
+                        scope,
+                        &boxes,
+                        &som_cands,
+                        expected_hwnd,
+                    )?;
+                    let mut notes = Vec::new();
+                    let honesty = capture_honesty_note(s.annotate_rects_omitted, &[]);
+                    if !honesty.is_empty() {
+                        notes.push(honesty);
+                    }
+                    if annotate && s.annotate_rects_drawn == 0 {
+                        notes.push(
+                            "NOTE: annotate was requested but no outlines were drawn (no interactive controls in the bound snapshot); absence of outlines is not evidence controls are absent."
+                                .to_string(),
+                        );
+                    }
+                    (s, notes.join(" "), applied)
+                };
+                let som_omitted_note = if som_omitted > 0 {
+                    format!(" NOTE: {som_omitted} more distinct control(s) got no badge (badge cap); absence of a badge is not absence of a control.")
+                } else {
+                    String::new()
+                };
+                let som_failed_note = if !som_cands.is_empty() && applied_som.is_empty() {
+                    " NOTE: numbered badges were requested but could not be applied to this capture; do not use badge numbers from it."
+                } else {
+                    ""
                 };
                 let som_note = if !applied_som.is_empty() {
                     if let Some(snap) = last_snap {
@@ -2655,12 +3270,11 @@ impl ToolExecutor {
                     shot.orig_height,
                     shot.img_height.max(1),
                     if extra_note.is_empty() { String::new() } else { format!(" {extra_note}") },
-                    som_note
+                    format!("{som_note}{som_failed_note}{som_omitted_note}")
                 );
                 let cap_ms = cap_t0.elapsed().as_millis() as u64;
                 let b64_len = shot.base64_data.len() as u64;
                 image_meta = Some(ExecutedImageMeta {
-                    #[cfg(target_os = "linux")]
                     progress_frame: shot.progress_frame,
                     width: shot.img_width,
                     height: shot.img_height,
@@ -2687,7 +3301,7 @@ impl ToolExecutor {
 
             "memory_search" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                let limit = capped_arg(args, "limit", 5, 20);
                 let hits = self.memory.search(query, limit)?;
                 summary = format!("Memory search ({} hits)", hits.len());
                 if hits.is_empty() {
@@ -2706,7 +3320,7 @@ impl ToolExecutor {
                     .get("file")
                     .and_then(|v| v.as_str())
                     .unwrap_or("scratchpad.md");
-                let max_chars = args.get("max_chars").and_then(|v| v.as_u64()).unwrap_or(2400) as usize;
+                let max_chars = capped_arg(args, "max_chars", 2400, 20_000);
                 summary = format!("Read {}", short_label(file, 20));
                 output = self.memory.read(file, max_chars)?;
             }
@@ -2726,7 +3340,7 @@ impl ToolExecutor {
             let mut latest: Option<UiSnapshot> = None;
             let mut triggered_msg: Option<String> = None;
             loop {
-                if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+                if step_aborted() {
                     aborted_by_user = true;
                     break;
                 }
@@ -2807,7 +3421,7 @@ impl ToolExecutor {
                             onset_ms,
                             settle_cap_ms,
                             poll_ms,
-                            move || hub.is_cancelled(),
+                            move || fence.trip_reason(Some(&hub)).is_some(),
                         )
                     } else {
                         wait_for_visual_transition(&base, onset_ms, settle_cap_ms, poll_ms)
@@ -2821,13 +3435,12 @@ impl ToolExecutor {
                 }
                 None
             };
-            if cancel_hub.as_ref().is_some_and(|h| h.is_cancelled()) {
+            if step_aborted() {
                 aborted_by_user = true;
             }
             if let Some(ref rep) = cv_report {
                 cv_checked = true;
                 cv_saw_change = rep.changed;
-                #[cfg(target_os = "linux")]
                 {
                     // A slow single-frame capture can be marked settled by the time cap.
                     settled_visual_change = rep.changed && rep.settled
@@ -2849,6 +3462,7 @@ impl ToolExecutor {
                     && foreground_window_rect().is_some_and(|(fg, ..)| fg == window)
             });
             let mut fresh = if same_sparse_gpu_window {
+                snapshot_reused = true;
                 last_snap.cloned()
             } else {
                 uia_full_snapshots += 1;
@@ -2893,6 +3507,10 @@ impl ToolExecutor {
             };
             let mut tried_restore_existing = false;
             while started.elapsed() < Duration::from_millis(budget) {
+                if step_aborted() {
+                    aborted_by_user = true;
+                    break;
+                }
                 let Some(now) = fresh.as_ref() else { break; };
                 let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
                     && buadive_uia::is_self_process(&now.window.process_name);
@@ -2967,6 +3585,9 @@ impl ToolExecutor {
                 tokio::time::sleep(Duration::from_millis(65)).await;
                 uia_full_snapshots += 1;
                 fresh = self.uia.snapshot_foreground(90).await.ok();
+                // A newly captured snapshot replaces the reused one:
+                // it may clear the barrier and prove postconditions.
+                snapshot_reused = false;
             }
             fresh
         } else {
@@ -2978,10 +3599,12 @@ impl ToolExecutor {
             0
         };
 
+        // Proven-effect evidence uses the meaningful-change test: a
+        // ticking clock must not mark a dead action as effective.
         let dom_changed = new_snapshot
             .as_ref()
             .zip(last_snap)
-            .is_some_and(|(new, old)| new.diff_from(old).is_some());
+            .is_some_and(|(new, old)| crate::settle::dom_proves_effect(old, new));
         let is_raw_xy_click = tool == "click"
             && args.get("id").is_none()
             && args.get("name").is_none()
@@ -3035,13 +3658,13 @@ impl ToolExecutor {
             observation_ms,
             observed_effect,
             cv_checked,
-            #[cfg(target_os = "linux")]
             settled_visual_change,
             uia_full_snapshots,
             image_meta,
             scroll_panel_rect,
             scroll_point,
             new_snapshot,
+            snapshot_reused,
             attached_image,
             aborted_by_user,
         })
@@ -3257,6 +3880,33 @@ pub(crate) fn extract_hotkey_string(args: &Value) -> String {
     }
 }
 
+/// Model-supplied size/count arguments are untrusted: an adversarial or
+/// hallucinating planner asking for `max_chars: 1000000000` must not pull
+/// a whole file/clipboard into the next prompt (or memory). Every read
+/// tool caps its result; the cap is generous vs the defaults (1.5–4k).
+fn capped_arg(args: &Value, key: &str, default: usize, max: usize) -> usize {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .map(|v| (v as usize).min(max))
+        .unwrap_or(default)
+}
+
+/// Longest text one type/paste step may carry. Typing is synchronous
+/// input with no mid-string cancel checkpoint, so an unbounded string
+/// is an unbounded, uncancellable input burst; past this the step is
+/// refused whole (never truncated — a half-typed command/message is
+/// worse than none) and the planner can split or use a file.
+const MAX_TYPED_CHARS: usize = 20_000;
+
+fn ensure_text_within_cap(tool: &str, text: &str) -> Result<()> {
+    let chars = text.chars().count();
+    anyhow::ensure!(
+        chars <= MAX_TYPED_CHARS,
+        "{tool} text is {chars} chars (max {MAX_TYPED_CHARS}); split it into smaller steps or write it to a file instead. Nothing was typed or pasted."
+    );
+    Ok(())
+}
+
 fn short_label(s: &str, max_chars: usize) -> String {
     let t = s.trim();
     if t.chars().count() <= max_chars {
@@ -3430,6 +4080,7 @@ fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
 
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
 const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
+const CLOSE_TAB: &str = if cfg!(target_os = "macos") { "cmd+w" } else { "ctrl+w" };
 
 fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
     windows.into_iter().filter(|w| {
@@ -3566,6 +4217,425 @@ fn click_fallback_dispatch(
     Ok(false)
 }
 
+/// Hard cap on cursor-glide time before any action.
+pub(crate) const MAX_GLIDE_MS: u64 = buadive_cursor::overlay::MAX_GLIDE_MS;
+
+/// Glide the agent pointer to a click target and, in visible-pointer
+/// mode, actually wait for the glide to arrive before the click/invoke
+/// fires. `glide_to` is fire-and-forget presentation: without the wait
+/// the real pointer teleports and clicks while the overlay is still
+/// travelling, which reads as a glitch and breaks the visible-pointer
+/// promise. Pointer-independent mode does not wait (the user's mouse is
+/// not involved; the overlay is only a cue). Returns `false` when the
+/// user override aborted the glide.
+async fn glide_and_await(
+    cursor: Option<&CursorAnimator>,
+    cx: i32,
+    cy: i32,
+    glide_ms: u64,
+    label: &str,
+    independent: bool,
+    cancel_hub: &Option<SteeringHub>,
+) -> Result<bool> {
+    // Every action's glide is capped, whatever the configured duration:
+    // a 180ms presentation wait before each click/select/toggle is pure
+    // latency, and the overlay caps its own motion the same way.
+    let glide_ms = glide_ms.min(MAX_GLIDE_MS);
+    let Some(animator) = cursor else {
+        return Ok(true);
+    };
+    if !animator.glide_to(cx, cy, glide_ms, label, true) {
+        return Ok(false);
+    }
+    if independent || glide_ms == 0 {
+        return Ok(true);
+    }
+    if let Some(hub) = cancel_hub {
+        tokio::select! {
+            biased;
+            _ = hub.cancelled() => return Err(anyhow!("Cancelled by user")),
+            _ = tokio::time::sleep(Duration::from_millis(glide_ms)) => {}
+        }
+    } else {
+        tokio::time::sleep(Duration::from_millis(glide_ms)).await;
+    }
+    Ok(true)
+}
+
+/// The live-verified centre can differ from the snapshot centre the
+/// pointer glided to (the control moved during the glide). A hardware
+/// click must not teleport from the glide target to the live centre:
+/// glide the remaining distance first, but only when it actually moved
+/// so the common path adds no serial wait.
+fn needs_reglide(from: Option<(i32, i32)>, to: (i32, i32)) -> bool {
+    match from {
+        Some((x, y)) => (x - to.0).abs() > 12 || (y - to.1).abs() > 12,
+        None => true,
+    }
+}
+
+async fn glide_to_live(
+    cursor: Option<&CursorAnimator>,
+    from: Option<(i32, i32)>,
+    to: (i32, i32),
+    glide_ms: u64,
+    label: &str,
+    independent: bool,
+    cancel_hub: &Option<SteeringHub>,
+) -> Result<bool> {
+    if !needs_reglide(from, to) {
+        return Ok(true);
+    }
+    glide_and_await(cursor, to.0, to.1, glide_ms, label, independent, cancel_hub).await
+}
+
+/// Whether a hardware click is the primary activation for a resolved
+/// control. In visible-pointer mode the user watches the real pointer
+/// travel to the target, so a verified clickable control gets a real
+/// click there (and the pointer stays there) instead of an invisible
+/// UIA invoke somewhere the pointer never went. Containers/text/doc
+/// roles keep UIA: their centre can sit on a child or a different
+/// control. Pointer-independent mode never prefers hardware.
+fn prefer_hardware_click(
+    independent: bool,
+    double: bool,
+    right: bool,
+    role: &str,
+    is_browser_or_chromium: bool,
+    is_explorer_file_item: bool,
+    verified_live: bool,
+) -> bool {
+    if double || right {
+        return true;
+    }
+    if independent {
+        return false;
+    }
+    if is_explorer_file_item {
+        return true;
+    }
+    if !verified_live {
+        // Chromium/Electron stub LegacyIAccessible on non-standard roles
+        // reports S_OK without firing React onClick: hardware there.
+        return is_browser_or_chromium
+            && !matches!(role, "btn" | "link" | "tab" | "menu" | "chk" | "rad");
+    }
+    matches!(
+        role,
+        "btn" | "link" | "tab" | "menu" | "chk" | "rad" | "item" | "edit" | "combo"
+    )
+}
+
+/// What a click that resolved to a window/tab Close X must become.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseRewrite {
+    /// Explicit "close tab" in the tab strip: the close-tab hotkey, never the X.
+    CloseTab,
+    /// The window's own corner X: a window close.
+    CloseWindow,
+    /// Ambiguous tab-strip Close X: refuse and say the safe route.
+    Reject(&'static str),
+}
+
+/// Duplicate "Close" X buttons (tab X vs window X) in browser chrome must
+/// never be clicked by resolved id/number: picking the wrong one closes
+/// the whole window, and ctrl+w for an inactive tab's X would close the
+/// wrong tab. The guard's scope is exactly that chrome — the tab strip
+/// (top band of a browser window) and the window's own top-right corner.
+/// Everywhere else a "Close" control is page content: a dialog, chip,
+/// banner or panel close is a normal click and must never escalate into
+/// closing the tab or window, whatever it is named. Overlay/dialog-layer
+/// controls are likewise always normal clicks. A rewrite that does fire
+/// is consequential and goes through consent (`consent::approval_label`
+/// asks for CloseTab/CloseWindow rewrites) before it runs.
+pub(crate) fn close_click_guard(
+    name: &str,
+    rect: buadive_uia::Rect,
+    window_rect: Option<buadive_uia::Rect>,
+    is_browser: bool,
+    in_overlay: bool,
+    active_tab_proven: bool,
+) -> Option<CloseRewrite> {
+    if in_overlay || rect.is_empty() {
+        return None;
+    }
+    let win = window_rect.filter(|r| !r.is_empty())?;
+    // Browsers label the same X several ways: "Close", "Close tab",
+    // "Close tab: YouTube", "Close YouTube tab", "Close (Ctrl+W)".
+    // Classify by the words present; "Close dialog/menu/panel" is page
+    // content and stays a normal click.
+    let n = name.trim().to_ascii_lowercase();
+    let words: Vec<&str> = n
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.first() != Some(&"close") {
+        return None;
+    }
+    let kind = if words.len() == 1 {
+        "close"
+    } else if words.contains(&"tab") {
+        "close tab"
+    } else if words.contains(&"window") {
+        "close window"
+    } else if words.iter().all(|w| matches!(*w, "close" | "ctrl" | "cmd" | "w" | "button")) {
+        "close"
+    } else {
+        return None;
+    };
+    // The window's own X: flush with the top-right corner, title-bar
+    // sized. Bounds are physical pixels, so they must tolerate display
+    // scaling (at 200% the X is ~90x64 and the tab strip ~80 tall);
+    // the old 100%-only caps silently stopped guarding scaled displays.
+    // A modal/page X near (not at) the corner, or a large button that
+    // happens to sit there, is not it.
+    let window_corner = rect.right >= win.right - 20
+        && rect.left >= win.right - 144
+        && rect.top <= win.top + 32
+        && rect.bottom <= win.top + 96
+        && rect.width() <= 128
+        && rect.height() <= 80;
+    // A tab X: small, inside the browser's top tab-strip band.
+    let tab_strip = is_browser
+        && rect.top <= win.top + 40
+        && rect.bottom <= win.top + 96
+        && rect.left >= win.left
+        && rect.right <= win.right
+        && rect.width() <= 56
+        && rect.height() <= 56;
+    match kind {
+        // Ctrl+W closes the ACTIVE tab. Rewriting an inactive tab's X
+        // ("Close tab: YouTube" while Gmail is active) would close the
+        // wrong tab, so the rewrite requires proof this X belongs to
+        // the active tab; unproven, refuse with the safe route
+        // (switch_tab to it, then ctrl+w).
+        "close tab" if tab_strip || window_corner => {
+            if active_tab_proven {
+                Some(CloseRewrite::CloseTab)
+            } else {
+                Some(CloseRewrite::Reject(
+                    "Blocked clicking a tab Close X that is not proven to be the active tab: ctrl+w would close the active tab instead. Close another tab via switch_tab to it, then hotkey ctrl+w.",
+                ))
+            }
+        }
+        "close tab" => None,
+        "close window" => window_corner.then_some(CloseRewrite::CloseWindow),
+        _ if window_corner => Some(CloseRewrite::CloseWindow),
+        _ if tab_strip => Some(CloseRewrite::Reject(
+            "Blocked clicking a browser tab-strip \"Close\" X (duplicate Close elements are ambiguous). Close the current tab with hotkey ctrl+w, another tab via switch_tab then ctrl+w, or the window with window_control close.",
+        )),
+        _ => None,
+    }
+}
+
+
+/// Proof that a tab-strip Close X belongs to the ACTIVE tab, the only
+/// tab ctrl+w can close: either the X sits inside a selected tab
+/// node's rect, or its label names a tab title that exactly one
+/// browser tab carries and that tab is selected. Anything less is
+/// unproven and the guard rejects instead of closing the wrong tab.
+pub(crate) fn close_x_is_active_tab(
+    snap: Option<&UiSnapshot>,
+    name: &str,
+    rect: buadive_uia::Rect,
+) -> bool {
+    let Some(snap) = snap else { return false };
+    let (cx, cy) = rect.center();
+    if snap.nodes.iter().any(|n| {
+        n.role == "tab"
+            && n.state
+                .as_deref()
+                .is_some_and(|st| st.to_ascii_lowercase().contains("selected"))
+            && n.rect.contains_point(cx, cy)
+    }) {
+        return true;
+    }
+    // "Close tab: YouTube" / "Close YouTube tab" -> "youtube".
+    let label: Vec<String> = name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !matches!(*w, "close" | "tab" | "ctrl" | "cmd" | "w" | "button"))
+        .map(str::to_string)
+        .collect();
+    if label.is_empty() {
+        return false;
+    }
+    let phrase = label.join(" ");
+    let mut matches = snap.browser_tabs.iter().filter(|t| {
+        let title: Vec<&str> = t
+            .title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let title = title.join(" ").to_ascii_lowercase();
+        title == phrase
+            || title
+                .split(' ')
+                .collect::<Vec<_>>()
+                .windows(label.len())
+                .any(|w| w.join(" ") == phrase)
+    });
+    match (matches.next(), matches.next()) {
+        (Some(only), None) => only.is_selected,
+        _ => false,
+    }
+}
+
+/// Keyboard input goes to the foreground window, whoever that is now.
+/// Before typing or a hotkey, the observed window must still be (or
+/// have been made) foreground — otherwise the text lands in whatever
+/// the user switched to. `window == 0` (no observed window) cannot be
+/// checked and keeps the legacy behaviour.
+fn foreground_matches(expected: isize, actual: Option<isize>) -> bool {
+    expected == 0 || actual == Some(expected)
+}
+
+fn ensure_foreground_window(window: isize, action: &str) -> Result<()> {
+    let actual = foreground_window_rect().map(|w| w.0);
+    anyhow::ensure!(
+        foreground_matches(window, actual),
+        "Foreground window changed before {action}; not sending keyboard input to the wrong window. Refresh and retry."
+    );
+    Ok(())
+}
+
+/// Re-verify a resolved control immediately before acting on it.
+///
+/// `Ok(Some((id, center)))` — live-verified; `id` is the id to act on,
+/// which after a stale-target rescue is the *new* element's id from
+/// the fresh snapshot, never the stale one (invoking the stale id can
+/// fire a different control that inherited the cache slot).
+/// `Ok(None)` — verification errored or the element is not cached:
+/// the caller must fail closed for id/name clicks instead of acting
+/// on snapshot geometry. `Err` — stale/protected with no rescue.
+async fn verified_target(
+    uia: &UiaEngine,
+    node: &UiNode,
+    last_snap: Option<&UiSnapshot>,
+) -> Result<Option<(String, (i32, i32))>> {
+    match uia.verify_target(&node.id, &node.role, &node.name, node.rect).await {
+        Ok(buadive_uia::TargetVerification::Matched { center }) => {
+            Ok(Some((node.id.clone(), center)))
+        }
+        Ok(buadive_uia::TargetVerification::ProtectedField { name }) => Err(anyhow!(
+            "Blocked: '{}' is a protected password field",
+            name
+        )),
+        Ok(buadive_uia::TargetVerification::StaleTarget { reason }) => {
+            // Chromium/Dia popup menus often rebuild transient UIA
+            // handles on minor ticks while the exact control is still
+            // visible in the same window. One fast live exact
+            // (role, name) re-resolution, then act on the NEW id.
+            // Rescue only a target that was unique when observed: with
+            // duplicate same-named controls (two "Delete"/"Close"), the
+            // one surviving match in a fresh snapshot may be the other
+            // control entirely.
+            let originally_unique = last_snap.is_some_and(|snap| {
+                snap.nodes
+                    .iter()
+                    .filter(|n| {
+                        n.is_enabled
+                            && n.role == node.role
+                            && n.name.eq_ignore_ascii_case(&node.name)
+                    })
+                    .count()
+                    == 1
+            });
+            if originally_unique && !node.name.trim().is_empty() {
+                if let Ok(fresh) = uia.snapshot_foreground(80).await {
+                    // Same window only: another window of the same
+                    // process (a second browser window, a dialog) can
+                    // hold an identically named control that is not the
+                    // one the planner targeted. No snapshot, no rescue.
+                    let same_win = rescue_same_window(
+                        last_snap.map(|s| s.window.hwnd),
+                        fresh.window.hwnd,
+                    );
+                    if same_win {
+                        let matches: Vec<&UiNode> = fresh
+                            .nodes
+                            .iter()
+                            .filter(|n| {
+                                n.is_enabled
+                                    && n.role == node.role
+                                    && n.name.eq_ignore_ascii_case(&node.name)
+                                    && !n.is_protected
+                                    && !n.rect.is_empty()
+                            })
+                            .collect();
+                        if matches.len() == 1 && rescue_near(node, matches[0]) {
+                            let rescued = matches[0];
+                            // The fresh snapshot rebinds the element
+                            // cache; confirm the new id live before
+                            // anyone invokes it.
+                            if let Ok(buadive_uia::TargetVerification::Matched { center }) =
+                                uia.verify_target(
+                                    &rescued.id,
+                                    &rescued.role,
+                                    &rescued.name,
+                                    rescued.rect,
+                                )
+                                .await
+                            {
+                                return Ok(Some((rescued.id.clone(), center)));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(anyhow!(
+                "stale_target: {reason}; refresh controls before clicking"
+            ))
+        }
+        Ok(buadive_uia::TargetVerification::NotCached) | Err(_) => Ok(None),
+    }
+}
+
+/// A numbered badge is only valid on the window it was shown on.
+fn badge_window_matches(badge_hwnd: isize, window: isize) -> bool {
+    badge_hwnd == 0 || window == 0 || badge_hwnd == window
+}
+
+/// An image/visual point landing on a consequential control that consent
+/// never judged (the step's own name is not that label, so no approval
+/// was asked for it).
+fn unjudged_consequential(step_name: Option<&str>, node_name: &str) -> bool {
+    is_consequential_label(node_name)
+        && !step_name.is_some_and(|n| is_consequential_label(n))
+}
+
+/// Refuse an unjudged point only when it will actually land on the
+/// consequential control. When an id/name/badge identity resolved to
+/// that same control, consent already judged it by label; when the
+/// identity resolved elsewhere, the identity centre wins and the
+/// point never lands. A badge number riding along does not judge a
+/// point whose badge target is missing from the snapshot.
+fn unjudged_point_refused(
+    step_name: Option<&str>,
+    node_name: &str,
+    identity_resolved: bool,
+) -> bool {
+    !identity_resolved && unjudged_consequential(step_name, node_name)
+}
+
+/// A rescued control must still be where the planner saw it: a
+/// same-named control that moved across the window (list reorder) is a
+/// different row's control, not a rebuilt handle for this one.
+fn rescue_near(original: &UiNode, rescued: &UiNode) -> bool {
+    if original.rect.is_empty() || rescued.rect.is_empty() {
+        return false;
+    }
+    let (ox, oy) = original.center();
+    let (rx, ry) = rescued.center();
+    (ox - rx).abs() <= 240 && (oy - ry).abs() <= 240
+}
+
+/// A stale-target rescue may only re-resolve inside the exact window the
+/// target was observed in.
+fn rescue_same_window(observed_hwnd: Option<isize>, fresh_hwnd: isize) -> bool {
+    fresh_hwnd != 0 && observed_hwnd == Some(fresh_hwnd)
+}
+
 fn is_chromium_or_browser(process_name: &str) -> bool {
     let p = process_name.to_ascii_lowercase();
     if cfg!(target_os = "linux") && buadive_uia::is_browser_process(&p) {
@@ -3620,6 +4690,12 @@ struct ParsedDragRequest {
     is_3d: bool,
 }
 
+/// Planner coordinates are untrusted i64s: truncating with `as i32`
+/// wraps a huge value onto another monitor instead of refusing it.
+fn coord(v: i64) -> Result<i32> {
+    i32::try_from(v).map_err(|_| anyhow!("coordinate {v} is out of range"))
+}
+
 fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<ParsedDragRequest> {
     let is_3d = last_snap.is_some_and(is_3d_viewport_app);
     let explicit_from = args
@@ -3634,7 +4710,7 @@ fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Pa
                 .and_then(|v| v.as_i64()),
         );
     let (fx, fy) = if let Some((x, y)) = explicit_from {
-        (x as i32, y as i32)
+        (coord(x)?, coord(y)?)
     } else if let Some(pt) = last_snap.and_then(viewport_hover_point) {
         pt
     } else if let Some(snap) = last_snap {
@@ -3656,11 +4732,11 @@ fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Pa
         );
     let has_dx_dy = args.get("dx").is_some() || args.get("dy").is_some();
     let (tx, ty) = if let Some((x, y)) = explicit_to {
-        (x as i32, y as i32)
+        (coord(x)?, coord(y)?)
     } else if has_dx_dy {
-        let dx = args.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        (fx + dx, fy + dy)
+        let dx = coord(args.get("dx").and_then(|v| v.as_i64()).unwrap_or(0))?;
+        let dy = coord(args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0))?;
+        (fx.saturating_add(dx), fy.saturating_add(dy))
     } else {
         return Err(anyhow!("drag requires to_x/to_y or dx/dy"));
     };
@@ -3693,11 +4769,12 @@ fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Pa
     let hold_ms = args
         .get("hold_ms")
         .and_then(|v| v.as_u64())
+        .map(|v| v.min(5_000))
         .or(if is_3d { Some(36) } else { None });
     let steps = args
         .get("steps")
         .and_then(|v| v.as_i64())
-        .map(|v| v as i32);
+        .map(|v| v.clamp(1, 10_000) as i32);
     let step_ms = if let Some(dur) = args.get("duration_ms").and_then(|v| v.as_u64()) {
         let s = steps.unwrap_or(28).max(4) as u64;
         Some((dur / s).clamp(2, 50))
@@ -3894,6 +4971,17 @@ pub(crate) fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)
             "draw_strokes requires 'strokes' ([[[x,y],...]]) or 'shapes' ([{{\"type\":\"circle|arc|rect|polygon|star\",...}}])"
         ));
     }
+    // Unbounded stroke/point counts are unbounded paced mouse work
+    // (100k shapes = hours of drawing). Refuse the whole step so the
+    // planner splits it; never draw a truncated half and call it done.
+    const MAX_STROKES: usize = 512;
+    const MAX_POINTS: usize = 20_000;
+    let points: usize = strokes.iter().map(Vec::len).sum();
+    anyhow::ensure!(
+        strokes.len() <= MAX_STROKES && points <= MAX_POINTS,
+        "draw_strokes has {} strokes / {points} points (max {MAX_STROKES} strokes, {MAX_POINTS} points); split it into multiple draw_strokes steps. Nothing was drawn.",
+        strokes.len()
+    );
     Ok(strokes)
 }
 
@@ -3912,7 +5000,12 @@ fn smart_content_crop_scope(snap: Option<&UiSnapshot>) -> Option<ScreenshotScope
 
     // MS Paint: crop tightly to the painted (or blank) canvas (strips dark backdrop, ribbon & status bar!)
     if proc.contains("mspaint") {
-        if let Ok(shot) = capture_screenshot(ScreenResolution::P360, ScreenshotScope::Window, &[]) {
+        if let Ok(shot) = capture_screenshot_bound(
+            ScreenResolution::P360,
+            ScreenshotScope::Window,
+            &[],
+            Some(snap.window.hwnd),
+        ) {
             if let Some([l, t, right, b]) = shot.painted_canvas() {
                 let cw = (right - l).max(80);
                 let ch = (b - t).max(80);
@@ -4259,6 +5352,11 @@ fn parse_annotation_args(
         .or_else(|| args.get("text"))
         .and_then(|v| v.as_str());
     if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
+        anyhow::ensure!(
+            items.len() <= 128,
+            "annotate_screen has {} items (max 128); split it into multiple calls. Nothing was drawn.",
+            items.len()
+        );
         for item in items {
             if let Some(parsed) = parse_single_annotation(item, last_snap, top_color, top_label, shot_tr) {
                 out.extend(parsed);
@@ -4925,6 +6023,28 @@ pub(crate) fn resolve_scroll_target_detailed(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn step_fence_trips_on_correction_and_hold_not_on_stale_pause() {
+        // A correction/hold spoken mid-step must stop the step before
+        // its next input stage (typing, Enter, held modifiers), not
+        // only a full cancel. The fence is transition-based: a pause
+        // that already predates the step must not abort every later
+        // step of the run.
+        let hub = SteeringHub::new();
+        let fence = super::StepFence::capture(Some(&hub));
+        assert!(fence.trip_reason(Some(&hub)).is_none());
+        hub.set_paused(true); // voice Hold opening: "nahi, ruko"
+        assert!(fence.trip_reason(Some(&hub)).is_some(), "hold mid-step trips");
+        let fence = super::StepFence::capture(Some(&hub));
+        assert!(fence.trip_reason(Some(&hub)).is_none(), "stale pause does not trip");
+        hub.bump_intent_generation(); // harness correction/route fence
+        assert!(fence.trip_reason(Some(&hub)).is_some(), "correction mid-step trips");
+        let fence = super::StepFence::capture(Some(&hub));
+        hub.request_cancel();
+        assert!(fence.trip_reason(Some(&hub)).is_some(), "cancel still trips");
+        assert!(super::StepFence::capture(None).trip_reason(None).is_none());
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn inspect_reports_missing_accessibility_permission() {
@@ -4933,6 +6053,32 @@ mod tests {
         let executor = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
         let result = executor.execute("inspect", &serde_json::json!({}), None, &Default::default()).await;
         assert!(result.err().unwrap().to_string().contains("Accessibility permission is off"));
+    }
+
+    #[test]
+    fn adversarial_model_sizes_are_capped_or_refused_whole() {
+        // Read sizes clamp instead of pulling a whole file/clipboard
+        // into the prompt.
+        let args = serde_json::json!({"max_chars": 1_000_000_000u64, "limit": 99999});
+        assert_eq!(capped_arg(&args, "max_chars", 1500, 20_000), 20_000);
+        assert_eq!(capped_arg(&args, "limit", 5, 20), 20);
+        assert_eq!(capped_arg(&serde_json::json!({}), "max_chars", 1500, 20_000), 1500);
+        // Oversized typed/pasted text is refused whole, never truncated.
+        assert!(ensure_text_within_cap("type_text", &"x".repeat(MAX_TYPED_CHARS)).is_ok());
+        assert!(ensure_text_within_cap("type_text", &"x".repeat(MAX_TYPED_CHARS + 1)).is_err());
+        // 10k shapes refuse whole instead of drawing for hours.
+        let shapes: Vec<_> = (0..10_000)
+            .map(|i| serde_json::json!({"type": "circle", "cx": i, "cy": 0, "r": 10}))
+            .collect();
+        let err = parse_draw_strokes_args(&serde_json::json!({"shapes": shapes}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Nothing was drawn"), "{err}");
+        // A normal drawing still parses.
+        assert!(parse_draw_strokes_args(&serde_json::json!({
+            "strokes": [[[0, 0], [10, 10]]]
+        }))
+        .is_ok());
     }
 
     #[test]
@@ -4958,6 +6104,42 @@ mod tests {
         assert_eq!(action_caption("type_text", &args), "Typing");
         assert_eq!(action_caption("clipboard_write", &args), "Pasting");
         assert_eq!(action_caption("scroll", &args), "Scrolling down");
+        // Executor summaries reach captions, status and traces too:
+        // they must not echo the payload either.
+        assert!(!super::type_text_summary("hunter2secret").contains("hunter2secret"));
+        let url_summary = super::open_url_summary(
+            "https://user:pw@example.com/private?token=abc", false,
+        );
+        assert!(!url_summary.contains("pw") && !url_summary.contains("token"), "{url_summary}");
+        assert!(url_summary.contains("example.com"), "{url_summary}");
+    }
+
+    #[test]
+    fn capture_honesty_note_surfaces_omitted_outlines_and_warnings() {
+        // The cursor counts outlines dropped by the annotate cap and
+        // names partial snippet failures in `warnings`; neither may
+        // be silently dropped on the way to the model.
+        assert_eq!(super::capture_honesty_note(0, &[]), "");
+        let note = super::capture_honesty_note(17, &["snippet PNG save failed: disk full".to_string()]);
+        assert!(note.contains("17"), "{note}");
+        assert!(note.contains("omitted"), "{note}");
+        assert!(note.contains("disk full"), "{note}");
+        // Warning text can embed a save path carrying a secret shape;
+        // the note is model-bound, not a secret channel.
+        let secret = super::capture_honesty_note(0, &["save failed for token=sk-live-abcdef123456".to_string()]);
+        assert!(!secret.contains("sk-live-abcdef123456"), "{secret}");
+    }
+
+    #[test]
+    fn action_caption_redacts_secret_shapes_in_targets() {
+        use super::action_caption;
+        // Control names, tab titles and app targets are free text: a
+        // secret shape inside one must not reach the notch caption.
+        let click = action_caption("click", &serde_json::json!({"name": "Send token=sk-live-abcdef123456"}));
+        assert!(!click.contains("sk-live-abcdef123456"), "{click}");
+        let app = action_caption("open_app", &serde_json::json!({"app": "myapp://auth?token=sk-live-abcdef123456"}));
+        assert!(!app.contains("sk-live-abcdef123456"), "{app}");
+        assert_eq!(action_caption("click", &serde_json::json!({"name": "Send"})), "Clicking Send");
     }
 
     use super::*;
@@ -5085,6 +6267,251 @@ mod tests {
         assert_eq!(click_fallback(true, false, false), ClickFallback::Touch);
         assert!(unsupported_independent_click(ClickFallback::Touch).is_none());
         assert!(unsupported_independent_click(ClickFallback::Pointer).is_none());
+    }
+
+    #[test]
+    fn close_x_clicks_are_rewritten_or_rejected_never_clicked() {
+        let win = buadive_uia::Rect { left: 0, top: 0, right: 1600, bottom: 900 };
+        let rect = |l, t, r, b| buadive_uia::Rect { left: l, top: t, right: r, bottom: b };
+        // Window X at the top-right corner -> window close, browser or not.
+        assert_eq!(
+            close_click_guard("Close", rect(1552, 0, 1600, 32), Some(win), true, false, false),
+            Some(CloseRewrite::CloseWindow)
+        );
+        assert_eq!(
+            close_click_guard("Close", rect(1552, 0, 1600, 32), Some(win), false, false, false),
+            Some(CloseRewrite::CloseWindow)
+        );
+        // Tab X in the strip -> rejected with the safe route.
+        assert!(matches!(
+            close_click_guard("Close", rect(420, 8, 436, 24), Some(win), true, false, false),
+            Some(CloseRewrite::Reject(_))
+        ));
+        // Explicit phrasing rewrites only inside the guard's scope.
+        assert_eq!(
+            close_click_guard("Close tab", rect(420, 8, 436, 24), Some(win), true, false, true),
+            Some(CloseRewrite::CloseTab)
+        );
+        assert_eq!(
+            close_click_guard("Close window", rect(1552, 0, 1600, 32), Some(win), true, false, false),
+            Some(CloseRewrite::CloseWindow)
+        );
+        // In-page Close controls never escalate, whatever they are named:
+        // a small chip/banner X below the strip, an in-page "Close tab" /
+        // "Close window" button, a modal X near (not at) the corner, and
+        // a large button sitting in the corner are all normal clicks.
+        for (name, r) in [
+            ("Close", rect(180, 300, 196, 316)),
+            ("Close tab", rect(700, 500, 780, 536)),
+            ("Close window", rect(700, 500, 820, 536)),
+            ("Close window", rect(420, 8, 520, 40)),
+            ("Close", rect(1500, 60, 1532, 92)),
+            ("Close", rect(1400, 0, 1600, 90)),
+            ("Close tab", rect(420, 300, 436, 316)),
+        ] {
+            assert_eq!(close_click_guard(name, r, Some(win), true, false, false), None, "{name} {r:?}");
+        }
+        // An overlay/dialog X flush with the corner is the dialog's, not
+        // the window's.
+        assert_eq!(
+            close_click_guard("Close", rect(1552, 0, 1600, 32), Some(win), true, true, false),
+            None,
+            "overlay corner Close"
+        );
+        // Page/dialog Close controls are normal clicks: layered, or a
+        // full-size button, or outside a browser entirely.
+        assert_eq!(
+            close_click_guard("Close", rect(420, 8, 436, 24), Some(win), true, true, false),
+            None,
+            "overlay-layer Close"
+        );
+        assert_eq!(
+            close_click_guard("Close", rect(700, 500, 780, 536), Some(win), true, false, false),
+            None,
+            "full-size page Close button"
+        );
+        assert_eq!(
+            close_click_guard("Close", rect(420, 8, 436, 24), Some(win), false, false, false),
+            None,
+            "native app panel Close"
+        );
+        assert_eq!(
+            close_click_guard("Send", rect(1552, 0, 1600, 32), Some(win), true, false, false),
+            None
+        );
+        // No window bounds: outside the guard's scope, a normal click on
+        // the exact resolved element (never an escalation).
+        assert_eq!(close_click_guard("Close", rect(420, 8, 436, 24), None, true, false, false), None);
+
+        // Label variants browsers actually use for the same X.
+        for name in ["Close tab: YouTube", "Close YouTube tab", "Close tab (Ctrl+W)"] {
+            assert_eq!(
+                close_click_guard(name, rect(420, 8, 436, 24), Some(win), true, false, true),
+                Some(CloseRewrite::CloseTab),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            close_click_guard("Close (Ctrl+W)", rect(420, 8, 436, 24), Some(win), true, false, false),
+            Some(CloseRewrite::Reject(_))
+        ));
+        // Page-content closes stay normal clicks even in the strip band.
+        for name in ["Close dialog", "Close menu", "Close panel"] {
+            assert_eq!(
+                close_click_guard(name, rect(420, 8, 436, 24), Some(win), true, false, false),
+                None,
+                "{name}"
+            );
+        }
+        // 200% display scaling: bigger X, taller tab strip, same guard.
+        let win2 = rect(0, 0, 3840, 2160);
+        assert_eq!(
+            close_click_guard("Close", rect(3750, 0, 3840, 64), Some(win2), true, false, false),
+            Some(CloseRewrite::CloseWindow)
+        );
+        assert_eq!(
+            close_click_guard("Close tab", rect(840, 16, 872, 48), Some(win2), true, false, true),
+            Some(CloseRewrite::CloseTab)
+        );
+        assert!(matches!(
+            close_click_guard("Close", rect(840, 16, 872, 48), Some(win2), true, false, false),
+            Some(CloseRewrite::Reject(_))
+        ));
+        // An inactive tab's X must never rewrite to ctrl+w (that closes
+        // the ACTIVE tab): unproven active-tab identity rejects.
+        for name in ["Close tab", "Close tab: YouTube", "Close YouTube tab"] {
+            assert!(matches!(
+                close_click_guard(name, rect(420, 8, 436, 24), Some(win), true, false, false),
+                Some(CloseRewrite::Reject(_))
+            ), "{name} unproven must reject");
+        }
+    }
+
+    #[test]
+    fn active_tab_proof_needs_selected_geometry_or_unique_selected_title() {
+        let rect = buadive_uia::Rect { left: 420, top: 8, right: 436, bottom: 24 };
+        let tab = |title: &str, selected: bool| buadive_uia::BrowserTab {
+            title: title.into(),
+            is_selected: selected,
+            ..Default::default()
+        };
+        // Label names the inactive tab while another is active: no proof.
+        let mut snap = UiSnapshot::default();
+        snap.browser_tabs = vec![tab("Gmail", true), tab("YouTube", false)];
+        assert!(!close_x_is_active_tab(Some(&snap), "Close tab: YouTube", rect));
+        assert!(close_x_is_active_tab(Some(&snap), "Close tab: Gmail", rect));
+        // Duplicate titles are ambiguous even when one is selected.
+        snap.browser_tabs = vec![tab("YouTube", true), tab("YouTube", false)];
+        assert!(!close_x_is_active_tab(Some(&snap), "Close tab: YouTube", rect));
+        // Bare "Close tab" carries no title: geometry must prove it.
+        snap.browser_tabs.clear();
+        assert!(!close_x_is_active_tab(Some(&snap), "Close tab", rect));
+        let mut node = UiNode {
+            id: "e1".into(),
+            role: "tab".into(),
+            name: "Gmail".into(),
+            automation_id: String::new(),
+            value: None,
+            state: Some("selected".into()),
+            rect: buadive_uia::Rect { left: 300, top: 0, right: 460, bottom: 40 },
+            actions: Vec::new(),
+            has_focus: false,
+            is_enabled: true,
+            layer: None,
+            help: None,
+            ancestor: None,
+            dialog_title: None,
+            is_protected: false,
+            runtime_id: Vec::new(),
+        };
+        snap.nodes = vec![node.clone()];
+        assert!(close_x_is_active_tab(Some(&snap), "Close tab", rect));
+        node.state = None;
+        snap.nodes = vec![node];
+        assert!(!close_x_is_active_tab(Some(&snap), "Close tab", rect));
+        assert!(!close_x_is_active_tab(None, "Close tab: Gmail", rect));
+    }
+
+    #[test]
+    fn stale_rescue_only_inside_the_same_window() {
+        assert!(rescue_same_window(Some(42), 42));
+        assert!(!rescue_same_window(Some(42), 43), "another window of the same process");
+        assert!(!rescue_same_window(None, 42), "no observed window");
+        assert!(!rescue_same_window(Some(0), 0));
+        assert!(!rescue_same_window(Some(42), 0));
+    }
+
+    #[test]
+    fn badges_unjudged_points_and_reglide_are_bounded() {
+        assert!(badge_window_matches(42, 42));
+        assert!(!badge_window_matches(42, 43), "badge from another window");
+        assert!(badge_window_matches(0, 43));
+        // Image/visual points on Send/Delete refuse unless the step
+        // itself named that label (then consent already asked).
+        assert!(unjudged_consequential(None, "Send"));
+        assert!(unjudged_consequential(Some("button"), "Delete"));
+        assert!(!unjudged_consequential(Some("Send"), "Send"));
+        // A point the identity target overrides never lands, so it is
+        // not refused; a point that will land on Send is, even when a
+        // badge number rode along in the same step.
+        assert!(!unjudged_point_refused(None, "Send", true));
+        assert!(unjudged_point_refused(None, "Send", false));
+        assert!(!unjudged_point_refused(Some("Send"), "Send", false));
+        assert!(!unjudged_consequential(None, "OK"));
+        // Re-glide only when the live centre actually moved.
+        assert!(!needs_reglide(Some((100, 100)), (108, 104)));
+        assert!(needs_reglide(Some((100, 100)), (200, 100)));
+        assert!(needs_reglide(None, (100, 100)));
+        // Out-of-range planner coordinates refuse instead of wrapping
+        // onto another monitor.
+        assert!(parse_drag_request(
+            &serde_json::json!({"from_x": 0, "from_y": 0, "to_x": 9_999_999_999i64, "to_y": 0}),
+            None
+        )
+        .is_err());
+        let node = |l: i32, t: i32| UiNode {
+            name: "Delete".into(),
+            role: "btn".into(),
+            rect: buadive_uia::Rect { left: l, top: t, right: l + 80, bottom: t + 32 },
+            ..Default::default()
+        };
+        assert!(rescue_near(&node(100, 100), &node(120, 110)));
+        assert!(!rescue_near(&node(100, 100), &node(100, 900)), "another row's Delete");
+    }
+
+    #[test]
+    fn visible_mode_prefers_hardware_click_only_where_safe() {
+        // Verified clickable roles in visible mode: real click.
+        for role in ["btn", "link", "tab", "menu", "chk", "rad", "item", "edit", "combo"] {
+            assert!(
+                prefer_hardware_click(false, false, false, role, false, false, true),
+                "{role}"
+            );
+        }
+        // Containers/text keep UIA (centre may hit a child).
+        for role in ["group", "text", "doc", "pane", "custom", "slider"] {
+            assert!(
+                !prefer_hardware_click(false, false, false, role, false, false, true),
+                "{role}"
+            );
+        }
+        // Pointer-independent: never hardware for a plain click.
+        assert!(!prefer_hardware_click(true, false, false, "btn", true, false, true));
+        // Double/right always hardware (independent mode rejects them later).
+        assert!(prefer_hardware_click(true, true, false, "btn", false, false, true));
+        assert!(prefer_hardware_click(false, false, true, "group", false, false, true));
+        // Unverified: only the legacy Chromium stub roles go hardware.
+        assert!(prefer_hardware_click(false, false, false, "item", true, false, false));
+        assert!(!prefer_hardware_click(false, false, false, "btn", true, false, false));
+        assert!(!prefer_hardware_click(false, false, false, "item", false, false, false));
+    }
+
+    #[test]
+    fn keyboard_input_requires_the_observed_foreground_window() {
+        assert!(foreground_matches(42, Some(42)));
+        assert!(!foreground_matches(42, Some(7)), "user switched windows");
+        assert!(!foreground_matches(42, None), "no foreground window");
+        assert!(foreground_matches(0, Some(7)), "no observed window: legacy path");
     }
 
     #[test]
@@ -5487,8 +6914,9 @@ async fn ground_visual_foveated(
             width: crop_rect.2 - crop_rect.0,
             height: crop_rect.3 - crop_rect.1,
         };
+        let stage1_hwnd = shot.hwnd;
         if let Ok(Ok(zoom_shot)) = tokio::task::spawn_blocking(move || {
-            capture_screenshot(ScreenResolution::P480, scope, &[])
+            capture_screenshot_bound(ScreenResolution::P480, scope, &[], stage1_hwnd)
         })
         .await
         {
