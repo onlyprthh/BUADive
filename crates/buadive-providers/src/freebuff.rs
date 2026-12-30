@@ -3,7 +3,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use buadive_core::ByokConfig;
 use serde_json::{json, Value};
 use std::{process::Stdio, time::Duration};
-use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, process::Command, time::timeout};
 
 pub const MODEL: &str = "google/gemini-3.1-flash-lite";
 
@@ -77,20 +77,44 @@ async fn invoke(config: &ByokConfig, mut request: Value) -> Result<String> {
     timeout(Duration::from_secs(90), async {
         let mut child = cmd.spawn().context("Starting Codebuff SDK")?;
         let mut input = child.stdin.take().context("Missing SDK input")?;
-        input.write_all(&serde_json::to_vec(&request)?).await?;
-        drop(input);
-        let output = child.wait_with_output().await?;
-        if output.status.code() == Some(2) {
+        let stdout = child.stdout.take().context("Missing SDK output")?;
+        let payload = serde_json::to_vec(&request)?;
+        // Write and read concurrently, output bounded: writing the
+        // whole request (screenshots included) before reading let a
+        // child that answers early deadlock on a full pipe, and
+        // wait_with_output buffered its reply without any cap.
+        const MAX_SDK_REPLY_BYTES: u64 = 1024 * 1024;
+        let write = async move {
+            input.write_all(&payload).await?;
+            input.shutdown().await
+        };
+        let read = async move {
+            let mut buf = Vec::new();
+            stdout
+                .take(MAX_SDK_REPLY_BYTES + 1)
+                .read_to_end(&mut buf)
+                .await?;
+            Ok::<_, std::io::Error>(buf)
+        };
+        let (written, read) = tokio::join!(write, read);
+        written?;
+        let stdout = read?;
+        ensure!(
+            stdout.len() as u64 <= MAX_SDK_REPLY_BYTES,
+            "Codebuff reply exceeded {MAX_SDK_REPLY_BYTES} bytes; cancelling"
+        );
+        let status = child.wait().await?;
+        if status.code() == Some(2) {
             return Err(anyhow!(
                 "Install @codebuff/sdk in ~/.buadive/freebuff (see README)"
             ));
         }
         ensure!(
-            output.status.success(),
+            status.success(),
             "Codebuff request failed. Check API key, model and credits."
         );
         let reply: String =
-            serde_json::from_slice(&output.stdout).context("Invalid Codebuff reply")?;
+            serde_json::from_slice(&stdout).context("Invalid Codebuff reply")?;
         ensure!(!reply.trim().is_empty(), "Empty Codebuff reply");
         Ok(reply)
     })

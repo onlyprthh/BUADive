@@ -50,21 +50,31 @@ fn endpoint_fingerprint(kind: &ProviderKind, byok: &ByokConfig) -> u64 {
     let mut h = DefaultHasher::new();
     kind.id().hash(&mut h);
     match kind {
-        ProviderKind::OpenAiByok => {
-            byok.openai_base_url.trim().hash(&mut h);
-            byok.openai_api_key.trim().hash(&mut h);
-        }
-        ProviderKind::NvidiaByok => {
-            byok.nvidia_base_url.trim().hash(&mut h);
-            byok.nvidia_api_key.trim().hash(&mut h);
+        // The effective credential/endpoint the transport will send,
+        // not the raw fields: a stranded nvapi- key in the OpenAI
+        // fields is NVIDIA's key, and an empty base means the hosted
+        // default — fingerprinting raw fields missed the first (a
+        // key change kept stale readiness) and split the second.
+        ProviderKind::OpenAiByok | ProviderKind::NvidiaByok => {
+            if let Some((key, base, _)) = byok.openai_compatible(kind) {
+                base.trim_end_matches('/').hash(&mut h);
+                key.hash(&mut h);
+            }
         }
         ProviderKind::AnthropicByok => {
-            byok.anthropic_base_url.trim().hash(&mut h);
+            let base = byok.anthropic_base_url.trim().trim_end_matches('/');
+            if base.is_empty() { "https://api.anthropic.com" } else { base }.hash(&mut h);
             byok.anthropic_api_key.trim().hash(&mut h);
         }
         ProviderKind::FreebuffByok => byok.freebuff_api_key.trim().hash(&mut h),
         ProviderKind::GeminiByok => {
-            byok.gemini_base_url.trim().hash(&mut h);
+            let base = byok.gemini_base_url.trim().trim_end_matches('/');
+            if base.is_empty() {
+                "https://generativelanguage.googleapis.com"
+            } else {
+                base
+            }
+            .hash(&mut h);
             byok.gemini_api_key.trim().hash(&mut h);
         }
         _ => {}
@@ -79,6 +89,15 @@ struct ReadyEntry {
 }
 
 type InflightOutcome = Option<Result<u64, String>>;
+
+/// Prefix marking a probe that DEFERRED to a live turn instead of
+/// running (see `ProviderEngine::ensure_ready`). Deferral is not a
+/// failure: the probe never sent a request, so it must not invalidate
+/// cached readiness — a live turn completing during the deferral
+/// refreshes the cache via `mark_ready`, and treating the deferred
+/// probe as a failure would wipe that fresh entry and force a
+/// quota-spending re-probe next turn.
+pub(crate) const DEFERRED_PROBE_PREFIX: &str = "Model check deferred";
 
 /// Short-TTL scoped readiness cache with single-flight coalescing.
 ///
@@ -200,9 +219,23 @@ impl ReadinessCache {
             tx: leader_tx,
         };
 
-        let result = probe().await;
+        // An empty error string is not a diagnosis: a probe that
+        // failed with the empty-Ok reply signal (or any blank
+        // failure) must surface named, never as a blank UI error.
+        // Normalizing here covers every probe caller at the one
+        // choke point they all pass through.
+        let result = probe().await.map_err(|e| {
+            if e.trim().is_empty() {
+                "Model check failed: the model returned an empty reply.".to_string()
+            } else {
+                e
+            }
+        });
         match &result {
             Ok(ms) => self.mark_ready(key.clone(), *ms),
+            // Deferred probes never ran: leave any cached entry (fresh
+            // or not) exactly as it was. Real failures still invalidate.
+            Err(e) if e.starts_with(DEFERRED_PROBE_PREFIX) => {}
             Err(_) => self.invalidate_key(&key),
         }
         self.inflight.lock().remove(&key);
@@ -288,6 +321,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_probe_does_not_invalidate_cached_readiness() {
+        // Race the deferral fix exists for: a probe defers to a live
+        // turn, the turn completes and refreshes the cache via
+        // mark_ready, then the deferred probe returns its Err. That
+        // Err must not wipe the fresh entry (it would force a
+        // quota-spending re-probe next turn); a real failure must.
+        let cache = ReadinessCache::new();
+        let byok = ByokConfig::default();
+        let key = ReadinessKey::build(
+            ProviderKind::NvidiaByok,
+            None,
+            &byok,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ReasoningEffort::None,
+            0,
+        );
+        let marking = cache.clone();
+        let mark_key = key.clone();
+        let res = cache
+            .check_coalesced(key.clone(), Duration::from_secs(60), || async move {
+                marking.mark_ready(mark_key, 123);
+                Err(format!("{DEFERRED_PROBE_PREFIX} while a turn is running"))
+            })
+            .await;
+        assert!(res.is_err(), "deferral still surfaces as Err to the caller");
+        assert_eq!(
+            cache.fresh_ready(&key, Duration::from_secs(60)),
+            Some(123),
+            "deferred probe wiped the live turn's fresh readiness entry"
+        );
+
+        cache.invalidate_key(&key);
+        let marking = cache.clone();
+        let mark_key = key.clone();
+        let res = cache
+            .check_coalesced(key.clone(), Duration::from_secs(60), || async move {
+                marking.mark_ready(mark_key, 456);
+                Err("HTTP 401 unauthorized".to_string())
+            })
+            .await;
+        assert!(res.is_err());
+        assert!(
+            cache.fresh_ready(&key, Duration::from_secs(60)).is_none(),
+            "a real probe failure must still invalidate cached readiness"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_probe_is_never_cached_as_ready() {
         let cache = ReadinessCache::new();
         let mut byok = ByokConfig::default();
@@ -307,5 +388,51 @@ mod tests {
             .await;
         assert!(res.is_err());
         assert!(cache.fresh_ready(&key, Duration::from_secs(60)).is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_probe_error_is_never_surfaced_as_an_empty_string() {
+        // An empty/whitespace probe failure (the empty-Ok reply
+        // signal reaching ensure_ready as Err(text)) must surface as
+        // a diagnosis, not a blank error the UI renders as nothing.
+        let cache = ReadinessCache::new();
+        let byok = ByokConfig::default();
+        for raw in ["", "   ", "\n\t"] {
+            let key = ReadinessKey::build(
+                ProviderKind::NvidiaByok,
+                None,
+                &byok,
+                "m",
+                ReasoningEffort::None,
+                0,
+            );
+            let err = cache
+                .check_coalesced(key, Duration::from_secs(60), || async {
+                    Err(raw.to_string())
+                })
+                .await
+                .unwrap_err();
+            assert!(!err.trim().is_empty(), "empty error surfaced for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_uses_the_effective_nvidia_credentials() {
+        // A stranded nvapi- key in the OpenAI fields is the credential
+        // NVIDIA actually sends (openai_compatible); changing it must
+        // invalidate readiness, and spelling the default endpoint
+        // explicitly must not.
+        let mut a = ByokConfig::default();
+        a.openai_api_key = "nvapi-first".into();
+        let mut b = a.clone();
+        b.openai_api_key = "nvapi-second".into();
+        let ka = ReadinessKey::build(ProviderKind::NvidiaByok, None, &a, "m", ReasoningEffort::None, 0);
+        let kb = ReadinessKey::build(ProviderKind::NvidiaByok, None, &b, "m", ReasoningEffort::None, 0);
+        assert_ne!(ka.endpoint_fingerprint, kb.endpoint_fingerprint);
+        let mut c = ByokConfig::default();
+        c.nvidia_api_key = "nvapi-first".into();
+        c.nvidia_base_url = buadive_core::config::NVIDIA_BASE_URL.into();
+        let kc = ReadinessKey::build(ProviderKind::NvidiaByok, None, &c, "m", ReasoningEffort::None, 0);
+        assert_eq!(ka.endpoint_fingerprint, kc.endpoint_fingerprint);
     }
 }

@@ -189,16 +189,19 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             }
             models
         }
+        // No "none": the Grok CLI has no off switch we can send, so
+        // Low is the honest floor (see ProviderKind::supported_efforts).
         ProviderKind::Grok => vec![
-            ModelInfo { id: "grok-4.7".into(), name: "Grok 4.7".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "grok-4.6".into(), name: "Grok 4.6".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "grok-4.7".into(), name: "Grok 4.7".into(), description: "".into(), supported_efforts: effort_4() },
+            ModelInfo { id: "grok-4.6".into(), name: "Grok 4.6".into(), description: "".into(), supported_efforts: effort_4() },
         ],
         ProviderKind::Kiro => vec![
             ModelInfo { id: "auto".into(), name: "Auto".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "claude-haiku-4.5".into(), name: "Claude Haiku 4.5".into(), description: "".into(), supported_efforts: effort_none() },
         ],
+        // Pi honours --thinking off, so "none" is real here.
         ProviderKind::Pi => vec![
-            ModelInfo { id: "default".into(), name: "Default".into(), description: "".into(), supported_efforts: effort_3() },
+            ModelInfo { id: "default".into(), name: "Default".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into(), "medium".into(), "high".into()] },
         ],
         ProviderKind::OpenAiByok => vec![
             ModelInfo { id: "gpt-5.4-mini".into(), name: "GPT-5.4 Mini".into(), description: "Fast multimodal".into(), supported_efforts: effort_none() },
@@ -214,13 +217,13 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
             ModelInfo { id: "nvidia/nemotron-3.5-lightning-30b-a3b".into(), name: "Nemotron 3.5 Lightning 30B".into(), description: "Fast, text only".into(), supported_efforts: effort_nvidia() },
         ],
         ProviderKind::AnthropicByok => vec![
-            ModelInfo { id: "claude-opus-5-6".into(), name: "Claude Opus 5.6".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "claude-sonnet-5-6".into(), name: "Claude Sonnet 5.6".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "claude-fable-5-2".into(), name: "Claude Fable 5.2".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: effort_none() },
-            ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: "".into(), supported_efforts: effort_none() },
+            ModelInfo { id: "claude-opus-5-6".into(), name: "Claude Opus 5.6".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into()] },
+            ModelInfo { id: "claude-sonnet-5-6".into(), name: "Claude Sonnet 5.6".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into()] },
+            ModelInfo { id: "claude-fable-5-2".into(), name: "Claude Fable 5.2".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into()] },
+            ModelInfo { id: "claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into()] },
+            ModelInfo { id: "claude-opus-5-5".into(), name: "Claude Opus 5.5".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into()] },
+            ModelInfo { id: "claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into()] },
+            ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: "".into(), supported_efforts: vec!["none".into(), "low".into()] },
         ],
         ProviderKind::FreebuffByok => vec![ModelInfo { id: crate::freebuff::MODEL.into(), name: "Gemini 3.1 Flash Lite".into(), description: "Codebuff API credits".into(), supported_efforts: effort_none() }],
         ProviderKind::GeminiByok => vec![
@@ -445,16 +448,16 @@ async fn account_status(
     };
 
     let signed_in = login.as_ref().map(|v|v.0);
-    let (supports_effort, effort_levels) = match kind {
-        ProviderKind::Antigravity => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Codex => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Claude => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::Grok => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ProviderKind::OpenCode | ProviderKind::Pi => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into()]),
-        ProviderKind::NvidiaByok => (true, vec!["none".into(), "low".into(), "high".into()]),
-        ProviderKind::OpenAiByok | ProviderKind::GeminiByok => (true, vec!["none".into(), "low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        _ => (false, vec![]),
-    };
+    // Single source of truth: core's supported_efforts is what the
+    // wire can honour (ACP Antigravity/OpenCode floor at Low, so no
+    // "none" is claimed here either). A second hand-kept list here
+    // drifted and advertised "none" for exactly those providers.
+    let effort_levels: Vec<String> = kind
+        .supported_efforts()
+        .iter()
+        .map(|e| e.as_str().to_string())
+        .collect();
+    let supports_effort = !effort_levels.is_empty();
     let supports_vision = !matches!(kind, ProviderKind::Grok | ProviderKind::Kiro | ProviderKind::Pi);
 
     let mut models = fallback_models(&kind);
@@ -902,6 +905,20 @@ mod tests {
         for m in &models {
             assert_eq!(m.supported_efforts, ["none", "low", "high"], "{}", m.id);
         }
+    }
+    #[test]
+    fn acp_fallback_models_never_claim_none_effort() {
+        // The wire floors None at Low for ACP providers; no fallback
+        // model may advertise "none" the UI would offer as Off.
+        for kind in [ProviderKind::Antigravity, ProviderKind::OpenCode] {
+            for m in fallback_models(&kind) {
+                assert!(!m.supported_efforts.iter().any(|e| e == "none"),
+                    "{kind:?} {} claims none: {:?}", m.id, m.supported_efforts);
+            }
+            assert!(!kind.supported_efforts().contains(&buadive_core::ReasoningEffort::None));
+        }
+        // Pi honours --thinking off: its fallback must offer none.
+        assert!(fallback_models(&ProviderKind::Pi)[0].supported_efforts.iter().any(|e| e == "none"));
     }
     #[cfg(target_os = "linux")]
     #[test]

@@ -133,8 +133,16 @@ impl LocalReflexClient {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(6))
+            // Loopback only: a redirect from whatever answered on
+            // that port must not carry the prompt/screenshot off-box.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("bare reqwest client with no redirects must build")
+            });
         Self {
             server: Arc::new(Mutex::new(None)),
             http,

@@ -162,10 +162,20 @@ pub async fn run_cli_turn_with_opts(
                 "--prompt-file".into(),
                 prompt_file.to_string_lossy().to_string(),
             ]);
-            if req.effort != ReasoningEffort::None {
-                args.push("--reasoning-effort".into());
-                args.push(req.effort.as_str().into());
-            }
+            // Always send it: omitting the flag leaves Grok's default
+            // thinking on, so a stored None (ultra-fast preset, another
+            // provider's value) silently ran at default effort. Grok
+            // has no off switch; Low is the floor and is what the UI
+            // offers (ProviderKind::supported_efforts).
+            args.push("--reasoning-effort".into());
+            args.push(
+                if req.effort == ReasoningEffort::None {
+                    "low"
+                } else {
+                    req.effort.as_str()
+                }
+                .into(),
+            );
             if let Some((ref sid, resuming)) = opts.resume_session {
                 if resuming {
                     args.push("--resume".into());
@@ -343,10 +353,11 @@ pub async fn run_byok_turn(
     let started = Instant::now();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .redirect(crate::byok::credential_redirect_policy())
         .build()?;
 
-    let raw_text = match kind {
-        ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &[]).await?.0,
+    let (raw_text, thoughts) = match kind {
+        ProviderKind::FreebuffByok => crate::freebuff::send(byok, req, &[]).await?,
         ProviderKind::OpenAiByok | ProviderKind::NvidiaByok => {
             let (key, base, label) = byok
                 .openai_compatible(kind)
@@ -354,46 +365,54 @@ pub async fn run_byok_turn(
             if key.is_empty() {
                 return Err(anyhow!("{label} API key is empty — set it in Settings"));
             }
-            let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
-            // Text-only NVIDIA models reject turns carrying screenshot parts.
-            let images: &[crate::types::ChatImage] =
-                if crate::byok::model_accepts_images(&req.model) { &req.images } else { &[] };
-            for img in images {
-                user_parts.push(json!({
-                    "type": "image_url",
-                    "image_url": { "url": format!("data:{};base64,{}", img.mime_type, img.base64_data) }
-                }));
+            // Text-only NVIDIA models reject turns carrying screenshot
+            // parts; capture notes claiming a frame is attached go too, and
+            // a text-only turn is a plain string, not a parts array some
+            // gateways reject on text-only models.
+            let accepts = crate::byok::model_accepts_images(kind, &req.model);
+            let user_content = if req.images.is_empty() || !accepts {
+                let prompt = if accepts {
+                    req.prompt.clone()
+                } else {
+                    crate::byok::strip_capture_notes(&req.prompt)
+                };
+                json!(prompt)
+            } else {
+                let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
+                for img in &req.images {
+                    // Same truthful shaping as the warm client: NIM
+                    // parts carry no undocumented detail field.
+                    user_parts.push(crate::byok::image_url_part(kind, &req.model, img));
+                }
+                json!(user_parts)
+            };
+            let mut messages = Vec::with_capacity(2);
+            if !req.system_prompt.is_empty() {
+                messages.push(json!({ "role": "system", "content": req.system_prompt }));
             }
+            messages.push(json!({ "role": "user", "content": user_content }));
             let body = crate::byok::openai_chat_body(
                 kind,
                 &req.model,
                 req.effort,
                 &req.prompt,
-                vec![
-                    json!({ "role": "system", "content": req.system_prompt }),
-                    json!({ "role": "user", "content": user_parts }),
-                ],
+                messages,
                 false,
             );
             let mut request = http
-                .post(format!("{}/chat/completions", base))
+                .post(crate::byok::endpoint_url(base, "/chat/completions"))
                 .bearer_auth(key)
                 .header("User-Agent", crate::byok::buadive_user_agent())
                 .json(&body);
             if crate::byok::is_opencode_gateway(base) {
                 request = request.header("x-opencode-session", format!("ses_{}", uuid::Uuid::new_v4().simple()));
             }
-            let resp = request.send().await?;
-            let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
-            let text = resp.pointer("/choices/0/message/content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            crate::byok::ensure_not_length_truncated(
-                crate::byok::openai_finish_reason(&resp).as_deref(),
-                &text,
-            )?;
-            text
+            let resp = request.send().await.map_err(crate::byok::transport_error)?;
+            let resp: Value = crate::byok::read_json_bounded(
+                crate::byok::ensure_success(resp, key).await?,
+            )
+            .await?;
+            crate::byok::non_stream_reply(&resp, crate::byok::SseVendor::OpenAi, key)?
         }
         ProviderKind::AnthropicByok => {
             if byok.anthropic_api_key.trim().is_empty() {
@@ -404,12 +423,8 @@ pub async fn run_byok_turn(
             } else {
                 byok.anthropic_base_url.trim_end_matches('/')
             };
-            let endpoint = if base.ends_with("/v1") {
-                format!("{}/messages", base)
-            } else {
-                format!("{}/v1/messages", base)
-            };
-            let mut content = vec![json!({ "type": "text", "text": req.prompt })];
+            let endpoint = crate::byok::versioned_endpoint_url(base, "/messages");
+            let mut content = Vec::with_capacity(req.images.len() + 1);
             for img in &req.images {
                 content.push(json!({
                     "type": "image",
@@ -420,12 +435,19 @@ pub async fn run_byok_turn(
                     }
                 }));
             }
+            content.push(json!({ "type": "text", "text": req.prompt }));
             let mut body = json!({
                 "model": req.model,
-                "max_tokens": 1024,
-                "system": req.system_prompt,
+                "max_tokens": if req.effort == ReasoningEffort::None {
+                    crate::byok::byok_max_output_tokens(&req.prompt)
+                } else {
+                    4096
+                },
                 "messages": [{ "role": "user", "content": content }]
             });
+            if !req.system_prompt.is_empty() {
+                body["system"] = json!(req.system_prompt);
+            }
             if req.effort == ReasoningEffort::None {
                 body["thinking"] = json!({ "type": "disabled" });
             }
@@ -436,17 +458,13 @@ pub async fn run_byok_turn(
                 .header("anthropic-version", "2023-06-01")
                 .json(&body)
                 .send()
-                .await?;
-            let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
-            let text = resp.pointer("/content/0/text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            crate::byok::ensure_not_length_truncated(
-                crate::byok::anthropic_finish_reason(&resp).as_deref(),
-                &text,
-            )?;
-            text
+                .await
+                .map_err(crate::byok::transport_error)?;
+            let resp: Value = crate::byok::read_json_bounded(
+                crate::byok::ensure_success(resp, key).await?,
+            )
+            .await?;
+            crate::byok::non_stream_reply(&resp, crate::byok::SseVendor::Anthropic, key)?
         }
         ProviderKind::GeminiByok => {
             if byok.gemini_api_key.trim().is_empty() {
@@ -466,16 +484,22 @@ pub async fn run_byok_turn(
                     }
                 }));
             }
-            let body = json!({
-                "system_instruction": { "parts": [{ "text": req.system_prompt }] },
+            let mut body = json!({
                 "contents": [{ "role": "user", "parts": parts }],
                 "generationConfig": crate::byok::gemini_generation_config(&req.model, req.effort)
             });
-            let url = format!(
-                "{}/v1beta/models/{}:generateContent",
-                base,
-                req.model
-            );
+            if !req.system_prompt.is_empty() {
+                body["system_instruction"] = json!({ "parts": [{ "text": req.system_prompt }] });
+            }
+            if req.effort == ReasoningEffort::None {
+                body["generationConfig"]["responseMimeType"] = json!("application/json");
+                body["generationConfig"]["maxOutputTokens"] =
+                    json!(crate::byok::byok_max_output_tokens(&req.prompt));
+            }
+            // One encoded path segment, like the warm client: a raw
+            // model string here could traverse to another endpoint
+            // or inject query parameters into the keyed request.
+            let url = crate::byok::gemini_model_url(base, &req.model, "generateContent", None);
             let key = byok.gemini_api_key.trim();
             let resp = http
                 .post(url)
@@ -483,35 +507,37 @@ pub async fn run_byok_turn(
                 .header("x-goog-api-key", key)
                 .json(&body)
                 .send()
-                .await?;
-            let resp: Value = crate::byok::ensure_success(resp, key).await?.json().await?;
-            let text = resp.pointer("/candidates/0/content/parts/0/text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            crate::byok::ensure_not_length_truncated(
-                crate::byok::gemini_finish_reason(&resp).as_deref(),
-                &text,
-            )?;
-            text
+                .await
+                .map_err(crate::byok::transport_error)?;
+            let resp: Value = crate::byok::read_json_bounded(
+                crate::byok::ensure_success(resp, key).await?,
+            )
+            .await?;
+            crate::byok::non_stream_reply(&resp, crate::byok::SseVendor::Gemini, key)?
         }
         _ => return Err(anyhow!("not a BYOK provider")),
     };
 
     Ok(TurnResponse {
         raw_text,
-        thoughts: String::new(),
+        thoughts,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
 fn redact_secret(text: &str, secret: &str) -> String {
-    let s = secret.trim();
-    if s.len() >= 4 {
-        text.replace(s, "[REDACTED]")
-    } else {
-        text.to_string()
-    }
+    crate::byok::redact_secret(text, secret)
+}
+
+/// Bounded error-body snippet for connection-test failures: reading
+/// the whole body to keep 120 chars lets a hostile gateway buffer
+/// unbounded memory into a settings screen.
+async fn error_snippet(resp: reqwest::Response, key: &str) -> String {
+    let bytes = crate::byok::read_body_bounded(resp).await.unwrap_or_default();
+    redact_secret(&String::from_utf8_lossy(&bytes), key)
+        .chars()
+        .take(120)
+        .collect()
 }
 
 /// A ping reply must carry non-empty content: an empty 200 (thinking ate a
@@ -520,26 +546,18 @@ async fn check_ping_reply(resp: reqwest::Response, key: &str, model: &str) -> Re
     let resp = crate::byok::ensure_success(resp, key)
         .await
         .with_context(|| format!("The key works, but {model} did not answer"))?;
-    let body: Value = resp.json().await.unwrap_or(Value::Null);
-    let text = body
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            body.get("content").and_then(|c| c.as_array()).map(|blocks| {
-                blocks.iter().filter_map(|b| b.get("text").and_then(|t| t.as_str())).collect()
-            })
-        })
-        .or_else(|| {
-            body.pointer("/candidates/0/content/parts").and_then(|parts| parts.as_array()).map(|parts| {
-                parts
-                    .iter()
-                    .filter(|part| part.get("thought").and_then(|t| t.as_bool()) != Some(true))
-                    .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
+    let body: Value = crate::byok::read_json_bounded(resp).await.unwrap_or(Value::Null);
+    // Same extraction as a real turn, per vendor shape: thinking blocks,
+    // thought parts and content-parts arrays must not read as empty.
+    let text = [
+        crate::byok::SseVendor::OpenAi,
+        crate::byok::SseVendor::Anthropic,
+        crate::byok::SseVendor::Gemini,
+    ]
+    .iter()
+    .map(|vendor| crate::byok::extract_non_stream(&body, *vendor).0)
+    .find(|t| !t.trim().is_empty())
+    .unwrap_or_default();
     let finish = crate::byok::openai_finish_reason(&body)
         .or_else(|| crate::byok::anthropic_finish_reason(&body))
         .or_else(|| crate::byok::gemini_finish_reason(&body));
@@ -555,6 +573,7 @@ pub async fn test_byok_connection(
     let started = Instant::now();
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .redirect(crate::byok::credential_redirect_policy())
         .build()?;
 
     match kind {
@@ -566,15 +585,16 @@ pub async fn test_byok_connection(
                 return Err(anyhow!("Enter an {label} API key first"));
             }
             let resp = http
-                .get(format!("{}/models", base))
+                .get(crate::byok::endpoint_url(base, "/models"))
                 .bearer_auth(key)
                 .header("User-Agent", crate::byok::buadive_user_agent())
                 .send()
                 .await
-                .with_context(|| format!("Failed to reach {}/models", base))?;
+                .map_err(crate::byok::transport_error)
+                .with_context(|| format!("Failed to reach {}", crate::byok::display_endpoint(base, "/models")))?;
             let status = resp.status();
             if status.is_success() {
-                let json: Value = resp.json().await.unwrap_or(Value::Null);
+                let json: Value = crate::byok::read_json_bounded(resp).await.unwrap_or(Value::Null);
                 let count = json.get("data").and_then(|d| d.as_array()).map_or(0, |a| a.len());
                 // Listing models does not prove this key can run the selected
                 // one (NVIDIA NIM lists far more than a key may use), so ask it.
@@ -582,7 +602,7 @@ pub async fn test_byok_connection(
                 if !model.is_empty() {
                     let asked = Instant::now();
                     let ping = http
-                        .post(format!("{}/chat/completions", base))
+                        .post(crate::byok::endpoint_url(base, "/chat/completions"))
                         .bearer_auth(key)
                         .header("User-Agent", crate::byok::buadive_user_agent())
                         // Hosted models can cold-start for most of a minute.
@@ -596,7 +616,7 @@ pub async fn test_byok_connection(
                             if e.is_timeout() {
                                 anyhow!("The key works, but {model} gave no answer in 45 seconds. Try again or pick another model.")
                             } else {
-                                anyhow!("The key works, but {model} did not answer: {e:#}")
+                                anyhow!("The key works, but {model} did not answer: {:#}", crate::byok::transport_error(e))
                             }
                         })?;
                     check_ping_reply(ping, key, model).await?;
@@ -616,24 +636,24 @@ pub async fn test_byok_connection(
             if status.as_u16() == 404 || status.as_u16() == 405 {
                 let ping_model = if model.trim().is_empty() { "gpt-4.1-mini" } else { model.trim() };
                 let mut ping = http
-                    .post(format!("{}/chat/completions", base))
+                    .post(crate::byok::endpoint_url(base, "/chat/completions"))
                     .bearer_auth(key)
                     .header("User-Agent", crate::byok::buadive_user_agent())
                     .json(&crate::byok::openai_ping_body(kind, ping_model));
                 if crate::byok::is_opencode_gateway(base) {
                     ping = ping.header("x-opencode-session", format!("ses_{}", uuid::Uuid::new_v4().simple()));
                 }
-                let r2 = ping.send().await?;
+                let r2 = ping.send().await.map_err(crate::byok::transport_error)?;
                 if r2.status().is_success() {
                     check_ping_reply(r2, key, ping_model).await?;
                     return Ok(format!("Connected · {}ms ({})", started.elapsed().as_millis(), ping_model));
                 }
                 let st2 = r2.status();
-                let txt2 = redact_secret(&r2.text().await.unwrap_or_default(), key);
-                return Err(anyhow!("HTTP {} · {}", st2.as_u16(), txt2.chars().take(120).collect::<String>()));
+                let txt2 = error_snippet(r2, key).await;
+                return Err(anyhow!("HTTP {} · {}", st2.as_u16(), txt2));
             }
-            let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
-            Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
+            let body = error_snippet(resp, key).await;
+            Err(anyhow!("HTTP {} · {}", status.as_u16(), body))
         }
         ProviderKind::AnthropicByok => {
             let key = byok.anthropic_api_key.trim();
@@ -645,43 +665,49 @@ pub async fn test_byok_connection(
             } else {
                 byok.anthropic_base_url.trim_end_matches('/')
             };
-            let url = if base.ends_with("/v1") {
-                format!("{}/models", base)
-            } else {
-                format!("{}/v1/models", base)
-            };
+            let url = crate::byok::versioned_endpoint_url(base, "/models");
             let resp = http
                 .get(&url)
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01")
                 .send()
                 .await
-                .with_context(|| format!("Failed to reach {}", url))?;
+                .map_err(crate::byok::transport_error)
+                .with_context(|| format!("Failed to reach {}", crate::byok::display_endpoint(&url, "")))?;
             let status = resp.status();
             if status.is_success() {
-                let json: Value = resp.json().await.unwrap_or(Value::Null);
+                let json: Value = crate::byok::read_json_bounded(resp).await.unwrap_or(Value::Null);
                 let count = json.get("data").and_then(|d| d.as_array()).map_or(0, |a| a.len());
                 // Listing models does not prove this key can run the selected
                 // one (NVIDIA NIM lists far more than a key may use), so ask it.
                 let model = model.trim();
                 if !model.is_empty() {
                     let asked = Instant::now();
+                    // Anthropic speaks /v1/messages with x-api-key, not
+                    // OpenAI chat/completions with a bearer token: the
+                    // copy-pasted OpenAI ping could never succeed here
+                    // and sent the Anthropic key in the wrong header.
+                    let messages_url = crate::byok::versioned_endpoint_url(base, "/messages");
                     let ping = http
-                        .post(format!("{}/chat/completions", base))
-                        .bearer_auth(key)
-                        .header("User-Agent", crate::byok::buadive_user_agent())
-                        // Hosted models can cold-start for most of a minute.
+                        .post(messages_url)
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01")
                         .timeout(Duration::from_secs(45))
-                        // No-think ping: a thinking model under a tiny cap
-                        // returns empty content and proves nothing.
-                        .json(&crate::byok::openai_ping_body(kind, model))
+                        // No-think ping under a tiny cap, like a real
+                        // effort-None turn.
+                        .json(&json!({
+                            "model": model,
+                            "max_tokens": 64,
+                            "thinking": { "type": "disabled" },
+                            "messages": [{ "role": "user", "content": "Reply with OK." }]
+                        }))
                         .send()
                         .await
                         .map_err(|e| {
                             if e.is_timeout() {
                                 anyhow!("The key works, but {model} gave no answer in 45 seconds. Try again or pick another model.")
                             } else {
-                                anyhow!("The key works, but {model} did not answer: {e:#}")
+                                anyhow!("The key works, but {model} did not answer: {:#}", crate::byok::transport_error(e))
                             }
                         })?;
                     check_ping_reply(ping, key, model).await?;
@@ -697,8 +723,8 @@ pub async fn test_byok_connection(
                     count
                 ));
             }
-            let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
-            Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
+            let body = error_snippet(resp, key).await;
+            Err(anyhow!("HTTP {} · {}", status.as_u16(), body))
         }
         ProviderKind::FreebuffByok => {
             crate::freebuff::probe(byok, model).await?;
@@ -714,24 +740,25 @@ pub async fn test_byok_connection(
             } else {
                 byok.gemini_base_url.trim_end_matches('/')
             };
-            let url = format!("{}/v1beta/models", base);
+            let url = crate::byok::endpoint_url(base, "/v1beta/models");
             let resp = http
                 .get(&url)
                 // reqwest errors include the URL, so the key must not be part of it.
                 .header("x-goog-api-key", key)
                 .send()
                 .await
-                .with_context(|| format!("Failed to reach {}/v1beta/models", base))?;
+                .map_err(crate::byok::transport_error)
+                .with_context(|| format!("Failed to reach {}", crate::byok::display_endpoint(base, "/v1beta/models")))?;
             let status = resp.status();
             if status.is_success() {
-                let json: Value = resp.json().await.unwrap_or(Value::Null);
+                let json: Value = crate::byok::read_json_bounded(resp).await.unwrap_or(Value::Null);
                 let count = json.get("models").and_then(|d| d.as_array()).map_or(0, |a| a.len());
                 // The list can include models that this key can't use, so ask the selected one.
                 let model = model.trim();
                 if !model.is_empty() {
                     let asked = Instant::now();
                     let resp = http
-                        .post(format!("{url}/{model}:generateContent"))
+                        .post(crate::byok::gemini_model_url(base, model, "generateContent", None))
                         // Busy models can take most of a minute.
                         .timeout(Duration::from_secs(60))
                         .header("x-goog-api-key", key)
@@ -745,7 +772,7 @@ pub async fn test_byok_connection(
                             if e.is_timeout() {
                                 anyhow!("The key works, but {model} gave no answer in 60 seconds. Try again later or pick another model.")
                             } else {
-                                anyhow!("The key works, but {model} did not answer: {e:#}")
+                                anyhow!("The key works, but {model} did not answer: {:#}", crate::byok::transport_error(e))
                             }
                         })?;
                     check_ping_reply(resp, key, model).await?;
@@ -757,8 +784,8 @@ pub async fn test_byok_connection(
                     count
                 ));
             }
-            let body = redact_secret(&resp.text().await.unwrap_or_default(), key);
-            Err(anyhow!("HTTP {} · {}", status.as_u16(), body.chars().take(120).collect::<String>()))
+            let body = error_snippet(resp, key).await;
+            Err(anyhow!("HTTP {} · {}", status.as_u16(), body))
         }
         _ => Err(anyhow!("API test is only for BYOK providers")),
     }
@@ -770,6 +797,10 @@ fn append_codex_fast_args(args: &mut Vec<String>, fast: bool) {
     }
 }
 
+/// OpenCode CLI fallback: `opencode run` exposes no effort flag we
+/// can send, so the shown effort applies only on the ACP path (when
+/// the server advertises thought_level). This path runs the model's
+/// default thinking — a fallback, never the primary transport.
 fn build_opencode_run_args(model: &str, resume_session_id: Option<&str>) -> Vec<String> {
     let mut args = vec!["run".into(), "--format".into(), "json".into()];
     if let Some(sid) = resume_session_id.filter(|s| !s.trim().is_empty()) {
@@ -830,6 +861,143 @@ mod tests {
         assert_eq!(extract_opencode_session_id(&nested), Some("ses_2"));
     }
 
+    #[tokio::test]
+    async fn byok_turn_extracts_answer_past_thinking_blocks() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        async fn serve_once(body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let handle = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                request
+            });
+            (base, handle)
+        }
+        let req = TurnRequest {
+            system_prompt: "SYS".into(),
+            prompt: "USER GOAL: WhatsApp par sandesh bhejo\nनमस्ते".into(),
+            images: vec![],
+            model: "m".into(),
+            effort: ReasoningEffort::None,
+            codex_fast: false,
+            new_session: true,
+        };
+
+        // Gemini: thought part first must not become the answer.
+        let (base, srv) = serve_once(
+            r#"{"candidates":[{"content":{"parts":[{"text":"planning","thought":true},{"text":"{\"done\":\"ok\"}"}]},"finishReason":"STOP"}]}"#,
+        )
+        .await;
+        let cfg = ByokConfig {
+            gemini_api_key: "test-key".into(),
+            gemini_base_url: base,
+            ..Default::default()
+        };
+        let r = run_byok_turn(&ProviderKind::GeminiByok, &cfg, &req).await.unwrap();
+        assert_eq!(r.raw_text, "{\"done\":\"ok\"}");
+        assert_eq!(r.thoughts, "planning");
+        let request = srv.await.unwrap();
+        assert!(request.contains("\"maxOutputTokens\":2048"), "{request}");
+
+        // Anthropic: thinking block first must not read as empty.
+        let (base, srv) = serve_once(
+            r#"{"content":[{"type":"thinking","thinking":"planning"},{"type":"text","text":"{\"done\":\"ok\"}"}],"stop_reason":"end_turn"}"#,
+        )
+        .await;
+        let cfg = ByokConfig {
+            anthropic_api_key: "test-key".into(),
+            anthropic_base_url: base,
+            ..Default::default()
+        };
+        let r = run_byok_turn(&ProviderKind::AnthropicByok, &cfg, &req).await.unwrap();
+        assert_eq!(r.raw_text, "{\"done\":\"ok\"}");
+        assert_eq!(r.thoughts, "planning");
+        let request = srv.await.unwrap();
+        assert!(request.contains("\"max_tokens\":2048"), "{request}");
+
+        // OpenAI-compatible: content as parts array.
+        let (base, _srv) = serve_once(
+            r#"{"choices":[{"message":{"content":[{"type":"text","text":"{\"done\":"},{"type":"text","text":"\"ok\"}"}]},"finish_reason":"stop"}]}"#,
+        )
+        .await;
+        let cfg = ByokConfig {
+            openai_api_key: "test-key".into(),
+            openai_base_url: base,
+            ..Default::default()
+        };
+        let r = run_byok_turn(&ProviderKind::OpenAiByok, &cfg, &req).await.unwrap();
+        assert_eq!(r.raw_text, "{\"done\":\"ok\"}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_connection_test_pings_messages_not_chat_completions() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for body in [
+                r#"{"data":[{"id":"claude-test"}]}"#,
+                r#"{"content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn"}"#,
+            ] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                // Read headers, then exactly Content-Length body bytes.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap();
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let want = text[..split]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok()))
+                            .unwrap_or(0);
+                        if text.len() - (split + 4) >= want { break; }
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&buf).to_string());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let cfg = ByokConfig {
+            anthropic_api_key: "sk-ant-test".into(),
+            anthropic_base_url: base,
+            ..Default::default()
+        };
+        let out = test_byok_connection(&ProviderKind::AnthropicByok, &cfg, "claude-test")
+            .await
+            .unwrap();
+        assert!(out.contains("claude-test answered"), "{out}");
+        let requests = srv.await.unwrap();
+        assert!(requests[0].starts_with("GET /v1/models"), "{}", requests[0]);
+        assert!(requests[1].starts_with("POST /v1/messages"), "{}", requests[1]);
+        assert!(!requests[1].contains("chat/completions"), "{}", requests[1]);
+        let lower = requests[1].to_ascii_lowercase();
+        assert!(lower.contains("x-api-key: sk-ant-test"), "{}", requests[1]);
+        assert!(!lower.contains("authorization:"), "key must not ride as bearer: {}", requests[1]);
+        assert!(requests[1].contains("\"thinking\":{\"type\":\"disabled\"}")
+            || requests[1].contains("\"thinking\": {\"type\": \"disabled\"}")
+            || requests[1].contains("disabled"), "{}", requests[1]);
+    }
+
     #[test]
     fn redacts_api_keys_from_error_bodies() {
         let key = "AIzaSy-secret-key-1234";
@@ -837,5 +1005,47 @@ mod tests {
         let clean = redact_secret(&leaked, key);
         assert!(!clean.contains(key));
         assert!(clean.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn gemini_turn_model_is_one_encoded_path_segment() {
+        // run_byok_turn built the Gemini URL by string formatting:
+        // a model id with '/'/'?' traversed to another endpoint with
+        // the key header attached, bypassing gemini_model_url.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            request
+        });
+        let cfg = ByokConfig {
+            gemini_api_key: "test-key".into(),
+            gemini_base_url: base,
+            ..Default::default()
+        };
+        let req = TurnRequest {
+            system_prompt: String::new(), prompt: "hi".into(), images: vec![],
+            model: "../../files?key=evil".into(), effort: ReasoningEffort::None,
+            codex_fast: false, new_session: true,
+        };
+        let r = run_byok_turn(&ProviderKind::GeminiByok, &cfg, &req).await.unwrap();
+        assert_eq!(r.raw_text, "ok");
+        let request = srv.await.unwrap();
+        let line = request.lines().next().unwrap();
+        assert_eq!(
+            line,
+            "POST /v1beta/models/..%2F..%2Ffiles%3Fkey%3Devil:generateContent HTTP/1.1",
+            "{line}"
+        );
     }
 }

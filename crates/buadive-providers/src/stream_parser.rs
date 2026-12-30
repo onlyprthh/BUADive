@@ -50,10 +50,21 @@ enum StreamMode {
 /// numbers, and rejects conflicting sequences or trailing prose after a terminal action.
 pub struct StreamingActionParser {
     cli_step: Option<ObjectScan>,
+    /// Incremental scan of the in-flight envelope step / JSONL record, so a
+    /// large step streamed token-by-token is scanned once, not rescanned
+    /// from its first byte on every chunk (O(n^2) on type_text payloads).
+    record_scan: ObjectScan,
+    /// Incremental mode-detection scan: bytes already searched for the
+    /// envelope/NDJSON marker keys, and which markers have been seen. A
+    /// long thought streamed before `"steps"` otherwise rescans the whole
+    /// growing buffer for seven needles on every chunk.
+    detect_pos: usize,
+    detect_seen: u8,
     buffer: String,
     mode: StreamMode,
     scan_pos: usize,
     in_steps_array: bool,
+    steps_closed: bool,
     last_seq: u64,
     next_implicit_seq: u64,
     terminal_seen: bool,
@@ -71,10 +82,14 @@ impl StreamingActionParser {
     pub fn new() -> Self {
         Self {
             cli_step: None,
+            record_scan: ObjectScan::default(),
+            detect_pos: 0,
+            detect_seen: 0,
             buffer: String::new(),
             mode: StreamMode::Undecided,
             scan_pos: 0,
             in_steps_array: false,
+            steps_closed: false,
             last_seq: 0,
             next_implicit_seq: 1,
             terminal_seen: false,
@@ -155,6 +170,9 @@ impl StreamingActionParser {
             if let Some(nl) = self.buffer[self.scan_pos..].find('\n') {
                 self.scan_pos += nl + 1;
                 self.mode = StreamMode::Undecided;
+                self.detect_pos = 0;
+                self.detect_seen = 0;
+                self.record_scan = ObjectScan::default();
                 self.detect_mode();
             } else {
                 return out;
@@ -201,31 +219,53 @@ impl StreamingActionParser {
             self.failed = true;
             return;
         }
-        // Inspect enough of the first object to distinguish envelope `{"thought":...,"steps":[`
-        // from NDJSON `{"seq":1,"op":...}` / `{"tool":...}`.
-        if trimmed.contains("\"steps\"") || trimmed.contains("\"actions\"") {
-            self.mode = StreamMode::EnvelopeSteps;
-            return;
+        // Inspect enough of the first object to distinguish envelope
+        // `{"thought":...,"steps":[` from NDJSON `{"seq":1,"op":...}` /
+        // `{"tool":...}`, scanning only bytes not yet searched (plus a
+        // needle-length overlap for a marker split across chunks).
+        const STEPS: u8 = 1;
+        const ACTION_KEY: u8 = 2;
+        const THOUGHT: u8 = 4;
+        const NEWLINE: u8 = 8;
+        let mut window_start = self.detect_pos.saturating_sub(16).min(self.buffer.len());
+        while window_start > 0 && !self.buffer.is_char_boundary(window_start) {
+            window_start -= 1;
         }
-        if trimmed.contains("\"op\"")
-            || trimmed.contains("\"seq\"")
-            || trimmed.contains("\"tool\"")
-            || trimmed.contains("\"done\"")
+        let window = &self.buffer[window_start..];
+        if window.contains("\"steps\"") || window.contains("\"actions\"") {
+            self.detect_seen |= STEPS;
+        }
+        if window.contains("\"op\"")
+            || window.contains("\"seq\"")
+            || window.contains("\"tool\"")
+            || window.contains("\"done\"")
         {
-            // If `"thought"` appears before `"steps"` we may not have seen `"steps"` yet unless
-            // a newline or closing `}` already arrived!
-            if trimmed.contains("\"thought\"")
-                && !trimmed.contains('\n')
-                && find_complete_json_object(trimmed).is_none()
+            self.detect_seen |= ACTION_KEY;
+        }
+        if window.contains("\"thought\"") {
+            self.detect_seen |= THOUGHT;
+        }
+        if window.contains('\n') {
+            self.detect_seen |= NEWLINE;
+        }
+        self.detect_pos = self.buffer.len();
+        let seen = self.detect_seen;
+        if seen & STEPS != 0 {
+            self.mode = StreamMode::EnvelopeSteps;
+        } else if seen & ACTION_KEY != 0 {
+            // If `"thought"` appears before `"steps"` we may not have seen
+            // `"steps"` yet unless a newline or closing `}` already arrived!
+            if seen & THOUGHT != 0
+                && seen & NEWLINE == 0
+                && self.record_scan.advance(trimmed).is_none()
             {
                 return;
             }
-            if trimmed.contains("\"steps\"") || trimmed.contains("\"actions\"") {
-                self.mode = StreamMode::EnvelopeSteps;
-            } else {
-                self.mode = StreamMode::JsonLines;
-            }
+            self.mode = StreamMode::JsonLines;
+        } else {
+            return;
         }
+        self.record_scan = ObjectScan::default();
     }
 
     fn drain_json_lines(&mut self, eof: bool, out: &mut Vec<StreamParseEvent>) {
@@ -239,12 +279,14 @@ impl StreamingActionParser {
             }
             if rest.starts_with("```") {
                 self.scan_pos = self.buffer.len();
+                self.record_scan = ObjectScan::default();
                 break;
             }
             let Some(nl_pos) = rest.find('\n') else {
                 if !eof {
-                    // Check if a complete single-line JSON object is already closed without newline
-                    if let Some(end) = find_complete_json_object(rest) {
+                    // Check if a complete single-line JSON object is already
+                    // closed without newline (incremental: only new bytes).
+                    if let Some(end) = self.record_scan.advance(rest) {
                         let slice = rest[..=end].trim().to_string();
                         let trailing = rest[end + 1..].trim();
                         if !trailing.is_empty() && !trailing.starts_with('{') && !trailing.starts_with("```") {
@@ -262,26 +304,34 @@ impl StreamingActionParser {
                             break;
                         }
                         self.scan_pos += end + 1;
+                        self.record_scan = ObjectScan::default();
                         self.parse_record(&slice, out);
                         if self.failed || self.terminal_seen {
                             break;
                         }
                         continue;
                     }
+                    if rest.len() > MAX_STREAM_RECORD_BYTES {
+                        self.failed = true;
+                        out.push(StreamParseEvent::Rejected {
+                            reason: "JSON action exceeded max record size".into(),
+                        });
+                    }
                     break;
                 }
                 let line = rest.trim().to_string();
+                self.scan_pos = self.buffer.len();
+                self.record_scan = ObjectScan::default();
                 if line.is_empty() || line == "```" {
-                    self.scan_pos = self.buffer.len();
                     break;
                 }
-                self.scan_pos = self.buffer.len();
                 self.parse_record(&line, out);
                 break;
             };
 
             let line = rest[..nl_pos].trim().to_string();
             self.scan_pos += nl_pos + 1;
+            self.record_scan = ObjectScan::default();
             if line.is_empty() || line == "```" {
                 continue;
             }
@@ -300,27 +350,46 @@ impl StreamingActionParser {
     }
 
     fn drain_envelope_steps(&mut self, out: &mut Vec<StreamParseEvent>) {
-        // Emit public thought once complete before steps begin
+        if self.steps_closed {
+            // Envelope tail after the steps array: closing brace, further
+            // fields (`,"quiet":true}`), or a fence. Anything else is
+            // trailing prose. Split chunks must behave like one chunk,
+            // where this tail was simply never examined.
+            let rest = self.buffer[self.scan_pos..].trim_start();
+            if !(rest.is_empty()
+                || rest.starts_with('}')
+                || rest.starts_with(',')
+                || rest.starts_with("```"))
+            {
+                self.failed = true;
+                out.push(StreamParseEvent::Rejected {
+                    reason: "unexpected trailing prose after steps array".into(),
+                });
+            }
+            return;
+        }
+        // Emit public thought once complete before steps begin. Once the
+        // steps array has started, a thought that has not been extracted is
+        // absent or trailing: stop rescanning the whole buffer for it on
+        // every chunk and let the consumed prefix compact away.
         if !self.thought_emitted {
             if let Some(th) = extract_thought_field(&self.buffer) {
                 self.thought_emitted = true;
                 out.push(StreamParseEvent::Thought(th));
+            } else if self.in_steps_array {
+                self.thought_emitted = true;
             }
         }
 
         if !self.in_steps_array {
-            let haystack = &self.buffer[self.scan_pos..];
-            let key_pos = haystack
-                .find("\"steps\"")
-                .or_else(|| haystack.find("\"actions\""));
-            let Some(kp) = key_pos else {
+            // Structural, top-level only: a nested {"plan":{"steps":[...]}}
+            // or a "steps" string value must never be dispatched as the
+            // envelope's own steps.
+            let Some(array_start) = top_level_steps_array_start(&self.buffer[self.scan_pos..])
+            else {
                 return;
             };
-            let after_key = &haystack[kp..];
-            let Some(bracket) = after_key.find('[') else {
-                return;
-            };
-            self.scan_pos += kp + bracket + 1;
+            self.scan_pos += array_start;
             self.in_steps_array = true;
         }
 
@@ -345,6 +414,7 @@ impl StreamingActionParser {
             }
             if rest.starts_with(']') {
                 self.scan_pos = start + 1;
+                self.steps_closed = true;
                 break;
             }
             if !rest.starts_with('{') {
@@ -354,14 +424,14 @@ impl StreamingActionParser {
                 });
                 break;
             }
-            // CLI deltas often split even a single key over several chunks.
+            // Deltas often split even a single key over several chunks.
             // Scan only new bytes, and emit the object before the next comma.
             let end = match self.cli_step.as_mut() {
                 Some(scan) => scan.advance(rest),
-                None => find_complete_json_object(rest),
+                None => self.record_scan.advance(rest),
             };
             let Some(end) = end else {
-                if self.cli_step.is_some() && rest.len() > MAX_STREAM_RECORD_BYTES {
+                if rest.len() > MAX_STREAM_RECORD_BYTES {
                     self.failed = true;
                     out.push(StreamParseEvent::Rejected {
                         reason: "streamed step exceeded max record size".into(),
@@ -379,6 +449,7 @@ impl StreamingActionParser {
                 break;
             }
             self.scan_pos = start + end + 1;
+            self.record_scan = ObjectScan::default();
             self.parse_record(&slice, out);
             if self.failed || self.terminal_seen {
                 break;
@@ -450,7 +521,7 @@ impl StreamingActionParser {
                 });
                 return;
             };
-            if s == 0 || s <= self.last_seq {
+            if s == 0 || s >= u64::MAX - 1 || s <= self.last_seq {
                 self.failed = true;
                 out.push(StreamParseEvent::Rejected {
                     reason: format!(
@@ -717,6 +788,9 @@ const CONSEQUENTIAL_LABELS: &[&str] = &[
     "cumpara", "cumparati", "plateste", "platiti", "comanda", "comanda acum", "trimite comanda", "plaseaza comanda",
     "plasati comanda", "finalizeaza comanda", "finalizati comanda", "confirma comanda", "confirma plata",
     "autorizeaza", "transfera", "sterge", "stergeti", "elimina", "eliminati",
+    // Hindi (Devanagari UI labels)
+    "भेजें", "भेजो", "भेजिए", "संदेश भेजें", "हटाएं", "हटाओ", "मिटाएं", "मिटाओ",
+    "खरीदें", "खरीदो", "भुगतान करें", "भुगतान", "पोस्ट करें", "प्रकाशित करें", "टिप्पणी करें",
 ];
 
 /// The same for labels that go on: "Send message", "Kup teraz".
@@ -727,6 +801,8 @@ const CONSEQUENTIAL_PREFIXES: &[&str] = &[
     // Romanian, without diacritics
     "trimite ", "trimiteti ", "publica ", "posteaza ", "cumpara ", "cumparati ", "plateste ", "platiti ",
     "sterge ", "stergeti ", "elimina ", "eliminati ",
+    // Hindi
+    "भेजें ", "हटाएं ", "मिटाएं ", "खरीदें ", "भुगतान ", "पोस्ट ", "संदेश भेज",
 ];
 
 /// Whether a control with this label sends, publishes, buys or deletes something.
@@ -748,9 +824,10 @@ pub fn is_consequential_label(label: &str) -> bool {
 /// Whether Enter in a text box with this label sends a message or comment.
 pub fn is_message_field(label: &str) -> bool {
     let low = buadive_core::romanian::fold(label);
-    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun"]
+    ["message", "comment", "reply", "wiadomoś", "komentarz", "odpowied", "mesaj", "comentari", "raspun",
+     "संदेश", "टिप्पणी", "जवाब"]
         .iter().any(|w| low.contains(w))
-        && !["search", "szukaj", "cauta"].iter().any(|w| low.contains(w))
+        && !["search", "szukaj", "cauta", "खोज"].iter().any(|w| low.contains(w))
 }
 
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
@@ -817,8 +894,64 @@ impl ObjectScan {
     }
 }
 
-fn find_complete_json_object(s: &str) -> Option<usize> {
-    ObjectScan::default().advance(s)
+/// Index just past the `[` of the envelope's top-level `"steps"` /
+/// `"actions"` array, or `None` if it has not arrived yet. Structural:
+/// nested objects and string values are skipped, so a quoted or nested
+/// steps array is never mistaken for the envelope's own.
+fn top_level_steps_array_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (mut depth, mut in_string, mut escaped) = (0i32, false, false);
+    let mut string_start = 0usize;
+    // A depth-1 string that just closed; a candidate key until the next
+    // `:` (its value follows) or `,` (it was a value) decides.
+    let mut last_string: Option<&str> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+                if depth == 1 {
+                    last_string = Some(&s[string_start + 1..i]);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = true;
+                string_start = i;
+            }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b',' if depth == 1 => last_string = None,
+            b':' if depth == 1 => {
+                if matches!(last_string, Some("steps") | Some("actions")) {
+                    // Value must be the array; anything else means this
+                    // key is not the envelope steps.
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        return None;
+                    }
+                    if bytes[j] == b'[' {
+                        return Some(j + 1);
+                    }
+                }
+                last_string = None;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_thought_field(raw: &str) -> Option<String> {
@@ -1134,5 +1267,146 @@ mod tests {
         }
         assert_eq!(actions, 400);
         assert!(!p.has_failed());
+    }
+
+    #[test]
+    fn envelope_marker_split_across_chunks_and_long_thought_still_detects() {
+        let thought = "planning ".repeat(200);
+        let wire = format!(
+            "{{\"thought\":\"{thought}\",\"steps\":[{{\"tool\":\"list_apps\",\"args\":{{}}}}]}}"
+        );
+        // Split inside the "steps" marker itself, then feed the rest in
+        // small chunks: detection must not need the marker in one chunk.
+        let split = wire.find("\"steps\"").unwrap() + 3;
+        let mut parser = StreamingActionParser::new();
+        let mut events = parser.push_chunk(&wire[..split]);
+        for chunk in wire[split..].as_bytes().chunks(7) {
+            events.extend(parser.push_chunk(std::str::from_utf8(chunk).unwrap()));
+        }
+        assert!(!parser.has_failed());
+        assert!(events.iter().any(|e| matches!(e, StreamParseEvent::Thought(_))));
+        assert!(events.iter().any(|e| matches!(e,
+            StreamParseEvent::Action(a) if a.seq == 1 && a.step.tool == "list_apps")));
+    }
+
+    #[test]
+    fn large_steps_streamed_char_by_char_dispatch_once_complete() {
+        // Envelope step and NDJSON record with a large type_text payload,
+        // fed one char at a time (incremental scan, no rescan blowup).
+        let filler = "x".repeat(4096);
+        let envelope = format!(
+            "{{\"steps\":[{{\"tool\":\"type_text\",\"args\":{{\"text\":\"{filler}\"}}}}]}}"
+        );
+        let mut parser = StreamingActionParser::new();
+        let mut events = Vec::new();
+        for ch in envelope.chars() {
+            events.extend(parser.push_chunk(&ch.to_string()));
+        }
+        assert!(!parser.has_failed());
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], StreamParseEvent::Action(a)
+            if a.step.tool == "type_text" && a.step.args["text"].as_str().unwrap().len() == 4096));
+
+        let line = format!("{{\"seq\":1,\"op\":\"type_text\",\"text\":\"{filler}\"}}");
+        let mut parser = StreamingActionParser::new();
+        let mut events = Vec::new();
+        for ch in line.chars() {
+            events.extend(parser.push_chunk(&ch.to_string()));
+        }
+        assert!(!parser.has_failed());
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn envelope_without_thought_compacts_and_dispatches_many_steps() {
+        // No thought field: the consumed prefix must still compact, so a
+        // long steps array is not rejected by cumulative size.
+        let mut parser = StreamingActionParser::new();
+        let filler = "y".repeat(1024);
+        let mut actions = 0usize;
+        let mut events = parser.push_chunk("{\"steps\":[");
+        for i in 0..300 {
+            let sep = if i == 0 { "" } else { "," };
+            events.extend(parser.push_chunk(&format!(
+                "{sep}{{\"tool\":\"type_text\",\"args\":{{\"text\":\"{filler}\"}}}}"
+            )));
+        }
+        events.extend(parser.push_chunk("]}"));
+        for event in &events {
+            assert!(!matches!(event, StreamParseEvent::Rejected { .. }), "{event:?}");
+            if matches!(event, StreamParseEvent::Action(_)) {
+                actions += 1;
+            }
+        }
+        assert_eq!(actions, 300);
+        assert!(!parser.has_failed());
+    }
+
+    #[test]
+    fn seq_at_u64_max_is_rejected_not_wrapped() {
+        let mut parser = StreamingActionParser::new();
+        let events = parser.push_chunk(
+            "{\"seq\":18446744073709551615,\"op\":\"open_app\",\"app\":\"calc\"}\n",
+        );
+        assert!(matches!(events.as_slice(), [StreamParseEvent::Rejected { .. }]));
+        assert!(parser.has_failed());
+    }
+
+    #[test]
+    fn nested_steps_are_never_dispatched_only_top_level() {
+        // The envelope locator must find the top-level "steps" key, not a
+        // "steps" array quoted inside the thought string: dispatching the
+        // quoted example would execute actions the model only described.
+        let wire = r#"{"thought":"checking first","plan":{"steps":[{"tool":"click","args":{"name":"Send"}}]},"steps":[{"tool":"list_apps","args":{}}]}"#;
+        let mut parser = StreamingActionParser::new();
+        let events = parser.push_chunk(wire);
+        let tools: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamParseEvent::Action(a) => Some(a.step.tool.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools, ["list_apps"], "{events:?}");
+        assert!(!parser.has_failed());
+    }
+
+    #[test]
+    fn seq_near_u64_max_cannot_overflow_the_implicit_counter() {
+        let mut parser = StreamingActionParser::new();
+        let events = parser.push_chunk(
+            "{\"seq\":18446744073709551614,\"op\":\"open_app\",\"app\":\"calc\"}\n",
+        );
+        assert!(
+            matches!(events.as_slice(), [StreamParseEvent::Rejected { .. }]),
+            "{events:?}"
+        );
+        assert!(parser.has_failed());
+    }
+
+    #[test]
+    fn hindi_consequential_labels_and_message_fields_need_authorization() {
+        for label in ["भेजें", "भेजो", "हटाएं", "मिटाएं", "खरीदें", "भुगतान करें", "पोस्ट करें", "संदेश भेजें"] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        assert!(is_message_field("संदेश"));
+        assert!(is_message_field("टिप्पणी लिखें"));
+        assert!(!is_consequential_label("खोजें"));
+    }
+
+    #[test]
+    fn oversized_incomplete_jsonl_record_is_rejected_at_the_record_cap() {
+        // No newline yet: the record cap must trip on the in-flight record,
+        // not only once the whole 4x stream buffer fills.
+        let mut parser = StreamingActionParser::new();
+        let filler = "x".repeat(MAX_STREAM_RECORD_BYTES + 1024);
+        let events = parser.push_chunk(&format!(
+            "{{\"seq\":1,\"op\":\"type_text\",\"text\":\"{filler}"
+        ));
+        assert!(
+            events.iter().any(|e| matches!(e, StreamParseEvent::Rejected { .. })),
+            "{events:?}"
+        );
+        assert!(parser.has_failed());
     }
 }

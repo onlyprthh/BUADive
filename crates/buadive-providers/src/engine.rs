@@ -3,7 +3,7 @@ use crate::byok::WarmByokClient;
 use crate::claude_stream::WarmClaudeClient;
 use crate::cli_runners::{run_cli_turn_with_opts, CliTurnOptions};
 use crate::codex_app::WarmCodexClient;
-use crate::readiness::{ReadinessCache, ReadinessKey};
+use crate::readiness::{ReadinessCache, ReadinessKey, DEFERRED_PROBE_PREFIX};
 use crate::types::{ProviderCapabilities, TurnDelta, TurnRequest, TurnResponse};
 use anyhow::Result;
 use buadive_core::{ByokConfig, NetworkMonitor, ProviderKind, ReasoningEffort};
@@ -35,6 +35,14 @@ pub struct ProviderEngine {
     active_startups: Arc<parking_lot::Mutex<Vec<(u64, ProviderKind, String)>>>,
     next_startup_id: Arc<AtomicU64>,
     startup_notify: Arc<parking_lot::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    /// Serializes cold connects per scope only (warm path never
+    /// touches it): concurrent warm-up + first turn for one scope
+    /// otherwise both spawn a CLI process and the loser's process
+    /// leaks, never shut down, holding the account's auth/session.
+    /// Per (kind, account), so a slow Codex cold start never blocks
+    /// an unrelated Claude/ACP connect behind it.
+    connect_locks:
+        Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), Arc<Mutex<()>>>>>,
 }
 
 impl Default for ProviderEngine {
@@ -55,6 +63,7 @@ impl Default for ProviderEngine {
             active_startups: Arc::new(parking_lot::Mutex::new(Vec::new())),
             next_startup_id: Arc::new(AtomicU64::new(1)),
             startup_notify: Arc::new(parking_lot::RwLock::new(None)),
+            connect_locks: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -97,6 +106,7 @@ impl ProviderEngine {
             active_startups: self.active_startups.clone(),
             next_startup_id: self.next_startup_id.clone(),
             startup_notify: self.startup_notify.clone(),
+            connect_locks: self.connect_locks.clone(),
         }
     }
 
@@ -218,6 +228,14 @@ impl ProviderEngine {
         *entry
     }
 
+    fn connect_lock_for(&self, kind: &ProviderKind) -> Arc<Mutex<()>> {
+        self.connect_locks
+            .lock()
+            .entry((kind.clone(), self.account))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
     pub fn readiness_key(
         &self,
         kind: &ProviderKind,
@@ -316,9 +334,44 @@ impl ProviderEngine {
                 // Hosted BYOK models (NVIDIA NIM especially) cold-start well
                 // past the CLI probe budget; a timeout here reads as "connection
                 // error" even though the key and model are fine.
-                let probe_budget = if kind_owned.is_byok() { 45 } else { 18 };
+                if kind_owned.is_byok() {
+                    // Stateless sidecar probe: a send_turn probe carries
+                    // new_session, which wipes the live session's history,
+                    // and its timeout path cancels in-flight work — a
+                    // readiness check must do neither to a running task.
+                    // It still warms the same HTTP pool the turn will use.
+                    return match engine
+                        .warm_byok
+                        .run_readiness_probe(
+                            engine.account,
+                            &kind_owned,
+                            &byok_owned,
+                            &probe.model,
+                            &probe.system_prompt,
+                            &probe.prompt,
+                            Duration::from_secs(45),
+                        )
+                        .await
+                    {
+                        Ok(Some(text)) if validate_reply(&text) => {
+                            Ok(started.elapsed().as_millis() as u64)
+                        }
+                        Ok(Some(text)) => Err(invalid_probe_reply_error(&text)),
+                        // A live turn owns this account+kind's quota pool
+                        // right now; the probe deferred/yielded instead of
+                        // competing with it (and possibly 429ing it). Not
+                        // cached as ready or failed (the prefix is how
+                        // `check_coalesced` knows to skip invalidation):
+                        // the next check after the turn probes for real.
+                        Ok(None) => Err(format!(
+                            "{DEFERRED_PROBE_PREFIX} while a turn is running; \
+                             it will re-check after the turn."
+                        )),
+                        Err(e) => Err(format!("{e:#}")),
+                    };
+                }
                 match tokio::time::timeout(
-                    Duration::from_secs(probe_budget),
+                    Duration::from_secs(18),
                     engine.send_turn(&kind_owned, &byok_owned, &probe, None),
                 )
                 .await
@@ -326,7 +379,7 @@ impl ProviderEngine {
                     Ok(Ok(resp)) if validate_reply(&resp.raw_text) => {
                         Ok(started.elapsed().as_millis() as u64)
                     }
-                    Ok(Ok(resp)) => Err(resp.raw_text),
+                    Ok(Ok(resp)) => Err(invalid_probe_reply_error(&resp.raw_text)),
                     Ok(Err(e)) => Err(format!("{e:#}")),
                     Err(_) => {
                         engine.cancel_inflight(&kind_owned).await;
@@ -341,7 +394,13 @@ impl ProviderEngine {
         self.bump_connection_generation(kind);
         self.invalidate_readiness(kind);
         if kind.is_byok() {
-            self.warm_byok.reset_session(kind).await;
+            // Disconnect is sign-out/setup/account-removal: like the CLI
+            // branches below shutting their client down, it must stop
+            // this scope's in-flight turn/probe/compaction, not just
+            // drop its history while it keeps spending the old
+            // credentials' quota. Other scopes are untouched.
+            self.warm_byok.cancel_inflight(self.account, kind);
+            self.warm_byok.reset_session(self.account, kind).await;
             return;
         }
         if matches!(kind, ProviderKind::Codex) {
@@ -421,9 +480,16 @@ impl ProviderEngine {
         Ok(())
     }
 
-    /// Runs a lightweight concurrent background compaction prompt on an isolated sidecar session
+    /// Runs a lightweight background compaction prompt on an isolated sidecar session
     /// (ACP sidecar `sessionId` or lock-free BYOK HTTP/2 call) without blocking or interfering
-    /// with the main active agent turn. Returns `Ok(None)` cleanly on providers without sidecar support.
+    /// with the main active agent turn. Compaction is the lowest-priority
+    /// work on its account+kind quota pool: BYOK compaction waits for an
+    /// idle gap, yields mid-run to a live turn/readiness probe, and
+    /// retries after (see `WarmByokClient::run_compaction_prompt`); ACP
+    /// compaction likewise defers, yields mid-run to a live prompt
+    /// (cancelling its sidecar session server-side), and retries.
+    /// Returns `Ok(None)` cleanly on providers without sidecar support
+    /// and when deferral outlasts its total deadline.
     pub async fn compact_context(
         &self,
         kind: &ProviderKind,
@@ -435,23 +501,32 @@ impl ProviderEngine {
         if kind.is_byok() {
             let text = self
                 .warm_byok
-                .run_sidecar_prompt(kind, byok, model, ReasoningEffort::None, system_prompt, prompt)
+                .run_compaction_prompt(self.account, kind, byok, model, system_prompt, prompt)
                 .await?;
-            return Ok((!text.trim().is_empty()).then_some(text));
+            return Ok(text.filter(|t| !t.trim().is_empty()));
         }
         if is_acp_provider(kind) {
             let client = self.get_or_connect_acp(kind.clone()).await?;
+            // Compaction never thinks (BYOK parity): background
+            // bookkeeping at Low only delays the summary past the
+            // rollover it was launched for.
             let text = client
-                .run_sidecar_prompt(model, ReasoningEffort::Low, system_prompt, prompt)
+                .run_sidecar_prompt_deferred(model, ReasoningEffort::None, system_prompt, prompt)
                 .await?;
-            return Ok((!text.trim().is_empty()).then_some(text));
+            return Ok(text.filter(|t| !t.trim().is_empty()));
         }
         Ok(None)
     }
 
     /// Why another Gemini model took the last turn, if one did.
     pub fn take_handover(&self) -> Option<String> {
-        self.warm_byok.take_handover()
+        self.warm_byok.take_handover(self.account)
+    }
+
+    /// Precise form: only this kind's note, so a concurrent kind's
+    /// handover is neither misattributed nor drained by this turn.
+    pub fn take_handover_for(&self, kind: &ProviderKind) -> Option<String> {
+        self.warm_byok.take_handover_for(self.account, kind)
     }
 
     pub async fn send_turn(
@@ -462,7 +537,7 @@ impl ProviderEngine {
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
         if kind.is_byok() {
-            return self.warm_byok.send_turn(kind, byok, req, delta_tx).await;
+            return self.warm_byok.send_turn(self.account, kind, byok, req, delta_tx).await;
         }
 
         // Persistent warm `codex app-server` thread (5-10x faster than cold `codex exec`,
@@ -695,7 +770,7 @@ impl ProviderEngine {
 
     pub async fn cancel_inflight(&self, kind: &ProviderKind) {
         if kind.is_byok() {
-            self.warm_byok.cancel_inflight();
+            self.warm_byok.cancel_inflight(self.account, kind);
             return;
         }
         if matches!(kind, ProviderKind::Codex) {
@@ -727,6 +802,23 @@ impl ProviderEngine {
     }
 
     pub async fn shutdown_all(&self) {
+        // Bump every CLI scope's generation first: a cold connect in
+        // flight for this account must not insert (resurrect) its
+        // client after the drain below — its post-insert generation
+        // re-check removes and shuts it down instead.
+        for kind in [
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+            ProviderKind::Cursor,
+            ProviderKind::Kiro,
+            ProviderKind::OpenCode,
+        ] {
+            self.bump_connection_generation(&kind);
+        }
+        // BYOK has no child process to kill; cancelling every scope is
+        // its shutdown, or turns/probes/compactions outlive it.
+        self.warm_byok.cancel_all();
         let mut guard = self.warm_acp.lock().await;
         for (_, client) in guard.drain() {
             client.shutdown().await;
@@ -745,17 +837,22 @@ impl ProviderEngine {
     }
 
     async fn get_or_connect_codex(&self) -> Result<Arc<WarmCodexClient>> {
-        {
-            let guard = self.warm_codex.lock().await;
-            if let Some(existing) = guard.get(&self.account) {
-                if existing.isolated != self.isolated {
-                    existing.shutdown().await;
-                }
-                if existing.is_alive().await {
-                    return Ok(Arc::clone(existing));
-                }
+        // Double-checked under the connect lock: the second check is
+        // what stops a concurrent cold connect for this scope from
+        // spawning a duplicate process.
+        let connect_lock = self.connect_lock_for(&ProviderKind::Codex);
+        let _connect = connect_lock.lock().await;
+        // Clone out before awaiting: shutdown/is_alive must not run
+        // under the map lock, stalling disconnect for every account.
+        let existing = self.warm_codex.lock().await.get(&self.account).cloned();
+        if let Some(existing) = existing {
+            if existing.isolated != self.isolated {
+                existing.shutdown().await;
+            } else if existing.is_alive().await {
+                return Ok(existing);
             }
         }
+        let generation = self.connection_generation(&ProviderKind::Codex);
 
         let _boot = self.begin_startup_status(
             ProviderKind::Codex,
@@ -766,44 +863,88 @@ impl ProviderEngine {
         } else {
             Arc::new(WarmCodexClient::connect(self.account).await?)
         };
+        if self.connection_generation(&ProviderKind::Codex) != generation {
+            // Disconnected while connecting: do not resurrect.
+            connected.shutdown().await;
+            anyhow::bail!("Codex disconnected while connecting");
+        }
         self.warm_codex
             .lock()
             .await
             .insert(self.account, Arc::clone(&connected));
+        // Re-check after insert: a disconnect that bumped the
+        // generation between the check above and the insert found
+        // nothing to remove, so without this the client resurrects.
+        // A bump after this re-check is safe — disconnect's remove
+        // then finds the inserted entry.
+        if self.connection_generation(&ProviderKind::Codex) != generation {
+            let mut guard = self.warm_codex.lock().await;
+            if guard
+                .get(&self.account)
+                .is_some_and(|c| Arc::ptr_eq(c, &connected))
+            {
+                guard.remove(&self.account);
+            }
+            drop(guard);
+            connected.shutdown().await;
+            anyhow::bail!("Codex disconnected while connecting");
+        }
         Ok(connected)
     }
 
     async fn get_or_create_claude(&self) -> Result<Arc<WarmClaudeClient>> {
-        {
-            let guard = self.warm_claude.lock().await;
-            if let Some(existing) = guard.get(&self.account) {
-                if existing.isolated != self.isolated {
-                    existing.shutdown().await;
-                } else {
-                    return Ok(Arc::clone(existing));
-                }
+        let connect_lock = self.connect_lock_for(&ProviderKind::Claude);
+        let _connect = connect_lock.lock().await;
+        let existing = self.warm_claude.lock().await.get(&self.account).cloned();
+        if let Some(existing) = existing {
+            if existing.isolated != self.isolated {
+                existing.shutdown().await;
+            } else {
+                return Ok(existing);
             }
         }
         let _boot = self.begin_startup_status(
             ProviderKind::Claude,
             Self::cli_startup_label(&ProviderKind::Claude).unwrap_or("Starting Claude CLI…"),
         );
+        let generation = self.connection_generation(&ProviderKind::Claude);
         let client = WarmClaudeClient::new(self.account)?.with_isolation(self.isolated);
         let created = Arc::new(client);
+        if self.connection_generation(&ProviderKind::Claude) != generation {
+            created.shutdown().await;
+            anyhow::bail!("Claude disconnected while connecting");
+        }
         self.warm_claude
             .lock()
             .await
             .insert(self.account, Arc::clone(&created));
+        if self.connection_generation(&ProviderKind::Claude) != generation {
+            let mut guard = self.warm_claude.lock().await;
+            if guard
+                .get(&self.account)
+                .is_some_and(|c| Arc::ptr_eq(c, &created))
+            {
+                guard.remove(&self.account);
+            }
+            drop(guard);
+            created.shutdown().await;
+            anyhow::bail!("Claude disconnected while connecting");
+        }
         Ok(created)
     }
 
     async fn get_or_connect_acp(&self, kind: ProviderKind) -> Result<Arc<WarmAcpClient>> {
-        {
-            let guard = self.warm_acp.lock().await;
-            if let Some(existing) = guard.get(&(kind.clone(), self.account)) {
-                if existing.is_alive().await {
-                    return Ok(Arc::clone(existing));
-                }
+        let connect_lock = self.connect_lock_for(&kind);
+        let _connect = connect_lock.lock().await;
+        let existing = self
+            .warm_acp
+            .lock()
+            .await
+            .get(&(kind.clone(), self.account))
+            .cloned();
+        if let Some(existing) = existing {
+            if existing.is_alive().await {
+                return Ok(existing);
             }
         }
 
@@ -811,13 +952,44 @@ impl ProviderEngine {
             kind.clone(),
             Self::cli_startup_label(&kind).unwrap_or("Starting CLI…"),
         );
+        let generation = self.connection_generation(&kind);
         let connected = Arc::new(WarmAcpClient::connect(kind.clone(), self.account).await?);
+        if self.connection_generation(&kind) != generation {
+            connected.shutdown().await;
+            anyhow::bail!("{kind:?} disconnected while connecting");
+        }
         self.warm_acp
             .lock()
             .await
-            .insert((kind, self.account), Arc::clone(&connected));
+            .insert((kind.clone(), self.account), Arc::clone(&connected));
+        if self.connection_generation(&kind) != generation {
+            let mut guard = self.warm_acp.lock().await;
+            if guard
+                .get(&(kind.clone(), self.account))
+                .is_some_and(|c| Arc::ptr_eq(c, &connected))
+            {
+                guard.remove(&(kind.clone(), self.account));
+            }
+            drop(guard);
+            connected.shutdown().await;
+            anyhow::bail!("{kind:?} disconnected while connecting");
+        }
         Ok(connected)
     }
+}
+
+/// Why a readiness reply did not prove readiness, as a named,
+/// bounded error. The reply text itself is not the error: an empty
+/// reply (the empty-Ok no-answer signal) surfaced as `Err("")`, and
+/// a long reply rode whole into the UI/status. Empty is named;
+/// non-empty keeps a short snippet for diagnosis.
+fn invalid_probe_reply_error(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return "Model check failed: the model returned an empty reply.".into();
+    }
+    let snippet: String = trimmed.chars().take(160).collect();
+    format!("Model check failed: unexpected reply: {snippet}")
 }
 
 fn is_acp_provider(kind: &ProviderKind) -> bool {
@@ -872,6 +1044,66 @@ mod tests {
             engine.readiness_key(&ProviderKind::Claude, &byok, model, effort, false),
             engine.readiness_key(&ProviderKind::Claude, &byok, model, effort, true),
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_empty_reply_is_a_named_failure_not_a_blank_error() {
+        // The probe model answered with the empty-Ok signal: that is
+        // not readiness, and the error must say so instead of
+        // surfacing the empty reply text as the error string.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let engine = ProviderEngine::new();
+        let byok = ByokConfig {
+            nvidia_api_key: "nvapi-test".into(),
+            nvidia_base_url: format!("http://{addr}"),
+            ..Default::default()
+        };
+        let err = engine
+            .ensure_ready(
+                &ProviderKind::NvidiaByok,
+                &byok,
+                "nvidia/nemotron-3.5-lightning-30b-a3b",
+                ReasoningEffort::None,
+                false,
+                Duration::from_secs(60),
+                |text| text.contains("READY"),
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+        assert!(err.contains("empty"), "unnamed readiness failure: {err:?}");
+    }
+
+    #[test]
+    fn connect_locks_are_per_scope_and_shutdown_bumps_generations() {
+        let engine = ProviderEngine::new().for_account(Some(uuid::Uuid::new_v4()));
+        let codex = engine.connect_lock_for(&ProviderKind::Codex);
+        assert!(Arc::ptr_eq(&codex, &engine.connect_lock_for(&ProviderKind::Codex)));
+        assert!(!Arc::ptr_eq(&codex, &engine.connect_lock_for(&ProviderKind::Claude)));
+        let other = engine.for_account(Some(uuid::Uuid::new_v4()));
+        assert!(!Arc::ptr_eq(&codex, &other.connect_lock_for(&ProviderKind::Codex)));
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_bumps_cli_generations() {
+        let engine = ProviderEngine::new().for_account(Some(uuid::Uuid::new_v4()));
+        let before = engine.connection_generation(&ProviderKind::Codex);
+        engine.shutdown_all().await;
+        assert_ne!(engine.connection_generation(&ProviderKind::Codex), before);
+        assert_ne!(engine.connection_generation(&ProviderKind::Antigravity), 0);
     }
 
     #[test]

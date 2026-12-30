@@ -73,6 +73,20 @@ pub enum TurnDelta {
     Text(String),
 }
 
+/// One provider turn's reply.
+///
+/// Empty-Ok contract: `Ok` with empty/whitespace `raw_text` (and no
+/// thoughts) is the deliberate *no-answer signal*, not a success —
+/// the model answered with nothing (clean stop, `[DONE]`-only
+/// stream, empty candidate). The harness reads it as exactly one
+/// effort-None recovery retry; it must never mark readiness, count
+/// as a compaction summary, or be cached as proof the model works.
+/// Every BYOK/CLI transport shape (SSE, plain JSON, non-streamed)
+/// uses the same signal for the same reply, while thinking with no
+/// answer and a tool-call finish with no arguments are `Err` on
+/// every shape. The one exception is Freebuff, whose empty reply is
+/// `Err`: effort shedding cannot change its request, so the
+/// recovery retry the signal exists for would be identical work.
 #[derive(Debug, Clone)]
 pub struct TurnResponse {
     pub raw_text: String,

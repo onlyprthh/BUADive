@@ -1,4 +1,10 @@
-use crate::types::{BrowserTab, Rect, TargetVerification, UiNode, UiSnapshot, WindowInfo};
+use crate::types::{
+    contains_ascii_ci, dedup_colocated_nodes, BrowserTab, Rect, TargetVerification, UiNode,
+    UiSnapshot, WindowInfo,
+};
+// NodeFilter (the only engine consumer) is Windows/macOS/test-only.
+#[cfg(any(windows, target_os = "macos", test))]
+use crate::types::contains_word_ci;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -25,7 +31,7 @@ pub use platform::{foreground_window, window_at, window_element, window_info, wi
 /// Tri-state outcome of an invoke-style activation.
 ///
 /// `Unknown` means the activation may already have fired (the pattern call
-/// timed out, its thread could not be spawned, or the reply never arrived):
+/// timed out, its thread died mid-call, or the reply never arrived):
 /// a caller must NOT blindly retry with a hardware click, because that can
 /// double-act (e.g. submit twice, or click through a modal the invoke opened).
 /// Verify the screen state first instead.
@@ -82,6 +88,19 @@ impl UiaActionResult {
 /// model only pays tokens for windows it will never target.
 pub(crate) const MAX_OPEN_WINDOWS: usize = 24;
 
+/// Hard ceiling on snapshot/query node budgets, applied at dispatch
+/// (the one choke point every platform passes through). Callers ask
+/// for 40..=240; an unbounded budget let a huge tree return ~2400
+/// nodes (plus rescue scans past the budget), and every downstream
+/// pass — dedup, prompt render, clone per coalesced waiter — paid
+/// quadratically or linearly for nodes the model never sees. Zero
+/// is clamped up: rescue paths treat 0 as "no budget" and exceed it.
+pub(crate) const MAX_NODE_BUDGET: usize = 512;
+
+pub(crate) fn clamp_node_budget(budget: usize) -> usize {
+    budget.clamp(1, MAX_NODE_BUDGET)
+}
+
 /// Truncates `windows` to [`MAX_OPEN_WINDOWS`], always keeping the foreground
 /// window (identified by `foreground_hwnd`, or the `is_foreground` flag) even
 /// when it sits past the cap. Relative order is otherwise preserved.
@@ -106,6 +125,137 @@ pub(crate) fn cap_open_windows(mut windows: Vec<WindowInfo>, foreground_hwnd: Op
             windows
         }
     }
+}
+
+/// Hard cap on browser tabs reported per snapshot / list call.
+/// Tab enumeration itself is unbounded (a browser can hold
+/// thousands of tabs with megabyte titles), and the list clones
+/// through the cache, coalesced waiters and IPC while the prompt
+/// shows 12. The selected tab is always kept, like the foreground
+/// window in cap_open_windows; activation rescans live elements,
+/// so a tab past the cap is still activatable by title query.
+/// The prompt announces the shown-vs-held remainder ("+N more").
+pub(crate) const MAX_BROWSER_TABS: usize = 256;
+
+pub(crate) fn bound_browser_tabs(mut tabs: Vec<crate::types::BrowserTab>) -> Vec<crate::types::BrowserTab> {
+    // Count first, strings second: capping titles of tabs that are
+    // about to be dropped pays per-tab work on an unbounded list.
+    if tabs.len() > MAX_BROWSER_TABS
+        && !tabs[..MAX_BROWSER_TABS].iter().any(|t| t.is_selected)
+    {
+        if let Some(pos) = tabs.iter().position(|t| t.is_selected) {
+            let selected = tabs.remove(pos);
+            tabs.truncate(MAX_BROWSER_TABS - 1);
+            tabs.push(selected);
+        }
+    }
+    tabs.truncate(MAX_BROWSER_TABS);
+    for tab in &mut tabs {
+        if tab.title.chars().take(257).count() > 256 {
+            tab.title = tab.title.chars().take(256).collect();
+        }
+        if tab.process_name.chars().take(65).count() > 64 {
+            tab.process_name = tab.process_name.chars().take(64).collect();
+        }
+    }
+    tabs
+}
+
+/// Observe-only snapshots do not bind their node ids, so those ids
+/// must live outside the bound `e1..` namespace: otherwise invoking
+/// an observe id silently acts on the previous bound snapshot's
+/// element with the same id. Applied at dispatch, the one place
+/// every platform's snapshot passes through.
+pub(crate) fn mark_observe_only_ids(snap: &mut UiSnapshot) {
+    for node in &mut snap.nodes {
+        // An empty id is no identity; prefixing it would mint a fake
+        // shared `obs_` id for every id-less control.
+        if !node.id.is_empty() && !node.id.starts_with("obs_") {
+            node.id.insert_str(0, "obs_");
+        }
+    }
+}
+
+/// Hard bound on retained element bindings. Query generations
+/// (`q3_1`, `l4_2`, ...) accumulate between snapshots; without a
+/// bound a long session retains every COM/AX element it ever
+/// queried. Snapshot bindings (`e1..`, no generation) and the
+/// current query generation are never evicted by this cap.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) const MAX_BOUND_ELEMENTS: usize = 4096;
+
+/// Query generation of a bound id (`q12_3` -> 12, `qf7_0` -> 7).
+/// Snapshot ids (`e1..`) and anything without a generation-numbered
+/// prefix return `None` and are never eviction candidates. The
+/// generation counter is shared across query kinds and only grows,
+/// so the number is an exact age order.
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+fn query_generation(id: &str) -> Option<u64> {
+    let (prefix, _) = id.split_once('_')?;
+    let digits = prefix.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+pub(crate) fn bind_element<V>(
+    cache: &mut HashMap<String, (V, Rect)>,
+    id: String,
+    value: V,
+    rect: Rect,
+) {
+    // Only a query bind can trigger eviction, and only strictly older
+    // generations are evictable: the generation currently being
+    // handed to the caller must never lose ids it just returned
+    // (a single large query would otherwise evict its own earliest
+    // results), and snapshot bindings are never evicted by this cap.
+    // If older generations cannot bring the cache under the cap, it
+    // exceeds the cap until the next snapshot/query — bounded by
+    // what the caller asked to bind, never by dead ids.
+    if cache.len() >= MAX_BOUND_ELEMENTS && !cache.contains_key(&id) {
+        if let Some(generation) = query_generation(&id) {
+            // Evict with headroom (down to 7/8 of the cap) so the
+            // scan below is paid once per ~512 binds, not on every
+            // bind at the cap; borrowed keys, only the evicted
+            // strings are cloned.
+            let target = MAX_BOUND_ELEMENTS - MAX_BOUND_ELEMENTS / 8;
+            let needed = cache.len().saturating_sub(target);
+            let mut evictable: Vec<((u64, u64), &String)> = cache
+                .keys()
+                .filter_map(|k| {
+                    let key_gen = query_generation(k)?;
+                    if key_gen >= generation {
+                        return None;
+                    }
+                    let suffix = k
+                        .rsplit('_')
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(u64::MAX);
+                    Some(((key_gen, suffix), k))
+                })
+                .collect();
+            let evict_count = needed.min(evictable.len());
+            if evict_count > 0 {
+                // Oldest generations first (generation, then suffix):
+                // ordering by suffix alone evicted a recent query's
+                // `q9_1` before an ancient `q1_500`.
+                if evict_count < evictable.len() {
+                    evictable.select_nth_unstable_by_key(evict_count - 1, |e| e.0);
+                }
+                let doomed: Vec<String> = evictable[..evict_count]
+                    .iter()
+                    .map(|(_, k)| (*k).clone())
+                    .collect();
+                for key in doomed {
+                    cache.remove(&key);
+                }
+            }
+        }
+    }
+    cache.insert(id, (value, rect));
 }
 
 /// PID -> process-name cache. Resolving a name opens the process and queries
@@ -370,10 +520,15 @@ enum Planned {
     /// needs them; latest goal wins) so no waiter gets less than it asked for,
     /// and every waiter receives the same capture.
     SnapshotGroup {
+        /// True only when every waiter is observe-only, so the
+        /// capture itself must not replace live bindings. Mixed
+        /// groups capture bound; observe waiters still receive
+        /// `obs_`-prefixed ids (marked per reply), never bound ids
+        /// they could invoke against a later snapshot.
         observe_only: bool,
         max_nodes: usize,
         goal: Option<String>,
-        replies: Vec<oneshot::Sender<Result<UiSnapshot>>>,
+        replies: Vec<(bool, oneshot::Sender<Result<UiSnapshot>>)>,
     },
 }
 
@@ -387,25 +542,33 @@ fn plan_batch(cmds: Vec<UiaCommand>) -> Vec<Planned> {
         }
         match cmd {
             UiaCommand::SnapshotForeground { observe_only, max_nodes, goal, reply } => {
-                if let Some(Planned::SnapshotGroup {
-                    observe_only: group_observe,
-                    max_nodes: group_max,
-                    goal: group_goal,
-                    replies,
-                }) = planned.last_mut()
-                {
-                    *group_observe = *group_observe && observe_only;
-                    *group_max = (*group_max).max(max_nodes);
-                    if goal.is_some() {
-                        *group_goal = goal;
+                // Coalesce only identical goals: admission is ranked
+                // against the goal, so serving a waiter a capture
+                // ranked for a different goal can drop exactly the
+                // control it asked to find. (Latest-goal-wins did
+                // that silently under rapid repeated snapshots.)
+                let coalesce = matches!(
+                    planned.last(),
+                    Some(Planned::SnapshotGroup { goal: group_goal, .. }) if *group_goal == goal
+                );
+                if coalesce {
+                    if let Some(Planned::SnapshotGroup {
+                        observe_only: group_observe,
+                        max_nodes: group_max,
+                        replies,
+                        ..
+                    }) = planned.last_mut()
+                    {
+                        *group_observe = *group_observe && observe_only;
+                        *group_max = (*group_max).max(max_nodes);
+                        replies.push((observe_only, reply));
                     }
-                    replies.push(reply);
                 } else {
                     planned.push(Planned::SnapshotGroup {
                         observe_only,
                         max_nodes,
                         goal,
-                        replies: vec![reply],
+                        replies: vec![(observe_only, reply)],
                     });
                 }
             }
@@ -413,6 +576,28 @@ fn plan_batch(cmds: Vec<UiaCommand>) -> Vec<Planned> {
         }
     }
     planned
+}
+
+/// Re-check liveness at dispatch time, not just plan time: a batch
+/// executes sequentially, so a caller can time out while an earlier
+/// command runs — its queued action (invoke/toggle/set-value) must
+/// never fire late, after the caller already reported a timeout and
+/// possibly retried. Snapshot groups drop dead waiters (saving the
+/// per-waiter snapshot clone) and die only when no waiter remains.
+/// Allocation-free: one `is_closed` poll per reply.
+fn prune_dead(planned: Planned) -> Option<Planned> {
+    match planned {
+        Planned::Single(cmd) => (!cmd.reply_closed()).then_some(Planned::Single(cmd)),
+        Planned::SnapshotGroup { observe_only, max_nodes, goal, mut replies } => {
+            replies.retain(|(_, reply)| !reply.is_closed());
+            (!replies.is_empty()).then_some(Planned::SnapshotGroup {
+                observe_only,
+                max_nodes,
+                goal,
+                replies,
+            })
+        }
+    }
 }
 
 /// Thread-safe handle to a dedicated accessibility worker (UI Automation or the macOS Accessibility API).
@@ -430,27 +615,42 @@ fn dispatch(backend: &mut Backend, cmd: UiaCommand) {
             let _ = reply.send(backend.query_focused());
         }
         UiaCommand::QueryControls { hwnd, roles, name_hint, limit, reply } => {
-            let _ = reply.send(backend.query_controls(hwnd, &roles, name_hint.as_deref(), limit));
+            let _ = reply.send(
+                backend
+                    .query_controls(hwnd, &roles, name_hint.as_deref(), clamp_node_budget(limit))
+                    .map(dedup_colocated_nodes),
+            );
         }
         UiaCommand::QueryRegion { hwnd, region, limit, reply } => {
-            let _ = reply.send(backend.query_region(hwnd, region, limit));
+            let _ = reply.send(
+                backend.query_region(hwnd, region, clamp_node_budget(limit)).map(dedup_colocated_nodes),
+            );
         }
         UiaCommand::ExpandSubtree { element_id, limit, reply } => {
-            let _ = reply.send(backend.expand_subtree(&element_id, limit));
+            let _ = reply.send(
+                backend.expand_subtree(&element_id, clamp_node_budget(limit)).map(dedup_colocated_nodes),
+            );
         }
         // Foreground snapshots normally arrive via Planned::SnapshotGroup.
         UiaCommand::SnapshotForeground { observe_only, max_nodes, goal, reply } => {
             let _ = reply.send(
-                backend.snapshot(None, max_nodes, observe_only, goal.as_deref()).map(|mut snap| {
+                backend.snapshot(None, clamp_node_budget(max_nodes), observe_only, goal.as_deref()).map(|mut snap| {
                     snap.open_windows = cap_open_windows(snap.open_windows, Some(snap.window.hwnd));
+                    snap.browser_tabs = bound_browser_tabs(snap.browser_tabs);
+                    snap.nodes = dedup_colocated_nodes(snap.nodes);
+                    if observe_only {
+                        mark_observe_only_ids(&mut snap);
+                    }
                     snap
                 }),
             );
         }
         UiaCommand::SnapshotWindow { hwnd, max_nodes, reply } => {
             let _ = reply.send(
-                backend.snapshot(Some(hwnd), max_nodes, false, None).map(|mut snap| {
+                backend.snapshot(Some(hwnd), clamp_node_budget(max_nodes), false, None).map(|mut snap| {
                     snap.open_windows = cap_open_windows(snap.open_windows, Some(snap.window.hwnd));
+                    snap.browser_tabs = bound_browser_tabs(snap.browser_tabs);
+                    snap.nodes = dedup_colocated_nodes(snap.nodes);
                     snap
                 }),
             );
@@ -459,7 +659,7 @@ fn dispatch(backend: &mut Backend, cmd: UiaCommand) {
             let _ = reply.send(Ok(cap_open_windows(enumerate_visible_windows(), None)));
         }
         UiaCommand::ListBrowserTabs { hwnd, reply } => {
-            let _ = reply.send(backend.list_browser_tabs(hwnd));
+            let _ = reply.send(backend.list_browser_tabs(hwnd).map(bound_browser_tabs));
         }
         UiaCommand::ActivateBrowserTab { hwnd, queries, reply } => {
             let _ = reply.send(backend.activate_browser_tab(hwnd, &queries));
@@ -536,25 +736,45 @@ impl UiaEngine {
                         }
                     }
                     for planned in plan_batch(batch) {
+                        // Liveness was checked at plan time; re-check
+                        // now, after earlier commands in this batch
+                        // ran: a caller that timed out in between
+                        // must not have its action fire late.
+                        let Some(planned) = prune_dead(planned) else { continue };
                         match planned {
                             Planned::Single(cmd) => dispatch(&mut backend, cmd),
                             Planned::SnapshotGroup { observe_only, max_nodes, goal, replies } => {
                                 let result = backend
-                                    .snapshot(None, max_nodes, observe_only, goal.as_deref())
+                                    .snapshot(
+                                        None,
+                                        clamp_node_budget(max_nodes),
+                                        observe_only,
+                                        goal.as_deref(),
+                                    )
                                     .map(|mut snap| {
                                         snap.open_windows =
                                             cap_open_windows(snap.open_windows, Some(snap.window.hwnd));
+                                        snap.browser_tabs = bound_browser_tabs(snap.browser_tabs);
+                                        snap.nodes = dedup_colocated_nodes(snap.nodes);
                                         snap
                                     });
                                 match result {
                                     Ok(snap) => {
-                                        for reply in replies {
-                                            let _ = reply.send(Ok(snap.clone()));
+                                        for (observe, reply) in replies {
+                                            // Per-reply marking: in a
+                                            // mixed group the observe
+                                            // waiter must not receive
+                                            // bound `eN` ids.
+                                            let mut snap = snap.clone();
+                                            if observe {
+                                                mark_observe_only_ids(&mut snap);
+                                            }
+                                            let _ = reply.send(Ok(snap));
                                         }
                                     }
                                     Err(e) => {
                                         let message = format!("{e:#}");
-                                        for reply in replies {
+                                        for (_, reply) in replies {
                                             let _ = reply.send(Err(anyhow!(message.clone())));
                                         }
                                     }
@@ -581,6 +801,63 @@ impl UiaEngine {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(anyhow!("UIA {op} cancelled")),
             Err(_) => Err(anyhow!("UIA {op} timed out after {}ms", limit.as_millis())),
+        }
+    }
+
+    /// For queued actions whose timeout must fail closed as an error
+    /// (set_value: a fallback retype would duplicate text that may
+    /// already have landed; focus/tab activation likewise), but whose
+    /// error must still say the outcome is unknown — a plain "timed
+    /// out" reads as "did not happen" and invites a blind retry.
+    async fn await_reply_strict<T>(
+        rx: oneshot::Receiver<Result<T>>,
+        op: &str,
+        limit: Duration,
+    ) -> Result<T> {
+        match tokio::time::timeout(limit, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(anyhow!(
+                "UNKNOWN (may have fired; verify before retrying): UIA {op} reply lost"
+            )),
+            Err(_) => Err(anyhow!(
+                "UNKNOWN (may have fired; verify before retrying): UIA {op} timed out after {}ms",
+                limit.as_millis()
+            )),
+        }
+    }
+
+    /// Await an *activating* pattern call (invoke/toggle/select/expand).
+    /// Once the command is queued, a reply timeout or a dead worker does
+    /// not prove the pattern never fired — it may be executing behind a
+    /// slow capture or have opened a modal. That is `Unknown`, never a
+    /// plain error: callers treat plain errors as "safe to fall back to a
+    /// hardware click", which would double-act (toggle twice, select
+    /// then click through). Only a send failure (never queued) is an Err,
+    /// and that is handled before this is called.
+    async fn await_action_reply(
+        rx: oneshot::Receiver<Result<UiaActionResult>>,
+        op: &str,
+        element_id: &str,
+    ) -> Result<UiaActionResult> {
+        Self::await_action_reply_within(rx, op, element_id, Duration::from_millis(2500)).await
+    }
+
+    async fn await_action_reply_within(
+        rx: oneshot::Receiver<Result<UiaActionResult>>,
+        op: &str,
+        element_id: &str,
+        limit: Duration,
+    ) -> Result<UiaActionResult> {
+        match tokio::time::timeout(limit, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Ok(UiaActionResult::unknown(
+                format!("{op} reply lost for {element_id} (worker died mid-call)"),
+                None,
+            )),
+            Err(_) => Ok(UiaActionResult::unknown(
+                format!("{op} reply timed out for {element_id}"),
+                None,
+            )),
         }
     }
 
@@ -737,7 +1014,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        Self::await_reply(rx, "activate_browser_tab", Duration::from_millis(2500)).await
+        Self::await_reply_strict(rx, "activate_browser_tab", Duration::from_millis(2500)).await
     }
 
     pub async fn invoke(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -748,16 +1025,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        match Self::await_reply(rx, "invoke", Duration::from_millis(2500)).await {
-            Ok(result) => Ok(result),
-            // The command may still be executing (or queued commands ahead of
-            // it are); whether the invoke fired is unknowable from here.
-            Err(e) if e.to_string().contains("timed out") => Ok(UiaActionResult::unknown(
-                format!("invoke reply timed out for {element_id}"),
-                None,
-            )),
-            Err(e) => Err(e),
-        }
+        Self::await_action_reply(rx, "invoke", element_id).await
     }
 
     pub async fn set_value(&self, element_id: &str, value: &str) -> Result<UiaActionResult> {
@@ -769,7 +1037,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        Self::await_reply(rx, "set_value", Duration::from_millis(2500)).await
+        Self::await_reply_strict(rx, "set_value", Duration::from_millis(2500)).await
     }
 
     pub async fn toggle(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -780,7 +1048,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        Self::await_reply(rx, "toggle", Duration::from_millis(2500)).await
+        Self::await_action_reply(rx, "toggle", element_id).await
     }
 
     pub async fn select(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -791,7 +1059,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        Self::await_reply(rx, "select", Duration::from_millis(2500)).await
+        Self::await_action_reply(rx, "select", element_id).await
     }
 
     pub async fn expand(&self, element_id: &str, expand: bool) -> Result<UiaActionResult> {
@@ -803,7 +1071,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        Self::await_reply(rx, "expand", Duration::from_millis(2500)).await
+        Self::await_action_reply(rx, "expand", element_id).await
     }
 
     pub async fn focus(&self, element_id: &str) -> Result<UiaActionResult> {
@@ -814,7 +1082,7 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        Self::await_reply(rx, "focus", Duration::from_millis(2500)).await
+        Self::await_reply_strict(rx, "focus", Duration::from_millis(2500)).await
     }
 
     pub async fn scroll(&self, element_id: &str, direction: &str) -> Result<UiaActionResult> {
@@ -826,7 +1094,10 @@ impl UiaEngine {
                 reply: tx,
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
-        Self::await_reply(rx, "scroll", Duration::from_millis(2500)).await
+        // Scroll is activating: a timeout may mean it already moved,
+        // so it is Unknown, never a plain error a wheel fallback
+        // would double-scroll from.
+        Self::await_action_reply(rx, "scroll", &element_id).await
     }
 
     /// Re-reads the live accessibility properties of `element_id` immediately before clicking so
@@ -870,8 +1141,16 @@ pub(crate) fn goal_keywords(goal: &str) -> Vec<String> {
         "will", "would", "there", "their", "about", "after", "before", "button", "page", "window",
         "screen", "find", "show", "look", "check", "tell", "give", "make", "take", "just", "also",
     ];
+    // Capped: admission scans every keyword against every
+    // candidate name, so an unbounded goal (a pasted paragraph)
+    // made snapshot admission quadratic in goal length. The first
+    // 32 distinct keywords carry the intent; later ones only
+    // diluted the all-keywords bonus.
     let mut words: Vec<String> = Vec::new();
     for raw in goal.split(|c: char| !c.is_alphanumeric()) {
+        if words.len() >= 32 {
+            break;
+        }
         let word = raw.to_ascii_lowercase();
         if word.len() >= 3 && !STOPWORDS.contains(&word.as_str()) && !words.contains(&word) {
             words.push(word);
@@ -884,7 +1163,21 @@ pub(crate) fn goal_keywords(goal: &str) -> Vec<String> {
 /// under tighter caps. Focused, composer, primary-action and document nodes
 /// form the top tier; goal-name matches rank just below them; navigation
 /// chrome (links/tabs/menus) ranks low so it is the first thing capped.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn admission_score(node: &UiNode, keywords: &[String]) -> i32 {
+    admission_score_with(
+        node,
+        keywords,
+        is_document_or_download_node(node),
+        node.role == "btn" && is_primary_action_name(&node.name),
+    )
+}
+
+/// `admission_score` with the document/primary facts supplied by a
+/// caller that already computed them, so the per-candidate filter
+/// does not re-derive them (each derivation used to allocate
+/// lowercased copies of the name/value).
+fn admission_score_with(node: &UiNode, keywords: &[String], is_doc_or_dl: bool, is_primary: bool) -> i32 {
     let mut score: i32 = match node.role.as_str() {
         "edit" | "combo" | "doc" => 60,
         "btn" => 40,
@@ -897,15 +1190,20 @@ pub(crate) fn admission_score(node: &UiNode, keywords: &[String]) -> i32 {
     if node.has_focus {
         score += 100;
     }
-    if is_document_or_download_node(node) {
+    if is_doc_or_dl {
         score += 50;
     }
-    if node.role == "btn" && is_primary_action_name(&node.name) {
+    if is_primary {
         score += 40;
     }
     if !keywords.is_empty() && !node.name.is_empty() {
-        let name = node.name.to_ascii_lowercase();
-        let hits = keywords.iter().filter(|kw| name.contains(kw.as_str())).count() as i32;
+        // Keywords are ASCII-lowercased by `goal_keywords`, so a
+        // case-insensitive byte search matches the old
+        // lowercase-then-contains exactly, without the allocation.
+        let hits = keywords
+            .iter()
+            .filter(|kw| contains_ascii_ci(&node.name, kw))
+            .count() as i32;
         if hits > 0 {
             // A name matching every goal keyword outranks generic controls.
             score += 45 + 15 * hits.min(4);
@@ -964,6 +1262,10 @@ fn nav_cap_for(max_nodes: usize) -> usize {
 }
 
 /// Shares the node budget fairly, so long sidebars never crowd out the controls that matter.
+/// Live on Windows/macOS (streaming admission during the walk);
+/// Linux collects then ranks (`rank_admission`), so the filter is
+/// compiled out there instead of warning as dead code.
+#[cfg(any(windows, target_os = "macos", test))]
 struct NodeFilter {
     max_list_items: usize,
     general_cap: usize,
@@ -973,9 +1275,13 @@ struct NodeFilter {
     keywords: Vec<String>,
     item_count: usize,
     repeated_btn_names: HashMap<String, usize>,
-    repeated_text_names: HashMap<(String, (i32, i32)), usize>,
+    /// Centre -> (name, count) pairs seen there. Keyed by centre so
+    /// lookup borrows the name instead of cloning it into a tuple
+    /// key on every candidate; names stacked at one centre are few.
+    repeated_text_names: HashMap<(i32, i32), Vec<(String, usize)>>,
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 impl NodeFilter {
     #[allow(dead_code)]
     fn new(max_nodes: usize) -> Self {
@@ -999,14 +1305,20 @@ impl NodeFilter {
     }
 
     fn admit(&mut self, node: &UiNode, nodes: &[UiNode]) -> bool {
+        // Derived once per candidate: this runs for every scanned
+        // element (up to 2400), and each derivation used to allocate
+        // lowercased name/value copies — admission_score re-derived
+        // both, and the repeat cap re-derived primary a third time.
         let is_doc_or_dl = is_document_or_download_node(node);
-        let goal_match =
-            !self.keywords.is_empty() && admission_score(node, &self.keywords) >= GOAL_MATCH_SCORE;
+        let is_primary = node.role == "btn" && is_primary_action_name(&node.name);
+        let goal_match = !self.keywords.is_empty()
+            && admission_score_with(node, &self.keywords, is_doc_or_dl, is_primary)
+                >= GOAL_MATCH_SCORE;
         let is_compose_or_primary = node.has_focus
             || is_doc_or_dl
             || goal_match
             || matches!(node.role.as_str(), "edit" | "combo" | "doc")
-            || (node.role == "btn" && is_primary_action_name(&node.name));
+            || is_primary;
         let is_high_priority = is_compose_or_primary
             || matches!(
                 node.role.as_str(),
@@ -1025,20 +1337,24 @@ impl NodeFilter {
         // Cap navigation chrome (sidebar links, tab strips, menus) so a nav
         // flood cannot consume the budget ahead of page content and controls.
         // Focused, document/download and goal-matching nav nodes are exempt.
-        if is_nav_role(&node.role) && !node.has_focus && !is_doc_or_dl && !goal_match {
-            if self.nav_count >= self.nav_cap {
-                return false;
-            }
-            self.nav_count += 1;
+        // The counter commits only on admission (below): a rejected
+        // co-located twin must not burn the cap for real links after it.
+        let counts_as_nav =
+            is_nav_role(&node.role) && !node.has_focus && !is_doc_or_dl && !goal_match;
+        if counts_as_nav && self.nav_count >= self.nav_cap {
+            return false;
         }
 
         // Drop completely unnamed non-focused chrome buttons (e.g. YouTube `btn ""`) unless
-        // they carry an automation_id or value!
+        // they carry an automation_id, value, or help text: an icon
+        // whose only label is its tooltip ("Close") is exactly the
+        // control the planner needs to tell from its neighbours.
         if node.role == "btn"
             && !node.has_focus
             && node.name.is_empty()
             && node.automation_id.is_empty()
             && node.value.is_none()
+            && node.help.as_deref().is_none_or(|h| h.trim().is_empty())
         {
             return false;
         }
@@ -1050,11 +1366,19 @@ impl NodeFilter {
             && !node.name.is_empty()
         {
             let (cx, cy) = node.rect.center();
-            let is_colocated_dup = nodes.iter().rev().take(8).any(|prev| {
-                prev.role == node.role
-                    && prev.name == node.name
-                    && (prev.rect.center().0 - cx).abs() <= 8
-                    && (prev.rect.center().1 - cy).abs() <= 8
+            let name = node.name.trim();
+            // Scan every admitted node, not just the last few: Chromium
+            // twins are often separated by a whole subtree, and a
+            // whitespace/case twin is still the same click point.
+            // Distance first: it rejects nearly every pair, so the
+            // string compares only run for genuine neighbours. This
+            // scan is candidates x admitted (2400 x up to 240).
+            let is_colocated_dup = nodes.iter().any(|prev| {
+                let (px, py) = prev.rect.center();
+                (px as i64 - cx as i64).abs() <= 8
+                    && (py as i64 - cy as i64).abs() <= 8
+                    && prev.role == node.role
+                    && prev.name.trim().eq_ignore_ascii_case(name)
             });
             if is_colocated_dup {
                 return false;
@@ -1063,17 +1387,25 @@ impl NodeFilter {
 
         // Cap repetitive identical chrome noise buttons ("Snooze thread" x 7, "Action menu" x 8),
         // while NEVER truncating legitimate multi-row Download / Save / Export / Open buttons!
+        // Close/cancel-class buttons get the same headroom: a tab
+        // strip exposes one "Close" per tab plus the window X, and
+        // capping at 2 silently dropped the window X from the
+        // snapshot — the duplicate-close confusion itself.
         if node.role == "btn" && !node.has_focus && !node.name.is_empty() {
-            let max_repeat = if is_primary_action_name(&node.name) || is_doc_or_dl {
-                12
-            } else {
-                2
-            };
-            let count = self.repeated_btn_names.entry(node.name.clone()).or_insert(0);
-            *count += 1;
-            if *count > max_repeat {
+            let close_class = ["close", "cancel", "dismiss"]
+                .iter()
+                .any(|w| contains_word_ci(node.name.trim(), w));
+            let max_repeat = if is_primary || is_doc_or_dl || close_class { 12 } else { 2 };
+            // Borrowed lookup first: `entry(name.clone())` allocated
+            // a String for every button candidate, hit or miss.
+            if !self.repeated_btn_names.contains_key(&node.name) {
+                self.repeated_btn_names.insert(node.name.clone(), 0);
+            }
+            let count = self.repeated_btn_names.get_mut(&node.name).unwrap();
+            if *count >= max_repeat {
                 return false;
             }
+            *count += 1;
         }
 
         // Cap repetitive list/grid `item` rows so sidebars leave room for the active conversation/page
@@ -1087,8 +1419,8 @@ impl NodeFilter {
                 let (px, py) = prev.center();
                 prev.role == "item"
                     && (prev.name == node.name || prev.name.starts_with(&node.name))
-                    && (cx - px).abs() < 80
-                    && (cy - py).abs() < 32
+                    && (cx as i64 - px as i64).abs() < 80
+                    && (cy as i64 - py as i64).abs() < 32
             });
             if is_dup_item {
                 return false;
@@ -1099,22 +1431,33 @@ impl NodeFilter {
         // Cap repetitive identical static `text` nodes (e.g. Chess.com's 45 stacked SVG
         // "1.00" nodes at the same coordinate) so they never starve the UIA node budget!
         if node.role == "text" && !node.name.is_empty() && !node.has_focus {
-            let count = self.repeated_text_names.entry((node.name.clone(), node.rect.center())).or_insert(0);
-            *count += 1;
-            if *count > 2 {
-                return false;
-            }
             if let Some(prev) = nodes.last() {
                 if prev.is_interactive() && prev.name == node.name {
                     return false;
                 }
             }
+            let at_centre = self.repeated_text_names.entry(node.rect.center()).or_default();
+            let count = match at_centre.iter_mut().find(|(n, _)| n == &node.name) {
+                Some((_, count)) => count,
+                None => {
+                    at_centre.push((node.name.clone(), 0));
+                    &mut at_centre.last_mut().unwrap().1
+                }
+            };
+            if *count >= 2 {
+                return false;
+            }
+            *count += 1;
+        }
+        if counts_as_nav {
+            self.nav_count += 1;
         }
         true
     }
 }
 
 /// Prunes unnamed wrappers that would only cost the model tokens.
+#[cfg(any(windows, target_os = "macos"))]
 fn is_worth_showing(node: &UiNode) -> bool {
     let UiNode { name, value, actions, has_focus, rect, automation_id, .. } = node;
     let (role, has_focus) = (node.role.as_str(), *has_focus);
@@ -1127,7 +1470,13 @@ fn is_worth_showing(node: &UiNode) -> bool {
     if is_container && actions.is_empty() && value.is_none() && !has_focus && name.len() < 4 {
         return false;
     }
-    if role == "link" && name.is_empty() && !has_focus {
+    // An unnamed link whose tooltip names it is identifiable; only
+    // the truly anonymous ones are noise.
+    if role == "link"
+        && name.is_empty()
+        && !has_focus
+        && node.help.as_deref().is_none_or(|h| h.trim().is_empty())
+    {
         return false;
     }
     if role == "text" && name.is_empty() && value.is_none() {
@@ -1149,8 +1498,10 @@ fn is_worth_showing(node: &UiNode) -> bool {
 }
 
 fn is_primary_action_name(name: &str) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    if low.is_empty() {
+    // Case-insensitive search on the borrowed name: this runs per
+    // scanned candidate and must not allocate a lowercased copy.
+    let name = name.trim();
+    if name.is_empty() {
         return false;
     }
     [
@@ -1159,7 +1510,7 @@ fn is_primary_action_name(name: &str) -> bool {
         "download", "export", "open", "view", "attachment", "file",
     ]
     .iter()
-    .any(|kw| low.contains(kw))
+    .any(|kw| contains_ascii_ci(name, kw))
 }
 
 /// Identifies visible links, buttons, or list items representing downloadable files or documents
@@ -1168,14 +1519,11 @@ pub(crate) fn is_document_or_download_node(node: &UiNode) -> bool {
     if !matches!(node.role.as_str(), "link" | "btn" | "item" | "menu") {
         return false;
     }
-    let name_low = node.name.trim().to_ascii_lowercase();
-    let val_low = node
-        .value
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if name_low.is_empty() && val_low.is_empty() {
+    // Borrowed, allocation-free (per scanned candidate; see
+    // `is_primary_action_name`).
+    let name = node.name.trim();
+    let value = node.value.as_deref().unwrap_or("").trim();
+    if name.is_empty() && value.is_empty() {
         return false;
     }
     const EXTS: &[&str] = &[
@@ -1184,7 +1532,7 @@ pub(crate) fn is_document_or_download_node(node: &UiNode) -> bool {
     ];
     if EXTS
         .iter()
-        .any(|ext| name_low.contains(ext) || val_low.contains(ext))
+        .any(|ext| contains_ascii_ci(name, ext) || contains_ascii_ci(value, ext))
     {
         return true;
     }
@@ -1192,18 +1540,19 @@ pub(crate) fn is_document_or_download_node(node: &UiNode) -> bool {
         "download", "export", "attachment", "document", "report", "invoice", "syllabus", "slides",
         "worksheet", "handbook", "manual", "paper", "chapter",
     ];
-    DOC_KEYWORDS.iter().any(|kw| name_low.contains(kw))
+    DOC_KEYWORDS.iter().any(|kw| contains_ascii_ci(name, kw))
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn rect_intersects_viewport(rect: &Rect, win: &Rect) -> bool {
     if win.is_empty() {
         return true;
     }
     let margin = 24;
-    rect.right >= win.left - margin
-        && rect.left <= win.right + margin
-        && rect.bottom >= win.top - margin
-        && rect.top <= win.bottom + margin
+    rect.right as i64 >= win.left as i64 - margin
+        && rect.left as i64 <= win.right as i64 + margin
+        && rect.bottom as i64 >= win.top as i64 - margin
+        && rect.top as i64 <= win.bottom as i64 + margin
 }
 
 /// Returns true for OpenGL/Vulkan/DirectX 3D viewport apps that do not expose a UIA tree
@@ -1426,6 +1775,20 @@ mod tests {
     }
 
     #[test]
+    fn browser_tab_lists_are_bounded_and_keep_the_selected_tab() {
+        let tab = |i: usize, selected: bool| crate::types::BrowserTab {
+            title: format!("t{i} {}", "x".repeat(1000)),
+            is_selected: selected,
+            ..Default::default()
+        };
+        let tabs: Vec<_> = (0..1000).map(|i| tab(i, i == 999)).collect();
+        let bounded = bound_browser_tabs(tabs);
+        assert_eq!(bounded.len(), MAX_BROWSER_TABS);
+        assert!(bounded.iter().any(|t| t.is_selected), "selected tab survives the cap");
+        assert!(bounded.iter().all(|t| t.title.chars().count() <= 256));
+    }
+
+    #[test]
     fn browser_tabs_cache_invalidates_on_title_change_and_ttl() {
         let t0 = Instant::now();
         let tab = |title: &str| BrowserTab {
@@ -1507,6 +1870,78 @@ mod tests {
         let (snap_a, rx_a) = snapshot_cmd(false, 90);
         drop(rx_a);
         assert!(plan_batch(vec![snap_a]).is_empty());
+
+        // Different goals never coalesce: admission ranking is
+        // goal-specific, so a shared capture could drop the other
+        // waiter's target control.
+        let goal_cmd = |goal: &str| {
+            let (reply, rx) = oneshot::channel();
+            (
+                UiaCommand::SnapshotForeground {
+                    observe_only: false,
+                    max_nodes: 90,
+                    goal: Some(goal.into()),
+                    reply,
+                },
+                rx,
+            )
+        };
+        let (a, _ra) = goal_cmd("download invoice");
+        let (b, _rb) = goal_cmd("send message");
+        let (c, _rc) = goal_cmd("send message");
+        let planned = plan_batch(vec![a, b, c]);
+        assert_eq!(planned.len(), 2, "identical goals coalesce, different do not");
+        // Mixed observe/bound group keeps per-reply observe flags.
+        let (snap_a, _rx_a) = snapshot_cmd(true, 55);
+        let (snap_b, _rx_b) = snapshot_cmd(false, 90);
+        match &plan_batch(vec![snap_a, snap_b])[0] {
+            Planned::SnapshotGroup { replies, .. } => {
+                assert_eq!(
+                    replies.iter().map(|(observe, _)| *observe).collect::<Vec<_>>(),
+                    [true, false]
+                );
+            }
+            _ => panic!("expected coalesced group"),
+        }
+        assert_eq!(clamp_node_budget(0), 1);
+        assert_eq!(clamp_node_budget(90), 90);
+        assert_eq!(clamp_node_budget(usize::MAX), MAX_NODE_BUDGET);
+    }
+
+    #[test]
+    fn planned_work_is_repruned_at_dispatch_so_timed_out_actions_never_fire_late() {
+        // plan_batch checks liveness once, but a batch executes
+        // sequentially: a caller can time out while an earlier
+        // snapshot runs, and its queued Invoke must not fire after.
+        let (reply, rx) = oneshot::channel::<Result<UiaActionResult>>();
+        let planned = plan_batch(vec![UiaCommand::Invoke { element_id: "e1".into(), reply }]);
+        assert_eq!(planned.len(), 1);
+        drop(rx); // caller gave up while the batch was executing
+        assert!(prune_dead(planned.into_iter().next().unwrap()).is_none());
+
+        // Snapshot group: dead waiters are dropped (no clone/send for
+        // them); the group dies only when every waiter is gone.
+        let (snap_a, rx_a) = snapshot_cmd(false, 90);
+        let (snap_b, _rx_b) = snapshot_cmd(false, 90);
+        let planned = plan_batch(vec![snap_a, snap_b]);
+        drop(rx_a);
+        match prune_dead(planned.into_iter().next().unwrap()) {
+            Some(Planned::SnapshotGroup { replies, .. }) => assert_eq!(replies.len(), 1),
+            _ => panic!("group with one live waiter must survive"),
+        }
+        let (snap_a, rx_a) = snapshot_cmd(false, 90);
+        let planned = plan_batch(vec![snap_a]);
+        drop(rx_a);
+        assert!(prune_dead(planned.into_iter().next().unwrap()).is_none());
+    }
+
+    #[test]
+    fn goal_keywords_are_capped_so_admission_stays_bounded() {
+        // Admission scans every keyword against every candidate name;
+        // an unbounded goal made that quadratic in goal length.
+        let goal = (0..500).map(|i| format!("keyword{i}")).collect::<Vec<_>>().join(" ");
+        assert!(goal_keywords(&goal).len() <= 32);
+        assert_eq!(goal_keywords("download the invoice"), ["download", "invoice"]);
     }
 
     #[test]
@@ -1523,6 +1958,48 @@ mod tests {
         assert!(!unknown.used_pattern, "unknown must never claim verified success");
         assert_eq!(unknown.outcome, InvokeOutcome::Unknown);
         assert!(unknown.message.contains("UNKNOWN"), "legacy message readers can tell it apart");
+    }
+
+    #[tokio::test]
+    async fn action_reply_timeout_and_lost_reply_are_unknown_never_plain_errors() {
+        // Toggle/select/expand share this path with invoke: a timeout must
+        // not reach the executor as an Err it would click-fall-back from.
+        let (_tx, rx) = oneshot::channel::<Result<UiaActionResult>>();
+        let timed_out = UiaEngine::await_action_reply_within(
+            rx,
+            "toggle",
+            "e7",
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("timeout maps to Unknown, not Err");
+        assert_eq!(timed_out.outcome, InvokeOutcome::Unknown);
+        assert!(!timed_out.used_pattern);
+
+        let (tx, rx) = oneshot::channel::<Result<UiaActionResult>>();
+        drop(tx);
+        let lost = UiaEngine::await_action_reply_within(
+            rx,
+            "select",
+            "e8",
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("lost reply maps to Unknown, not Err");
+        assert_eq!(lost.outcome, InvokeOutcome::Unknown);
+
+        // A definitive backend answer passes through untouched.
+        let (tx, rx) = oneshot::channel::<Result<UiaActionResult>>();
+        let _ = tx.send(Ok(UiaActionResult::not_invoked("no pattern".into(), None)));
+        let answered = UiaEngine::await_action_reply_within(
+            rx,
+            "expand",
+            "e9",
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answered.outcome, InvokeOutcome::NotInvoked);
     }
 
     fn node(role: &str, name: &str, x: i32) -> UiNode {
@@ -1584,6 +2061,127 @@ mod tests {
         nodes.push(goal_link);
         let composer = node("edit", "Message", 9200);
         assert!(filter.admit(&composer, &nodes));
+    }
+
+    #[test]
+    fn rejected_duplicate_links_do_not_burn_the_nav_cap() {
+        // Chromium twins are rejected as co-located duplicates; counting
+        // them against the nav cap starved every real link after them,
+        // so the model never saw controls that were on screen.
+        let mut filter = NodeFilter::new(90);
+        let mut nodes: Vec<UiNode> = Vec::new();
+        let first = node("link", "Inbox", 0);
+        assert!(filter.admit(&first, &nodes));
+        nodes.push(first);
+        for _ in 0..60 {
+            let twin = node("link", "Inbox", 0);
+            assert!(!filter.admit(&twin, &nodes), "co-located twin rejected");
+        }
+        let distinct = node("link", "Settings", 4000);
+        assert!(filter.admit(&distinct, &nodes), "distinct link still admitted");
+    }
+
+    #[test]
+    fn close_buttons_and_help_labelled_icons_survive_admission() {
+        // One "Close" per tab plus the window X: the repeat cap
+        // must not drop the window X (it did at 2).
+        let mut filter = NodeFilter::new(240);
+        let mut nodes: Vec<UiNode> = Vec::new();
+        for i in 0..8 {
+            let close = node("btn", "Close", i * 200);
+            assert!(filter.admit(&close, &nodes), "close #{i} admitted");
+            nodes.push(close);
+        }
+        // Noise repeats still cap.
+        let mut snoozed = 0;
+        for i in 0..6 {
+            let snooze = node("btn", "Snooze thread", 3000 + i * 200);
+            if filter.admit(&snooze, &nodes) {
+                snoozed += 1;
+                nodes.push(snooze);
+            }
+        }
+        assert_eq!(snoozed, 2, "chrome noise still capped");
+        // Unnamed icon identified only by its tooltip is admitted;
+        // a truly anonymous one is not.
+        let mut icon = node("btn", "", 6000);
+        icon.help = Some("Close".into());
+        assert!(filter.admit(&icon, &nodes), "help-labelled icon admitted");
+        let anonymous = node("btn", "", 6400);
+        assert!(!filter.admit(&anonymous, &nodes));
+    }
+
+    #[test]
+    fn observe_only_ids_cannot_collide_with_bound_ids() {
+        // An observe snapshot does not bind its ids; if they reuse the
+        // bound snapshot's `e1..` namespace, invoking an observe id
+        // silently acts on the previous snapshot's element.
+        let mut snap = UiSnapshot {
+            nodes: vec![node("btn", "Close", 0), node("btn", "Save", 100)],
+            ..Default::default()
+        };
+        snap.nodes[0].id = "e1".into();
+        snap.nodes[1].id = "e2".into();
+        mark_observe_only_ids(&mut snap);
+        assert_eq!(snap.nodes[0].id, "obs_e1");
+        assert_eq!(snap.nodes[1].id, "obs_e2");
+        // Idempotent: a coalesced group must not double-prefix.
+        mark_observe_only_ids(&mut snap);
+        assert_eq!(snap.nodes[0].id, "obs_e1");
+        // Id-less controls stay id-less: no shared fake `obs_` id.
+        snap.nodes[0].id = String::new();
+        mark_observe_only_ids(&mut snap);
+        assert_eq!(snap.nodes[0].id, "");
+    }
+
+    #[test]
+    fn query_bindings_are_bounded_and_keep_snapshot_and_current_generation() {
+        let mut cache: HashMap<String, (i32, Rect)> = HashMap::new();
+        bind_element(&mut cache, "e1".into(), 1, Rect::default());
+        for i in 0..(MAX_BOUND_ELEMENTS + 10) {
+            bind_element(&mut cache, format!("q1_{i}"), i as i32, Rect::default());
+        }
+        // The generation being handed out is never evicted, even past
+        // the cap: evicting its earliest ids would return dead ids
+        // from a single large query.
+        assert!(cache.contains_key("e1"), "snapshot binding kept");
+        assert!(cache.contains_key("q1_0"), "live generation kept past the cap");
+        // A new generation evicts older query bindings (with
+        // headroom, so the eviction scan is not paid per bind),
+        // never its own entries or the snapshot's.
+        bind_element(&mut cache, "q2_1".into(), 7, Rect::default());
+        bind_element(&mut cache, "q2_2".into(), 8, Rect::default());
+        assert!(cache.contains_key("e1"));
+        assert!(cache.contains_key("q2_1") && cache.contains_key("q2_2"));
+        assert!(
+            cache.len() <= MAX_BOUND_ELEMENTS - MAX_BOUND_ELEMENTS / 8 + 2,
+            "evicted with headroom: {}",
+            cache.len()
+        );
+        assert!(
+            !cache.contains_key("q1_0") && !cache.contains_key("q1_11"),
+            "oldest stale-generation bindings evicted first"
+        );
+    }
+
+    #[test]
+    fn eviction_orders_by_generation_age_not_suffix() {
+        // An ancient high-suffix id must go before a recent
+        // low-suffix one: suffix-only ordering evicted the newest
+        // query's `q9_1` while keeping dead `q1_9999`.
+        let mut cache: HashMap<String, (i32, Rect)> = HashMap::new();
+        bind_element(&mut cache, "q1_9999".into(), 0, Rect::default());
+        for i in 1..MAX_BOUND_ELEMENTS {
+            bind_element(&mut cache, format!("q9_{i}"), i as i32, Rect::default());
+        }
+        assert_eq!(cache.len(), MAX_BOUND_ELEMENTS);
+        bind_element(&mut cache, "q10_1".into(), 7, Rect::default());
+        assert!(!cache.contains_key("q1_9999"), "ancient generation evicted first");
+        // Headroom evicts 512: q1_9999 plus q9_1..=q9_511, so q9_512
+        // survives — suffix-only ordering would have kept q1_9999
+        // and evicted q9_512 instead.
+        assert!(cache.contains_key("q9_512"), "recent generation survives");
+        assert!(cache.contains_key("q10_1"));
     }
 }
 
