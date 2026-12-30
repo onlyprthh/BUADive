@@ -13,6 +13,7 @@ pub enum ModelFamily {
     GeminiHeliumLow,
     ClaudeHaiku,
     LocalVlm,
+    NvidiaLightning,
     Standard,
 }
 
@@ -21,6 +22,9 @@ pub struct ModelPromptProfile {
     pub family: ModelFamily,
     pub label: &'static str,
     pub prefer_set_of_mark: bool,
+    /// Text-only model (Nemotron Lightning): no image input at all, so the
+    /// harness must not capture/attach frames or offer screenshot tools.
+    pub text_only: bool,
     pub addendum: &'static str,
 }
 
@@ -29,11 +33,22 @@ impl ModelPromptProfile {
         let m = model.trim().to_ascii_lowercase();
         let is_low = matches!(effort, ReasoningEffort::None | ReasoningEffort::Low);
 
+        if is_text_only_model(provider, model) {
+            return Self {
+                family: ModelFamily::NvidiaLightning,
+                label: "Nemotron Lightning (text-only)",
+                prefer_set_of_mark: false,
+                text_only: true,
+                addendum: "\n[PROFILE: NEMOTRON LIGHTNING — TEXT ONLY]\n- You cannot see images. Never call screenshot/snippet, never use click {\"visual\":...} or Set-of-Mark numbers; ground every action in the UIA DOM ids/names below.\n- Duplicate labels carry `dup i/n` + ancestor `in=\"...\"` context: target the exact id, never the ambiguous name alone.\n- If a target is not in the DOM, scroll or inspect to reveal it, or finish by asking — do not guess coordinates.",
+            };
+        }
+
         if m.contains("luna") || (matches!(provider, ProviderKind::Codex | ProviderKind::OpenAiByok) && is_low && (m.contains("mini") || m.contains("nano") || m.contains("gpt-6"))) {
             return Self {
                 family: ModelFamily::Gpt6LunaLow,
                 label: "GPT-6 Luna Low",
                 prefer_set_of_mark: true,
+                text_only: false,
                 addendum: "\n[PROFILE: GPT-6 LUNA LOW]\n- Prefer compact multi-step JSON batches for deterministic clicks/typing; attach optional `expect_text`/`expect_window` checks after risky clicks so failures stop immediately.\n- When asked to click, type, or operate an app on screen, ALWAYS emit the actual tool actions first — NEVER answer from mental math or claim done without executing the requested UI actions.\n- For visual fallbacks, pick numbered Set-of-Mark badges (`click {\"number\":7}`) or exact UIA IDs instead of estimating pixels.\n- Keep `thought` <= 12 words (or omit on trivial clicks/games).",
             };
         }
@@ -43,7 +58,8 @@ impl ModelPromptProfile {
                 family: ModelFamily::GeminiHeliumLow,
                 label: "Gemini Helium Low",
                 prefer_set_of_mark: true,
-                addendum: "\n[PROFILE: GEMINI HELIUM LOW]\n- Output strictly ONE raw JSON object with valid double-quoted keys (no markdown fences, no commentary).\n- Always read `LAYER: Dialog/Sheet/Menu` nodes FIRST before touching underlying window controls.\n- Never repeat a failed click ID; use Set-of-Mark badge numbers (`click {\"number\":N}`) or `screenshot {\"resolution\":\"360p\",\"som\":true}` if a control is missing.",
+                text_only: false,
+                addendum: "\n[PROFILE: GEMINI HELIUM LOW]\n- Output strictly ONE raw JSON object with valid double-quoted keys (no markdown fences, no commentary).\n- Always read `LAYER: Dialog/Sheet/Menu` nodes FIRST before touching underlying window controls.\n- Never repeat a failed click ID; use Set-of-Mark badge numbers (`click {\"number\":N}`) or `screenshot {\"resolution\":\"480p\",\"som\":true}` if a control is missing.",
             };
         }
 
@@ -52,6 +68,7 @@ impl ModelPromptProfile {
                 family: ModelFamily::ClaudeHaiku,
                 label: "Claude Haiku / Low",
                 prefer_set_of_mark: true,
+                text_only: false,
                 addendum: "\n[PROFILE: CLAUDE HAIKU]\n- Keep plans crisp and batched; rely on live UIA IDs and Set-of-Mark badge numbers rather than coordinate math.\n- Stop and report truthfully if a control is missing or protected.",
             };
         }
@@ -61,6 +78,7 @@ impl ModelPromptProfile {
                 family: ModelFamily::LocalVlm,
                 label: "Local VLM",
                 prefer_set_of_mark: true,
+                text_only: false,
                 addendum: "\n[PROFILE: LOCAL VLM]\n- Emit ONE short JSON action object only. Prefer UIA `id` or Set-of-Mark `number` (`{\"tool\":\"click\",\"args\":{\"number\":3}}`) over raw x/y guesses.",
             };
         }
@@ -69,6 +87,7 @@ impl ModelPromptProfile {
             family: ModelFamily::Standard,
             label: "Standard",
             prefer_set_of_mark: false,
+            text_only: false,
             addendum: "",
         }
     }
@@ -87,15 +106,100 @@ impl ModelPromptProfile {
     }
 }
 
-/// Long requests, and those about tables, summaries or comparisons, need a plan. Short commands don't.
+/// Text-only gate: Nemotron Lightning (and any non-VL NVIDIA id) rejects
+/// image parts, so captures must never be taken or offered for it. Mirrors
+/// the provider-side image gate in `buadive-providers` byok.
+pub fn is_text_only_model(provider: &ProviderKind, model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    if m.contains("lightning") {
+        return true;
+    }
+    let nvidia = matches!(provider, ProviderKind::NvidiaByok) || m.starts_with("nvidia/");
+    nvidia && !m.contains("-vl") && !m.contains("vision")
+}
+
+/// Complexity is the shape of the work, never its length: a long
+/// dictation or a long noun phrase is still one step, while a short
+/// chain of effects, a condition, or a planning/analysis verb needs
+/// the strong model. Length alone used to route verbatim typing to
+/// the slow plan-ahead turn.
 pub fn complex_task(goal: &str) -> bool {
-    const LONG: usize = 15;
-    const KINDS: &[&str] = &[
-        "spreadsheet", "summary", "summarize", "compare", "analyze", "analyse", "presentation", "organize",
+    // Verbs that are planning/analysis by themselves.
+    const STRONG: &[&str] = &[
+        "compare", "summarize", "summarise", "analyze", "analyse", "research",
+        "organize", "organise", "debug", "refactor", "investigate",
     ];
+    // Distinct effect verbs: two or more in one goal is a chain the
+    // planner must sequence. Pure navigation/dictation verbs (open,
+    // look, show, type, write, scroll, click, play) are deliberately
+    // absent — "open YouTube and look for X" and a long typed message
+    // stay on the fast model however many payload words follow.
+    const EFFECTS: &[&str] = &[
+        "download", "upload", "rename", "move", "send", "attach", "book",
+        "find", "check", "close", "delete", "copy", "save", "forward",
+        "reply", "submit", "order", "buy", "pay", "create", "install",
+        "uninstall", "extract", "convert", "merge", "sort", "draft",
+        "schedule", "cancel", "fix", "translate", "fill",
+        // Hindi/Hinglish effect verbs (verb-final speech).
+        "bhej", "bhejo", "band", "dhundho", "dhoondo", "hatao", "banao",
+        "भेजो", "बंद", "ढूंढो", "हटाओ", "बनाओ",
+    ];
+    // Whitespace tokens with edge punctuation trimmed: keeps
+    // Devanagari words (whose vowel signs are not alphanumeric)
+    // intact instead of shattering them on every matra.
     let goal = goal.to_lowercase();
-    goal.split_whitespace().count() >= LONG
-        || goal.split(|c: char| !c.is_alphanumeric()).any(|word| KINDS.contains(&word))
+    let words: Vec<&str> = goal
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && !('\u{0900}'..='\u{097f}').contains(&c)))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|w| STRONG.contains(w)) {
+        return true;
+    }
+    // "Plan" is a planning verb only in verb position; "show the plan"
+    // is a noun phrase and stays fast.
+    if words.first().is_some_and(|w| *w == "plan")
+        || words.windows(2).any(|w| w[1] == "plan" && matches!(w[0], "please" | "to" | "and" | "then"))
+    {
+        return true;
+    }
+    // Building a structured artifact ("create a spreadsheet tracking
+    // expenses by category") is planning; opening one is not.
+    let builds = words.iter().any(|w| matches!(*w, "create" | "make" | "build" | "banao" | "बनाओ"));
+    let structured = words.iter().any(|w| {
+        matches!(
+            *w,
+            "spreadsheet" | "presentation" | "tracker" | "tracking" | "budget"
+                | "itinerary" | "dashboard" | "report" | "table"
+        )
+    });
+    if builds && structured {
+        return true;
+    }
+    let mut effects: Vec<&str> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        // Hindi "band karo" = close; bare "band" is usually music.
+        let band_close = *w == "band"
+            && words.get(i + 1).is_some_and(|n| matches!(*n, "karo" | "kar" | "kardo"));
+        if (EFFECTS.contains(w) || band_close) && *w != "band" || band_close {
+            if !effects.contains(w) {
+                effects.push(w);
+            }
+        }
+    }
+    if effects.len() >= 2 {
+        return true;
+    }
+    // A condition or a wide-scope quantifier on a single effect still
+    // needs judgment ("book it if it lands before noon", "close every
+    // tab playing sound" — the latter also chains two effects).
+    let conditional = words
+        .iter()
+        .any(|w| matches!(*w, "if" | "unless" | "until" | "whenever" | "agar"));
+    let wide_scope = words
+        .iter()
+        .any(|w| matches!(*w, "every" | "all" | "each" | "sab" | "सब"));
+    !effects.is_empty() && (conditional || wide_scope)
 }
 
 /// Tracks consecutive stuck turns (`stale_target`, parse error, or repeated no-progress action)
@@ -181,6 +285,30 @@ mod tests {
     }
 
     #[test]
+    fn lightning_is_text_only_and_never_offered_vision() {
+        for (prov, model) in [
+            (ProviderKind::NvidiaByok, "nvidia/nemotron-3.5-lightning-30b-a3b"),
+            (ProviderKind::OpenAiByok, "nvidia/nemotron-3.5-lightning-30b-a3b"),
+            (ProviderKind::NvidiaByok, "nemotron-3.5-lightning-30b-a3b"),
+        ] {
+            assert!(is_text_only_model(&prov, model), "{model}");
+            let prof = ModelPromptProfile::for_model(&prov, model, ReasoningEffort::None);
+            assert_eq!(prof.family, ModelFamily::NvidiaLightning);
+            assert!(prof.text_only && !prof.prefer_set_of_mark);
+            assert!(prof.addendum.contains("TEXT ONLY"));
+            assert!(prof.addendum.contains("dup i/n"));
+        }
+        for (prov, model) in [
+            (ProviderKind::NvidiaByok, "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+            (ProviderKind::OpenAiByok, "gpt-5.4-mini"),
+            (ProviderKind::GeminiByok, "gemini-helium"),
+        ] {
+            assert!(!is_text_only_model(&prov, model), "{model}");
+            assert!(!ModelPromptProfile::for_model(&prov, model, ReasoningEffort::None).text_only);
+        }
+    }
+
+    #[test]
     fn only_demanding_requests_are_complex() {
         for goal in [
             "Compare the prices on these two pages",
@@ -196,6 +324,36 @@ mod tests {
             "",
         ] {
             assert!(!complex_task(goal), "{goal}");
+        }
+    }
+
+    #[test]
+    fn length_alone_is_not_complexity() {
+        // Long dictation is one typing step however many words the
+        // payload has; routing it to the strong model + plan-ahead
+        // turn only adds latency to a verbatim copy.
+        for goal in [
+            "Type a message to Ahmed saying I will be late because the traffic on the highway is really bad today and I am sorry",
+            "Write to my manager that the quarterly report will be ready tomorrow morning after I finish reviewing all of the numbers carefully",
+            "Open the YouTube video about the history of the Roman empire that I was watching yesterday evening before dinner with my brother",
+            "What is the name of the actor who played the main character in that movie we watched last weekend at your place",
+            "Open the spreadsheet",
+            "Show me the summary of this document please",
+        ] {
+            assert!(!complex_task(goal), "{goal}");
+        }
+        // Genuinely multi-step / planning work stays complex, even when
+        // it is short: several effects, sequencing, or a condition.
+        for goal in [
+            "Download the invoice, rename it and send it to Ana",
+            "Find the cheapest flight to Delhi next Friday and book it if it lands before noon",
+            "Open Gmail, find the invoice from last month, download it, then attach it to a reply to Ana",
+            "Research laptops under 80000 and compare the best three",
+            "Create a spreadsheet tracking my monthly expenses by category",
+            "Plan a two week trip to Japan in April with hotels in Tokyo and Kyoto",
+            "Check every tab and close the ones playing sound",
+        ] {
+            assert!(complex_task(goal), "{goal}");
         }
     }
 

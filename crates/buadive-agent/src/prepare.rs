@@ -49,8 +49,14 @@ impl SessionPreparer {
         *self.cached_snapshot.lock() = None;
     }
 
-    /// Runs foreground UIA capture, coalesced provider readiness check, and network probe
-    /// concurrently, cancelling immediately if `hub` fires Stop.
+    /// Runs foreground UIA capture and network probe concurrently and
+    /// returns as soon as both land. Provider readiness warming is
+    /// detached: it can take seconds on a cold provider, and joining it
+    /// here delayed everything downstream of preparation (snapshot
+    /// visit recording, visual-eyes prewarm) behind a result no caller
+    /// reads. The detached warm still cancels on Stop, and the
+    /// planning path has its own readiness handling. `readiness` in
+    /// the result therefore reports only "warming detached".
     pub async fn prepare_concurrent<F>(
         &self,
         uia: &UiaEngine,
@@ -61,7 +67,7 @@ impl SessionPreparer {
         validate_reply: F,
     ) -> PreparedContext
     where
-        F: Fn(&str) -> bool + Send + Sync,
+        F: Fn(&str) -> bool + Send + Sync + 'static,
     {
         let started = Instant::now();
         let ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
@@ -85,22 +91,26 @@ impl SessionPreparer {
             snap
         };
 
-        let ready_fut = async {
-            if cfg.saves_model_requests() {
-                return Ok((0, false));
-            }
-            providers
-                .ensure_ready(
-                    &cfg.provider,
-                    cfg.api(),
-                    &cfg.model,
-                    cfg.reasoning_effort,
-                    cfg.codex_fast_enabled(),
-                    ttl,
-                    validate_reply,
-                )
-                .await
-        };
+        if !cfg.saves_model_requests() {
+            let providers = providers.clone();
+            let cfg = cfg.clone();
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = hub.cancelled() => {}
+                    _ = providers.ensure_ready(
+                        &cfg.provider,
+                        cfg.api(),
+                        &cfg.model,
+                        cfg.reasoning_effort,
+                        cfg.codex_fast_enabled(),
+                        ttl,
+                        validate_reply,
+                    ) => {}
+                }
+            });
+        }
 
         let net_fut = async {
             if cfg.network_health_monitoring {
@@ -119,11 +129,11 @@ impl SessionPreparer {
                 prepared_ms: started.elapsed().as_millis() as u64,
                 captured_at: Instant::now(),
             },
-            (snapshot, readiness, network) = async {
-                tokio::join!(snap_fut, ready_fut, net_fut)
+            (snapshot, network) = async {
+                tokio::join!(snap_fut, net_fut)
             } => PreparedContext {
                 snapshot,
-                readiness,
+                readiness: Ok((0, false)),
                 network,
                 prepared_ms: started.elapsed().as_millis() as u64,
                 captured_at: Instant::now(),

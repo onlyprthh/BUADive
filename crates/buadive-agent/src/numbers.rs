@@ -113,20 +113,67 @@ pub fn parse_number_command(input: &str, overlay_active: bool) -> Option<NumberV
 }
 
 /// Builds up to `MAX_SOM_BADGES` interactive candidates from a `UiSnapshot`.
+/// Duplicate nodes get ONE badge, by exactly the rule the cursor
+/// stamper applies when it paints badges (`is_duplicate_candidate`):
+/// same element id, same rect, or the same non-empty label with
+/// centres within 4px — UIA trees routinely expose both a wrapper
+/// and its inner control (near-duplicate close-X rects). The two
+/// rules must not diverge: when this list kept a twin the stamper
+/// dropped, the legend listed two entries for the one badge shown,
+/// and a spoken number could not tell the twins apart anyway.
 pub fn build_som_candidates(snap: &UiSnapshot) -> Vec<SomCandidate> {
-    snap.nodes
+    build_som_candidates_counted(snap).0
+}
+
+/// Candidates plus how many *distinct* controls the badge cap left
+/// unbadged, so model/user-facing output can say so instead of
+/// implying every control carries a number.
+pub fn build_som_candidates_counted(snap: &UiSnapshot) -> (Vec<SomCandidate>, usize) {
+    let mut out: Vec<SomCandidate> = Vec::new();
+    let mut omitted: Vec<SomCandidate> = Vec::new();
+    for n in snap
+        .nodes
         .iter()
         .filter(|n| n.is_interactive() && n.is_enabled && !n.is_protected && !n.rect.is_empty())
-        .take(MAX_SOM_BADGES)
-        .enumerate()
-        .map(|(i, n)| SomCandidate {
-            index: i + 1,
+    {
+        let rect = (n.rect.left, n.rect.top, n.rect.right, n.rect.bottom);
+        let centre = (
+            (rect.0 as i64 + rect.2 as i64) / 2,
+            (rect.1 as i64 + rect.3 as i64) / 2,
+        );
+        let duplicate = out.iter().chain(omitted.iter()).any(|k: &SomCandidate| {
+            if !n.id.is_empty() && k.element_id == n.id {
+                return true;
+            }
+            if k.rect == rect {
+                return true;
+            }
+            let kept_centre = (
+                (k.rect.0 as i64 + k.rect.2 as i64) / 2,
+                (k.rect.1 as i64 + k.rect.3 as i64) / 2,
+            );
+            (kept_centre.0 - centre.0).abs() <= 4
+                && (kept_centre.1 - centre.1).abs() <= 4
+                && !n.name.trim().is_empty()
+                && k.name.trim().eq_ignore_ascii_case(n.name.trim())
+        });
+        if duplicate {
+            continue;
+        }
+        let cand = SomCandidate {
+            index: out.len() + 1,
             element_id: n.id.clone(),
             name: n.name.clone(),
             role: n.role.clone(),
-            rect: (n.rect.left, n.rect.top, n.rect.right, n.rect.bottom),
-        })
-        .collect()
+            rect,
+        };
+        if out.len() >= MAX_SOM_BADGES {
+            omitted.push(cand);
+        } else {
+            out.push(cand);
+        }
+    }
+    (out, omitted.len())
 }
 
 /// Stores the currently visible `"Show numbers"` overlay mapping with a strict 20s TTL.
@@ -188,6 +235,109 @@ mod tests {
         assert_eq!(parse_number_command("Click number 99", true), Some(NumberVoiceCommand::Invalid));
         // Normal speech when inactive stays None
         assert_eq!(parse_number_command("Click Save", false), None);
+    }
+
+    #[test]
+    fn candidates_dedupe_twins_before_the_badge_cap() {
+        use buadive_uia::{Rect, UiAction, UiNode};
+        let node = |id: &str, name: &str, left: i32| UiNode {
+            id: id.into(),
+            role: "btn".into(),
+            name: name.into(),
+            rect: Rect { left, top: 0, right: left + 80, bottom: 32 },
+            is_enabled: true,
+            actions: vec![UiAction::Invoke],
+            ..Default::default()
+        };
+        let mut nodes = vec![
+            node("e1", "Save", 0),
+            node("e1", "Save", 0),   // same element id repeated
+            node("e2", "Save", 0),   // co-located twin, different id
+            node("e3", "Save", 200), // same label, different place: real
+        ];
+        // Fill past the cap with twins of one control, then a real one:
+        // the real control must still get a badge.
+        for i in 0..MAX_SOM_BADGES {
+            nodes.push(node(&format!("t{i}"), "Twin", 400));
+        }
+        nodes.push(node("e9", "Last", 600));
+        let snap = UiSnapshot { nodes, ..Default::default() };
+        let cands = build_som_candidates(&snap);
+        let names: Vec<&str> = cands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Save", "Save", "Twin", "Last"]);
+        assert_eq!(cands.iter().map(|c| c.index).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn candidates_dedupe_near_duplicate_twins_like_the_badge_stamper() {
+        // The cursor stamper drops a candidate whose label matches a
+        // kept badge and whose centre is within 4px (wrapper + inner
+        // close-X). The candidate list feeding the legend must apply
+        // the same rule, or the legend lists two entries for the one
+        // badge actually stamped.
+        use buadive_uia::{Rect, UiAction, UiNode};
+        let node = |id: &str, role: &str, name: &str, rect: (i32, i32, i32, i32)| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            rect: Rect { left: rect.0, top: rect.1, right: rect.2, bottom: rect.3 },
+            is_enabled: true,
+            actions: vec![UiAction::Invoke],
+            ..Default::default()
+        };
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "btn", "Close", (900, 0, 960, 40)),
+                // Inner twin: slightly smaller rect, centre within 4px,
+                // label differs only by case/whitespace.
+                node("e2", "btn", " close ", (902, 2, 958, 38)),
+                // Same centre, different label: a real second control
+                // the stamper would badge separately... except the
+                // stamper also drops exact-rect twins; this rect is
+                // offset, so it stays.
+                node("e3", "btn", "Minimize", (904, 0, 964, 40)),
+                // Same label, centre far away: real.
+                node("e4", "btn", "Close", (100, 0, 160, 40)),
+                // Exact rect twin under another label/role: stamper
+                // drops it, legend must too.
+                node("e5", "link", "Dismiss", (900, 0, 960, 40)),
+            ],
+            ..Default::default()
+        };
+        let cands = build_som_candidates(&snap);
+        let ids: Vec<&str> = cands.iter().map(|c| c.element_id.as_str()).collect();
+        assert_eq!(ids, ["e1", "e3", "e4"]);
+        assert_eq!(cands.iter().map(|c| c.index).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn candidates_count_distinct_controls_omitted_by_the_badge_cap() {
+        // Past MAX_SOM_BADGES the legend must be able to say how many
+        // distinct controls got no badge; twins of kept/omitted
+        // controls are not extra omitted controls.
+        use buadive_uia::{Rect, UiAction, UiNode};
+        let node = |id: String, name: &str, left: i32| UiNode {
+            id,
+            role: "btn".into(),
+            name: name.into(),
+            rect: Rect { left, top: 0, right: left + 40, bottom: 40 },
+            is_enabled: true,
+            actions: vec![UiAction::Invoke],
+            ..Default::default()
+        };
+        let mut nodes: Vec<UiNode> = (0..MAX_SOM_BADGES)
+            .map(|i| node(format!("e{i}"), "Btn", (i as i32) * 100))
+            .collect();
+        nodes.push(node("x1".into(), "Extra", 10_000));
+        nodes.push(node("x2".into(), "Extra", 10_000)); // twin of omitted
+        nodes.push(node("x3".into(), "More", 11_000));
+        nodes.push(node("e0".into(), "Btn", 0)); // twin of kept
+        let snap = UiSnapshot { nodes, ..Default::default() };
+        let (cands, omitted) = build_som_candidates_counted(&snap);
+        assert_eq!(cands.len(), MAX_SOM_BADGES);
+        assert_eq!(omitted, 2);
+        let (cands, omitted) = build_som_candidates_counted(&UiSnapshot::default());
+        assert!(cands.is_empty() && omitted == 0);
     }
 
     #[test]

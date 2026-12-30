@@ -23,9 +23,11 @@ pub struct LiveVisualEyes {
 #[derive(Clone)]
 pub struct ObservationRing {
     /// Latest bound snapshot (its `eN` element IDs are valid in `UiaEngine`).
-    latest: Arc<RwLock<Option<(Instant, UiSnapshot)>>>,
+    /// Arc-shared with `latest_observed` when both hold the same capture:
+    /// recording must not deep-clone a whole DOM per snapshot.
+    latest: Arc<RwLock<Option<(Instant, Arc<UiSnapshot>)>>>,
     /// Latest read-only event-driven snapshot (never overwrites `UiaEngine`'s `eN` map).
-    latest_observed: Arc<RwLock<Option<(Instant, UiSnapshot)>>>,
+    latest_observed: Arc<RwLock<Option<(Instant, Arc<UiSnapshot>)>>>,
     /// Latest continuous local `Dive-Vision-0.8B` visual observation for the foreground window.
     latest_eyes: Arc<RwLock<Option<LiveVisualEyes>>>,
     active: Arc<AtomicBool>,
@@ -33,6 +35,11 @@ pub struct ObservationRing {
     visual_spawned: Arc<AtomicBool>,
     goal_hint: Arc<RwLock<String>>,
     wake_visual: Arc<tokio::sync::Notify>,
+    /// One prewarm capture+inference at a time; repeats are pure waste
+    /// competing with the planner for the local model.
+    prewarm_in_flight: Arc<AtomicBool>,
+    /// Cached Dive-Vision discovery (filesystem probes) with a short TTL.
+    vision_ready_cache: Arc<parking_lot::Mutex<Option<(Instant, bool)>>>,
 }
 
 impl Default for ObservationRing {
@@ -46,6 +53,8 @@ impl Default for ObservationRing {
             visual_spawned: Arc::new(AtomicBool::new(false)),
             goal_hint: Arc::new(RwLock::new(String::new())),
             wake_visual: Arc::new(tokio::sync::Notify::new()),
+            prewarm_in_flight: Arc::new(AtomicBool::new(false)),
+            vision_ready_cache: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 }
@@ -58,13 +67,14 @@ impl ObservationRing {
     /// Records a newly captured bound snapshot from an execution or foreground scan.
     pub fn record(&self, snap: UiSnapshot) {
         let now = Instant::now();
-        *self.latest_observed.write() = Some((now, snap.clone()));
+        let snap = Arc::new(snap);
+        *self.latest_observed.write() = Some((now, Arc::clone(&snap)));
         *self.latest.write() = Some((now, snap));
     }
 
     /// Records a read-only background observation without replacing bound `eN` snapshots.
     pub fn record_observed(&self, snap: UiSnapshot) {
-        *self.latest_observed.write() = Some((Instant::now(), snap));
+        *self.latest_observed.write() = Some((Instant::now(), Arc::new(snap)));
     }
 
     /// Records a fresh local `Dive-Vision-0.8B` continuous visual scene summary.
@@ -77,7 +87,7 @@ impl ObservationRing {
         let guard = self.latest.read();
         let (ts, snap) = guard.as_ref()?;
         if ts.elapsed() <= max_age {
-            Some(snap.clone())
+            Some((**snap).clone())
         } else {
             None
         }
@@ -88,10 +98,53 @@ impl ObservationRing {
         let guard = self.latest_observed.read();
         let (ts, snap) = guard.as_ref()?;
         if ts.elapsed() <= max_age {
-            Some(snap.clone())
+            Some((**snap).clone())
         } else {
             None
         }
+    }
+
+    /// True when the fresh observed foreground is BUA Dive itself.
+    /// Reads under the lock — the visual stream ticks every ~320ms and
+    /// must not deep-clone the whole DOM just to check the window.
+    fn observed_is_self(&self, max_age: Duration) -> bool {
+        let guard = self.latest_observed.read();
+        guard.as_ref().is_some_and(|(ts, snap)| {
+            ts.elapsed() <= max_age && buadive_uia::is_self_window(&snap.window)
+        })
+    }
+
+    fn observed_title(&self, max_age: Duration) -> String {
+        let guard = self.latest_observed.read();
+        guard
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() <= max_age)
+            .map(|(_, snap)| snap.window.title.clone())
+            .unwrap_or_default()
+    }
+
+    /// Dive-Vision discovery with a 5s cache: the uncached call stats
+    /// several model paths on disk, and the stream loop asked every tick.
+    fn vision_ready(&self) -> bool {
+        let mut cache = self.vision_ready_cache.lock();
+        if let Some((at, ready)) = *cache {
+            if at.elapsed() < Duration::from_secs(5) {
+                return ready;
+            }
+        }
+        let ready = buadive_providers::discover_dive_vision().has_vision();
+        *cache = Some((Instant::now(), ready));
+        ready
+    }
+
+    /// Claims the single prewarm slot unless a fresh scene summary for
+    /// this window already exists. Returns false when the caller must
+    /// skip the redundant capture+inference.
+    fn claim_prewarm(&self, hwnd: isize) -> bool {
+        if self.fresh_visual_eyes(hwnd, Duration::from_secs(2)).is_some() {
+            return false;
+        }
+        !self.prewarm_in_flight.swap(true, Ordering::SeqCst)
     }
 
     /// Returns the latest local `Dive-Vision` scene summary if fresh and matching `hwnd`.
@@ -138,15 +191,31 @@ impl ObservationRing {
         }
         let ring = self.clone();
         tokio::spawn(async move {
-            let mut last_luma: Option<buadive_cursor::cv_watch::LumaFrame> = None;
-            let mut last_infer_at: Option<Instant> = None;
+            // Latest-wins backpressure: a changed scene emits at most
+            // every 700ms, an unchanged scene emits nothing, and a
+            // failed inference is retried on the stale-refresh cadence
+            // below instead of hammering screenshot+inference every
+            // 320ms tick. The 3.2s stale reset keeps a static scene's
+            // summary inside the 5s freshness window.
+            let mut gate = buadive_cursor::ObservationGate::new(
+                Duration::from_millis(700),
+                Duration::from_millis(1500),
+            );
+            let mut last_success_at: Option<Instant> = None;
+            // When a consumed frame's capture/inference fails, the gate
+            // has already marked that scene emitted: without a retry
+            // reset a static scene would never be described again (and
+            // resetting every tick once stale would hammer inference).
+            let mut retry_at: Option<Instant> = None;
             loop {
                 if !ring.active.load(Ordering::Acquire) || !ring.visual_enabled.load(Ordering::Acquire) {
-                    last_luma = None;
+                    gate.reset();
+                    last_success_at = None;
+                    retry_at = None;
                     ring.wake_visual.notified().await;
                     continue;
                 }
-                if !buadive_providers::discover_dive_vision().has_vision() {
+                if !ring.vision_ready() {
                     ring.visual_enabled.store(false, Ordering::SeqCst);
                     continue;
                 }
@@ -158,36 +227,38 @@ impl ObservationRing {
                 .and_then(Result::ok);
 
                 if let Some(curr) = luma_res {
-                    let changed = match &last_luma {
-                        None => true,
-                        Some(prev) => prev.diff(&curr).is_visual_change(),
-                    };
-                    let stale = last_infer_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(3200));
-                    if (changed || stale)
+                    // Lock-read only: no DOM clone per 320ms tick.
+                    let is_self = ring.observed_is_self(Duration::from_secs(3));
+                    if !is_self
                         && ring.active.load(Ordering::Acquire)
                         && ring.visual_enabled.load(Ordering::Acquire)
                     {
-                        let fg_info = ring.fresh_observed(Duration::from_secs(3));
-                        let is_self = fg_info
-                            .as_ref()
-                            .is_some_and(|s| buadive_uia::is_self_window(&s.window));
-                        if !is_self {
-                            let win_title = fg_info
-                                .as_ref()
-                                .map(|s| s.window.title.clone())
-                                .unwrap_or_default();
+                        if retry_at.is_some_and(|t| Instant::now() >= t) {
+                            gate.reset();
+                            retry_at = None;
+                        } else if retry_at.is_none()
+                            && last_success_at
+                                .is_some_and(|t| t.elapsed() >= Duration::from_millis(3200))
+                        {
+                            gate.reset();
+                        }
+                        if let Some((frame, _delta)) = gate.offer(curr, Instant::now()) {
+                            let win_title = ring.observed_title(Duration::from_secs(3));
                             let goal = ring.goal_hint.read().clone();
-                            let shot = tokio::task::spawn_blocking(|| {
-                                buadive_cursor::capture_screenshot(
+                            let expected_hwnd = (frame.hwnd != 0).then_some(frame.hwnd);
+                            let shot = tokio::task::spawn_blocking(move || {
+                                buadive_cursor::capture_screenshot_bound(
                                     buadive_cursor::ScreenResolution::P480,
                                     buadive_cursor::ScreenshotScope::Window,
                                     &[],
+                                    expected_hwnd,
                                 )
                             })
                             .await
                             .ok()
                             .and_then(Result::ok);
 
+                            let mut described = false;
                             if let Some(shot) = shot {
                                 if let Ok(Ok(eye)) = tokio::time::timeout(
                                     Duration::from_millis(1600),
@@ -200,15 +271,20 @@ impl ObservationRing {
                                 .await
                                 {
                                     ring.record_visual_eyes(LiveVisualEyes {
-                                        hwnd: curr.hwnd,
+                                        hwnd: shot.hwnd.unwrap_or(frame.hwnd),
                                         win_title,
                                         summary: eye.summary,
                                         infer_ms: eye.elapsed_ms,
                                         captured_at: Instant::now(),
                                     });
-                                    last_luma = Some(curr);
-                                    last_infer_at = Some(Instant::now());
+                                    last_success_at = Some(Instant::now());
+                                    described = true;
                                 }
+                            }
+                            if described {
+                                retry_at = None;
+                            } else {
+                                retry_at = Some(Instant::now() + Duration::from_millis(1500));
                             }
                         }
                     }
@@ -221,21 +297,36 @@ impl ObservationRing {
     /// Triggers one fast non-blocking `Dive-Vision` scene read on mic activation so `[LIVE EYES]`
     /// is already warm before the user finishes speaking!
     pub fn prewarm_visual_eyes_once(&self, snap: Option<&UiSnapshot>) {
-        if !buadive_providers::discover_dive_vision().has_vision() {
+        if !self.vision_ready() {
             return;
         }
         if snap.is_some_and(|s| buadive_uia::is_self_window(&s.window)) {
             return;
         }
-        let ring = self.clone();
         let hwnd = snap.map_or(0, |s| s.window.hwnd);
+        // Dedup: a fresh summary or an in-flight prewarm makes another
+        // capture+inference pure contention with the planner.
+        if !self.claim_prewarm(hwnd) {
+            return;
+        }
+        let ring = self.clone();
         let win_title = snap.map(|s| s.window.title.clone()).unwrap_or_default();
         tokio::spawn(async move {
-            let shot = tokio::task::spawn_blocking(|| {
-                buadive_cursor::capture_screenshot(
+            // Release the claim on every exit path.
+            struct Release(Arc<AtomicBool>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _release = Release(Arc::clone(&ring.prewarm_in_flight));
+            let expected_hwnd = (hwnd != 0).then_some(hwnd);
+            let shot = tokio::task::spawn_blocking(move || {
+                buadive_cursor::capture_screenshot_bound(
                     buadive_cursor::ScreenResolution::P480,
                     buadive_cursor::ScreenshotScope::Window,
                     &[],
+                    expected_hwnd,
                 )
             })
             .await
@@ -253,7 +344,7 @@ impl ObservationRing {
             .await
             {
                 ring.record_visual_eyes(LiveVisualEyes {
-                    hwnd,
+                    hwnd: shot.hwnd.unwrap_or(hwnd),
                     win_title,
                     summary: eye.summary,
                     infer_ms: eye.elapsed_ms,
@@ -339,5 +430,22 @@ mod tests {
         assert!(ring.fresh_visual_eyes(0, Duration::from_secs(4)).is_some());
         assert!(ring.fresh_visual_eyes(99, Duration::from_secs(4)).is_none());
         assert!(ring.fresh_visual_eyes(42, Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn prewarm_claim_is_single_flight_and_skips_fresh_scenes() {
+        let ring = ObservationRing::new();
+        assert!(ring.claim_prewarm(42));
+        assert!(!ring.claim_prewarm(42), "second prewarm while one is in flight");
+        ring.prewarm_in_flight.store(false, Ordering::SeqCst);
+        ring.record_visual_eyes(LiveVisualEyes {
+            hwnd: 42,
+            win_title: "GitHub".into(),
+            summary: "ready".into(),
+            infer_ms: 10,
+            captured_at: Instant::now(),
+        });
+        assert!(!ring.claim_prewarm(42), "fresh summary already exists");
+        assert!(ring.claim_prewarm(99), "different window still prewarms");
     }
 }

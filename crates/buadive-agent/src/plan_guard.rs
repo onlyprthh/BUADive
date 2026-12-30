@@ -55,6 +55,20 @@ pub enum PlanStepVerdict {
     Halt { reason: String },
 }
 
+/// Allocation-free ASCII-case-insensitive substring test for the common
+/// case; non-ASCII text falls back to Unicode lowercasing.
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+        return h.len() >= n.len()
+            && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
 fn norm_loose(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -224,17 +238,21 @@ pub fn verify_step_postcondition(
 
     if let Some(ref txt) = exp.expect_text {
         let strict = is_final_step || step.tool != "type_text";
+        // Only a visible, enabled control proves the text is on screen:
+        // hidden/offscreen UIA nodes (collapsed menus, other tabs) carry
+        // the same strings and must not pass the postcondition.
+        let visible = after
+            .nodes
+            .iter()
+            .filter(|n| n.is_enabled && !n.rect.is_empty());
         let matched = if strict {
-            let low = txt.to_ascii_lowercase();
-            after.nodes.iter().any(|n| {
-                n.name.to_ascii_lowercase().contains(&low)
-                    || n.value
-                        .as_deref()
-                        .is_some_and(|v| v.to_ascii_lowercase().contains(&low))
+            visible.into_iter().any(|n| {
+                contains_ci(&n.name, txt)
+                    || n.value.as_deref().is_some_and(|v| contains_ci(v, txt))
             })
         } else {
             let needle = norm_loose(txt);
-            after.nodes.iter().any(|n| {
+            visible.into_iter().any(|n| {
                 norm_loose(&n.name).contains(&needle)
                     || n.value
                         .as_deref()
@@ -277,6 +295,17 @@ pub fn can_quick_click_next(
     if !StepExpectation::from_step(current).is_empty() {
         return false;
     }
+    // A double-click opens/navigates and a right-click opens a menu:
+    // neither is the plain in-place press pipelining assumes, on
+    // either side of the pair.
+    let modified = |s: &PlannedStep| {
+        ["double", "right"]
+            .iter()
+            .any(|k| s.args.get(*k).and_then(|v| v.as_bool()).unwrap_or(false))
+    };
+    if modified(current) || modified(next) {
+        return false;
+    }
     if is_consequential_step(&current.tool, &current.args)
         || is_consequential_step(&next.tool, &next.args)
     {
@@ -287,14 +316,41 @@ pub fn can_quick_click_next(
     if is_download_or_popup_trigger(current, active_window) {
         return false;
     }
-    if let Some(snap) = active_window {
+    // No snapshot is the extreme of "unobserved target": pipelining
+    // blind is exactly what the unobserved-target rule forbids.
+    let Some(snap) = active_window else {
+        return false;
+    };
+    {
+        // The current click must be a plain in-place press. A link/tab/
+        // menu/combo click navigates or opens a popup, after which the
+        // next planned target is stale; a consequential or Close label
+        // hidden behind a bare ID is not a quick-click either.
+        let cur_id = current.args.get("id").and_then(|v| v.as_str());
+        let cur_name = current.args.get("name").and_then(|v| v.as_str());
+        // An unobserved target cannot be judged plain/in-place: the
+        // snapshot does not contain it, so pipelining past it is blind.
+        let Some(node) = snap.find_node(cur_id, cur_name) else {
+            return false;
+        };
+        if node.is_protected
+            || matches!(node.role.as_str(), "link" | "tab" | "menu" | "combo")
+            || is_consequential_label(&node.name)
+            || node.name.trim().eq_ignore_ascii_case("close")
+        {
+            return false;
+        }
         // Never quick-click inside a modal/sheet transition or when a destructive label is targeted.
         let next_id = next.args.get("id").and_then(|v| v.as_str());
         let next_name = next.args.get("name").and_then(|v| v.as_str());
-        if let Some(node) = snap.find_node(next_id, next_name) {
-            if node.is_protected {
-                return false;
-            }
+        let Some(node) = snap.find_node(next_id, next_name) else {
+            return false;
+        };
+        if node.is_protected
+            || is_consequential_label(&node.name)
+            || node.name.trim().eq_ignore_ascii_case("close")
+        {
+            return false;
         }
     }
     true
@@ -309,6 +365,12 @@ pub fn can_quick_click_next(
 ///   (`sign out`, `log out`, `switch account`), downloads, and all consequential actions.
 pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>) -> bool {
     if is_consequential_step(&step.tool, &step.args) {
+        return false;
+    }
+    // Early dispatch runs before the consent dialog can ask, so anything
+    // consent would gate (file:// URL, shell app, sensitive read_file,
+    // switch_tab fallback, close) is held for the full plan instead.
+    if crate::consent::approval_label(&step.tool, &step.args, snap, None).is_some() {
         return false;
     }
     if buadive_providers::is_reversible_early_stream_tool(&step.tool, &step.args) {
@@ -359,6 +421,13 @@ pub fn is_safe_early_stream_action(step: &PlannedStep, snap: Option<&UiSnapshot>
             "pay",
             "checkout",
             "disconnect",
+            "close",
+            "unsubscribe",
+            "cancel subscription",
+            "cancel membership",
+            "deactivate",
+            "leave group",
+            "block",
             // Romanian, without diacritics
             "deconect",
             "iesi din cont",
@@ -387,17 +456,62 @@ pub fn step_can_change_window(step: &PlannedStep) -> bool {
     match step.tool.as_str() {
         "open_app" | "open_url" | "open_path" | "focus_window" | "window_control"
         | "switch_tab" => true,
-        "hotkey" | "press" | "key" => {
-            let keys = step
-                .args
-                .get("keys")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            matches!(
-                keys.as_str(),
-                "alt+tab" | "alt+f4" | "win" | "cmd+tab" | "ctrl+w" | "ctrl+t" | "cmd+w" | "cmd+t"
-            )
+        "hotkey" | "press" | "key" | "press_key" | "keypress" | "hold_key" => {
+            // Same extraction as the executor/consent/gate: the array
+            // and combo spellings execute identically, so they must
+            // raise the same barrier (a string-only parse let
+            // {"keys":["ctrl","w"]} stream past a closed tab).
+            let keys = crate::executor::extract_hotkey_string(&step.args).to_ascii_lowercase();
+            // Judge the key set, not the spelling order.
+            let parts: Vec<&str> = keys.split('+').map(str::trim).filter(|k| !k.is_empty()).collect();
+            let has = |k: &str| parts.contains(&k);
+            let ctrl = has("ctrl") || has("control");
+            let cmd = has("cmd") || has("command") || has("win") || has("super") || has("meta");
+            let alt = has("alt") || has("option") || has("opt");
+            // Every key family that replaces the scene — navigation
+            // (alt+left is the prompt's own "go back"), new window/doc,
+            // file/print dialogs, submit, OS shell shortcuts, Escape
+            // closing a menu/dialog — leaves downstream planned targets
+            // stale until re-observed, exactly like ctrl+w.
+            (parts.len() == 1
+                && matches!(parts[0], "win" | "super" | "meta" | "f5" | "enter" | "return" | "escape" | "esc"))
+                || (alt && (has("tab") || has("f4") || has("left") || has("right")))
+                || (cmd && (has("tab") || has("w") || has("t") || has("q") || has("[") || has("]")
+                    || has("n") || has("o") || has("p") || has("enter") || has("return")))
+                || (ctrl && (has("w") || has("t") || has("l") || has("r") || has("tab")
+                    || has("pageup") || has("pagedown") || has("n") || has("o") || has("p")
+                    || has("enter") || has("return")))
+                // Win/Super combos open shell surfaces (Explorer, Run,
+                // desktop, lock, task view) — any of them replaces the scene.
+                || ((has("win") || has("super")) && parts.len() > 1)
+        }
+        // Submitting a search/message form navigates or replaces content.
+        "type_text" => {
+            step.args.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false)
+                || step
+                    .args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.contains(['\n', '\r']))
+        }
+        // A multi-line paste executes/submits like typed line breaks.
+        "clipboard_write" => {
+            step.args.get("paste").and_then(|v| v.as_bool()).unwrap_or(false)
+                && step
+                    .args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.contains(['\n', '\r']))
+        }
+        // Cross-window drags and opening BUA Dive's own window replace
+        // the foreground scene downstream targets were planned against.
+        "drag_drop" => step
+            .args
+            .get("to_window")
+            .and_then(|v| v.as_str())
+            .is_some_and(|w| !w.trim().is_empty()),
+        "app_control" => {
+            step.args.get("action").and_then(|v| v.as_str()) == Some("open_window")
         }
         _ => false,
     }
@@ -456,6 +570,10 @@ pub struct FirstPressPrefetch {
 const STOP_WORDS: &[&str] = &[
     "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "my", "this", "that", "it",
     "is", "be", "click", "press", "tap", "hit", "open", "please", "can", "you",
+    // Hindi/Hinglish verbs and fillers: the target is the noun before them
+    // ("youtube kholo", "tab band karo", "arre settings dabao").
+    "kholo", "khol", "band", "karo", "kar", "dabao", "chalao", "dikhao", "arre", "bhai",
+    "yaar", "zara", "jara", "please", "na", "abhi", "wala", "wali", "mera", "meri",
 ];
 
 fn content_words(text: &str) -> HashSet<String> {
@@ -473,29 +591,54 @@ pub fn guess_first_press(task: &str, snap: &UiSnapshot) -> Option<FirstPressPref
     if spoken.is_empty() {
         return None;
     }
-    let mut scored: Vec<(usize, &UiNode)> = snap
-        .nodes
-        .iter()
-        .filter(|n| {
-            n.is_enabled
-                && !n.name.trim().is_empty()
-                && matches!(
-                    n.role.as_str(),
-                    "btn" | "link" | "tab" | "menu" | "chk" | "rad" | "item"
-                )
-        })
-        .take(32)
-        .filter_map(|n| {
-            let overlap = spoken.intersection(&content_words(&n.name)).count();
-            (overlap > 0).then_some((overlap, n))
-        })
-        .collect();
-
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    let (best_score, best) = *scored.first()?;
-    if scored.get(1).is_some_and(|(second, _)| *second == best_score) {
+    // Single pass over every pressable node (the old first-32 cap missed
+    // targets lower in the tree), scoring by distinct spoken words in the
+    // name without allocating a word set per node. Coverage breaks the
+    // common exact-vs-longer-label tie ("Subscribe" vs "Subscribe to
+    // channel" for "click subscribe") that used to lose the prefetch.
+    let mut best: Option<((usize, usize), &UiNode)> = None;
+    let mut tied = false;
+    for node in snap.nodes.iter().filter(|n| {
+        n.is_enabled
+            && !n.name.trim().is_empty()
+            && matches!(
+                n.role.as_str(),
+                "btn" | "link" | "tab" | "menu" | "chk" | "rad" | "item"
+            )
+    }) {
+        let mut seen: Vec<String> = Vec::new();
+        let mut name_words = 0usize;
+        for word in node.name.split(|c: char| !c.is_alphanumeric()) {
+            if word.is_empty() {
+                continue;
+            }
+            name_words += 1;
+            let word = word.to_ascii_lowercase();
+            if spoken.contains(&word) && !seen.contains(&word) {
+                seen.push(word);
+            }
+        }
+        if seen.is_empty() {
+            continue;
+        }
+        let score = (seen.len(), seen.len() * 100 / name_words.max(1));
+        match best {
+            None => {
+                best = Some((score, node));
+                tied = false;
+            }
+            Some((best_score, _)) if score > best_score => {
+                best = Some((score, node));
+                tied = false;
+            }
+            Some((best_score, _)) if score == best_score => tied = true,
+            _ => {}
+        }
+    }
+    if tied {
         return None;
     }
+    let (_, best) = best?;
     let args = serde_json::json!({ "id": best.id, "name": best.name });
     Some(FirstPressPrefetch {
         element_id: best.id.clone(),
@@ -602,6 +745,12 @@ pub fn blocks_click_for_highlight_goal(
         "not click",
         "never click",
         "no click",
+        // Hindi/Hinglish prohibition: "highlight karo, click mat karo".
+        "click mat",
+        "mat click",
+        "click nahi",
+        "dabao mat",
+        "mat dabao",
     ];
     if let Some(phrase) = FORBID_PHRASES.iter().find(|p| low.contains(**p)) {
         if !has_nav_or_other_action {
@@ -738,6 +887,7 @@ mod tests {
             actions: vec![UiAction::Invoke],
             is_enabled: true,
             layer,
+            rect: Rect { left: 0, top: 0, right: 120, bottom: 36 },
             ..Default::default()
         }
     }
@@ -782,9 +932,10 @@ mod tests {
             tool: "click".into(),
             args: json!({"id": "e1", "expect_text": "7"}),
         };
-        assert!(can_quick_click_next(&s1, &s2, None));
-        assert!(!can_quick_click_next(&s1, &s_send, None));
-        assert!(!can_quick_click_next(&s_checked, &s2, None));
+        let snap = mk_snap(vec![btn("e1", "7", None), btn("e2", "Plus", None), btn("e3", "Send", None)], "Calc");
+        assert!(can_quick_click_next(&s1, &s2, Some(&snap)));
+        assert!(!can_quick_click_next(&s1, &s_send, Some(&snap)));
+        assert!(!can_quick_click_next(&s_checked, &s2, Some(&snap)));
     }
 
     #[test]
@@ -821,6 +972,16 @@ mod tests {
         // Tie returns None
         let tie_snap = mk_snap(vec![btn("e1", "Open File", None), btn("e2", "Open Folder", None)], "App");
         assert!(guess_first_press("Open", &tie_snap).is_none());
+
+        // An exact-name match beats a longer label sharing the same
+        // single spoken word — otherwise the common Subscribe /
+        // "Subscribe to channel" pair always ties and the prefetch
+        // (and its latency win) is lost.
+        let sub_snap = mk_snap(
+            vec![btn("e1", "Subscribe", None), btn("e2", "Subscribe to channel", None)],
+            "YouTube",
+        );
+        assert_eq!(guess_first_press("click subscribe", &sub_snap).unwrap().element_id, "e1");
     }
 
     #[test]
@@ -921,5 +1082,145 @@ mod tests {
 
         // Explicit request to click the star button is allowed
         assert!(blocks_click_for_highlight_goal("Can you please click the star button?", &click_unstar_id, Some(&snap)).is_none());
+        // Hindi prohibition blocks the click the same way.
+        assert!(blocks_click_for_highlight_goal(
+            "Stars highlight karo, click mat karo",
+            &click_unstar_id,
+            Some(&snap)
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn early_stream_holds_consent_gated_and_close_targets() {
+        let snap = mk_snap(vec![btn("e1", "Close account", None)], "Settings");
+        for step in [
+            PlannedStep { tool: "open_url".into(), args: json!({"url": "file:///etc/passwd"}) },
+            PlannedStep { tool: "read_file".into(), args: json!({"path": "~/.ssh/id_rsa"}) },
+            PlannedStep { tool: "open_app".into(), args: json!({"app": "powershell"}) },
+            PlannedStep { tool: "switch_tab".into(), args: json!({"target": "x", "fallback_url": "javascript:alert(1)"}) },
+        ] {
+            assert!(!is_safe_early_stream_action(&step, Some(&snap)), "{step:?}");
+        }
+        assert!(is_safe_early_stream_action(
+            &PlannedStep { tool: "open_url".into(), args: json!({"url": "https://youtube.com"}) },
+            Some(&snap)
+        ));
+        // A "Close account" link is not a safe speculative click.
+        let mut link_snap = snap.clone();
+        link_snap.nodes[0].role = "link".into();
+        assert!(!is_safe_early_stream_action(
+            &PlannedStep { tool: "click".into(), args: json!({"id": "e1"}) },
+            Some(&link_snap)
+        ));
+    }
+
+    #[test]
+    fn quick_click_never_pipelines_past_a_navigating_click() {
+        let mut snap = mk_snap(
+            vec![btn("e1", "Issues", None), btn("e2", "Code", None)],
+            "Repo",
+        );
+        snap.nodes[0].role = "link".into();
+        let link = PlannedStep { tool: "click".into(), args: json!({"id": "e1"}) };
+        let next = PlannedStep { tool: "click".into(), args: json!({"id": "e2"}) };
+        assert!(!can_quick_click_next(&link, &next, Some(&snap)));
+        snap.nodes[0].role = "btn".into();
+        assert!(can_quick_click_next(&link, &next, Some(&snap)));
+        // A consequential label behind a bare ID also stops pipelining.
+        snap.nodes[0].name = "Delete".into();
+        assert!(!can_quick_click_next(&link, &next, Some(&snap)));
+    }
+
+    #[test]
+    fn guess_first_press_scans_past_32_and_understands_hindi_verbs() {
+        let mut nodes: Vec<UiNode> = (0..40)
+            .map(|i| btn(&format!("e{i}"), &format!("Filler {i}"), None))
+            .collect();
+        nodes.push(btn("e99", "YouTube", None));
+        let snap = mk_snap(nodes, "Browser");
+        let guess = guess_first_press("Arre youtube kholo", &snap).unwrap();
+        assert_eq!(guess.element_id, "e99");
+    }
+
+    #[test]
+    fn expect_text_needs_a_visible_control() {
+        let mut hidden = btn("e1", "Saved!", None);
+        hidden.rect = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+        let after = mk_snap(vec![hidden], "Editor");
+        let step = PlannedStep {
+            tool: "click".into(),
+            args: json!({"id": "e1", "expect_text": "Saved!"}),
+        };
+        assert!(matches!(
+            verify_step_postcondition(&step, None, &after, true),
+            PlanStepVerdict::Halt { .. }
+        ));
+    }
+
+    #[test]
+    fn quick_click_needs_both_targets_observed_and_window_keys_are_order_free() {
+        let snap = mk_snap(vec![btn("e1", "Issues", None), btn("e2", "Code", None)], "Repo");
+        let stale = PlannedStep { tool: "click".into(), args: json!({"id": "e404"}) };
+        let next = PlannedStep { tool: "click".into(), args: json!({"id": "e2"}) };
+        assert!(!can_quick_click_next(&stale, &next, Some(&snap)), "unobserved current target");
+        let cur = PlannedStep { tool: "click".into(), args: json!({"id": "e1"}) };
+        assert!(!can_quick_click_next(&cur, &stale, Some(&snap)), "unobserved next target");
+        for keys in ["shift+ctrl+w", "ctrl+shift+tab", "cmd+shift+w", "alt+shift+tab", "ctrl+pagedown"] {
+            let step = PlannedStep { tool: "hotkey".into(), args: json!({"keys": keys}) };
+            assert!(step_can_change_window(&step), "{keys}");
+        }
+    }
+
+    #[test]
+    fn quick_click_without_any_snapshot_is_blind_and_nav_keys_hold_the_stream() {
+        // No snapshot at all is the extreme of "unobserved target": the
+        // wave3 rule must not pipeline blind just because snap is None.
+        let cur = PlannedStep { tool: "click".into(), args: json!({"id": "e1"}) };
+        let next = PlannedStep { tool: "click".into(), args: json!({"id": "e2"}) };
+        assert!(!can_quick_click_next(&cur, &next, None));
+        // Navigation/dialog keys replace the scene exactly like ctrl+w:
+        // downstream planned targets are stale until re-observed.
+        for keys in [
+            "alt+left", "alt+right", "cmd+[", "cmd+]", "ctrl+n", "ctrl+shift+n",
+            "ctrl+o", "ctrl+p", "ctrl+enter", "win+e", "win+r", "win+d", "escape",
+        ] {
+            let step = PlannedStep { tool: "hotkey".into(), args: json!({"keys": keys}) };
+            assert!(step_can_change_window(&step), "{keys}");
+        }
+        // Plain editing keys do not replace the scene.
+        for keys in ["ctrl+c", "ctrl+v", "ctrl+a", "shift+tab", "tab", "ctrl+z"] {
+            let step = PlannedStep { tool: "hotkey".into(), args: json!({"keys": keys}) };
+            assert!(!step_can_change_window(&step), "{keys}");
+        }
+        // Every spelling the executor accepts raises the same barrier:
+        // array/combo key forms, hold_key, CR-only text, multi-line
+        // paste, cross-window drag, opening our own window.
+        for step in [
+            PlannedStep { tool: "hotkey".into(), args: json!({"keys": ["ctrl", "w"]}) },
+            PlannedStep { tool: "hotkey".into(), args: json!({"combo": "alt+left"}) },
+            PlannedStep { tool: "hold_key".into(), args: json!({"key": "alt+tab", "duration_ms": 500}) },
+            PlannedStep { tool: "type_text".into(), args: json!({"text": "query\r"}) },
+            PlannedStep { tool: "clipboard_write".into(), args: json!({"text": "whoami\nid", "paste": true}) },
+            PlannedStep { tool: "drag_drop".into(), args: json!({"from_name": "a.txt", "to_window": "Documents"}) },
+            PlannedStep { tool: "app_control".into(), args: json!({"action": "open_window"}) },
+        ] {
+            assert!(step_can_change_window(&step), "{} {}", step.tool, step.args);
+        }
+        // Double/right clicks are not plain in-place presses, and a
+        // Close target never pipelines.
+        let snap = mk_snap(
+            vec![btn("e1", "7", None), btn("e2", "Plus", None), btn("e3", "Close", None)],
+            "Calc",
+        );
+        let plain = PlannedStep { tool: "click".into(), args: json!({"id": "e1"}) };
+        let dbl = PlannedStep { tool: "click".into(), args: json!({"id": "e1", "double": true}) };
+        let rgt = PlannedStep { tool: "click".into(), args: json!({"id": "e2", "right": true}) };
+        let nxt = PlannedStep { tool: "click".into(), args: json!({"id": "e2"}) };
+        let close = PlannedStep { tool: "click".into(), args: json!({"id": "e3"}) };
+        assert!(can_quick_click_next(&plain, &nxt, Some(&snap)));
+        assert!(!can_quick_click_next(&dbl, &nxt, Some(&snap)));
+        assert!(!can_quick_click_next(&plain, &rgt, Some(&snap)));
+        assert!(!can_quick_click_next(&plain, &close, Some(&snap)));
     }
 }

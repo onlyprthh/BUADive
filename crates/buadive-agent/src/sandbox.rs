@@ -30,6 +30,9 @@ pub struct SandboxState {
 }
 
 impl SandboxState {
+    // Only the Windows/macOS sandbox windows render this label; the
+    // Linux sandbox is a Python process that formats its own status.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn describe(&self) -> String {
         format!(
             "Status: {} | Count: {} | Turbo: {}",
@@ -204,7 +207,11 @@ pub async fn run_sandbox_deterministic_tests(
     // Test direct UIA typing, clicking, toggling, and incrementing
     let t2 = Instant::now();
     #[cfg(target_os = "linux")]
-    let independent = AppConfig { pointer_independent_mode: true, ..cfg.clone() };
+    let independent = {
+        let mut c = cfg.clone();
+        c.pointer_independent_mode = true;
+        c
+    };
     #[cfg(target_os = "linux")]
     let cfg = &independent;
     let mut current_snap = snap;

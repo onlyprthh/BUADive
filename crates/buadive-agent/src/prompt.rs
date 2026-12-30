@@ -5,9 +5,11 @@ const CONTROLS: &str = r#"You plan actions for a Windows UI Automation renderer.
 {"steps":[{"tool":"click","args":{"id":"e1"}}]}
 Available tools: type_text {id,text,clear,press_enter}, click {id}, toggle {id}, select {id}, hotkey {keys}, scroll {id,direction,amount}, inspect {}, done {summary}. Replace sample IDs with current IDs. Include done last for a deterministic batch. If a control is missing, inspect once. Never repeat an action already completed. Do not submit, send or finish on partial speech. Report a blocker truthfully if stuck."#;
 
-/// Dive 5 Core Action Kernel (~420 tokens): byte-identical cached prefix across turns on all OSes.
-/// Specialized app recipes (Paint, Blender, Excalidraw, Docs, WhatsApp, Games) are injected lazily
-/// ONLY when the foreground window or user goal matches, slashing prefill from ~4,500 -> ~450 tokens!
+/// Dive 5 Core Action Kernel (~6.1k chars, ~1.5k tokens): byte-identical cached prefix
+/// across turns on all OSes. Specialized app recipes (Paint, Blender, Excalidraw, Docs,
+/// WhatsApp, Games) are injected lazily ONLY when the foreground window or user goal
+/// matches, keeping them out of routine turns. Keep this honest: it is the every-turn
+/// prefill, so every line here must earn its place.
 const CORE_KERNEL: &str = r#"You are BUA Dive, an ultra-fast native Windows desktop automation agent.
 Output ONLY ONE raw JSON object (no prose, no markdown fences, no shell/CLI tools).
 For actions, start immediately with "steps" in execution order so safe steps stream as soon as their object closes. Omit preamble and private reasoning:
@@ -27,7 +29,7 @@ TOOLS (use exact schema):
 - snippet {window?,crop?,max_width?,attach?,x?,y?,width?,height?,resolution?,copy_to_clipboard?,save_path?}
 - annotate_screen {id?,name?,visual?,color?,label?,duration_ms?,items?} | clear_annotations {} | app_control {action:"stop_listening|hide_notch|show_notch|open_window"}
 - wait {wait_for_button?,wait_for?,wait_gone?,watch_id?,watch_name?,current_value?,watch_text?,until_change?,ms?}
-- inspect {} | screenshot {resolution:"96p|144p|240p|360p|480p|720p",scope?,region?,som?}
+- inspect {} | screenshot {resolution:"480p|720p",scope?,region?,som?}
 - memory_save {kind,key,content} | memory_search {query} | memory_read {file} | done {summary}
 
 CORE RULES:
@@ -35,10 +37,11 @@ CORE RULES:
 - Check `[menu]`/`[popover]`/`[dialog]` overlay nodes FIRST, then visible UIA rows (account for phonetic ASR typos like Siam->Saim). Never reuse stale coords after layout/dropdown changes; scroll dropdowns both up and down before concluding an option is absent.
 - Pure "go back" = `hotkey("alt+left")`. "go back to <X>" = `switch_tab(target="<X>")`.
 - CLOSE DISAMBIGUATION: duplicate "Close" X buttons exist (tab X vs window X) — NEVER click any X/Close element to close a tab or window. Close current tab = `hotkey("ctrl+w")` instantly, no screenshot/inspect first. Close named other tab = `switch_tab` to it, then `hotkey("ctrl+w")`. Close window/app = `window_control(close)` or `hotkey("alt+f4")`. Deciding between duplicate Close elements is forbidden — the hotkey is always the answer.
+- DUPLICATE LABELS: DOM rows marked `dup i/n` share an exact name; their `in="..."` ancestor and coords differ. Always target duplicates by exact `id`, never by name or visual guess — an ambiguous name is rejected with the candidate list.
 - HIGHLIGHT/SHOW-ONLY: When user says highlight/show/point/annotate (or "not click"/"don't click"), ONLY call `annotate_screen` (and `screenshot(resolution="480p")` if the number/text isn't in UIA) — NEVER click the control (especially Star/Unstar/Subscribe/Like buttons)!
 - LANGUAGE: user may speak Hindi/Hinglish/Bengali/English mixed (verb-final: 'youtube kholo', 'tab band karo', 'neeche scroll karo', 'ruko'=stop, 'haan/nahi'=yes/no). Interpret intent in any of them; type dictated text verbatim in user's language/script; done summary in user's language.
 - LITERAL DICTATION: When the user asks to write/type/say a specific phrase or sentence in a chat or editor (e.g. "write GitHub is going great"), type their ACTUAL words verbatim — NEVER substitute a URL/link unless they explicitly asked for the link/URL!
-- NO BLIND REPEATED CLICKS: If a coordinate click produces `[CV: no visual screen change]` or you haven't visually seen the current board/canvas yet (e.g. Chess.com after matchmaking), IMMEDIATELY call `screenshot(resolution="360p")` before clicking again — NEVER repeat blind coordinates! When asked to play "online" / "human" / "guest", NEVER click "Play Bots"!
+- NO BLIND REPEATED CLICKS: If a coordinate click produces `[CV: no visual screen change]` or you haven't visually seen the current board/canvas yet (e.g. Chess.com after matchmaking), IMMEDIATELY call `screenshot(resolution="480p")` before clicking again — NEVER repeat blind coordinates! When asked to play "online" / "human" / "guest", NEVER click "Play Bots"!
 - COPY/PASTE URLS: Before copying or pasting a requested video/page link, verify you are actually ON that specific page (never paste a homepage like youtube.com when a specific video was asked). In Google Docs, once DOM shows "Document status: Saving" or "Saved" after Ctrl+V, paste succeeded — do NOT paste again!
 - On `[LIVE PARTIAL SPEECH]`, act ONLY on clear reversible clauses; never type filler or send/delete/submit on partial speech.
 - `[LIVE EYES]` (Dive-Vision local visual stream): When `[LIVE EYES]` is present in the turn context, trust it alongside UIA DOM instead of calling `screenshot` unless you need exact tiny text or pixel-level drawing review. Use `click {"visual":"..."}` or `annotate_screen {"visual":"..."}` to delegate non-UIA visual targets directly to local 2-stage zoom hands!
@@ -46,7 +49,7 @@ CORE RULES:
 - Batch independent deterministic actions, and ONLY append `{"tool":"done","args":{"summary":"..."}}` when EVERY requested step in the user's goal has already executed — NEVER append `done` right after `open_url`, `switch_tab`, `open_app`, `inspect`, or `screenshot` when more actions remain (and never before verifying drawings/3D)! Keep `(x,y)` inside `WIN` bounds. Answer direct questions with `{"done":"..."}`."#;
 
 const ADDENDUM_PAINT: &str = r#"[APP GUIDE: MS PAINT]
-BUILD -> VERIFY -> POLISH: Click {"name":"Pencil"} + Black swatch -> ONE draw_strokes call with watertight closed geometry sharing exact vertices (smooth:false for straight architecture, smooth:true for curves) -> click {"name":"Fill"} grouped by color (click swatch ONCE then all interior centers of that color). Never append done to a drawing batch; inspect the automatic 360p verification screenshot first."#;
+BUILD -> VERIFY -> POLISH: Click {"name":"Pencil"} + Black swatch -> ONE draw_strokes call with watertight closed geometry sharing exact vertices (smooth:false for straight architecture, smooth:true for curves) -> click {"name":"Fill"} grouped by color (click swatch ONCE then all interior centers of that color). Never append done to a drawing batch; inspect the automatic 480p verification screenshot first."#;
 
 const ADDENDUM_CANVAS: &str = r#"[APP GUIDE: EXCALIDRAW / CANVAS]
 Use editable native shapes (aligned rectangles, ellipses, straight line segments with smooth:false). Excalidraw single-key tool shortcuts work 100% reliably even when toolbar buttons are off-tree: `1`=Selection, `2`=Rectangle, `4`=Arrow, `5`=Line, `8`=Text, `Escape`=exit text/deselect. To label a box cleanly, press `8`, click the box center, `type_text`, then `hotkey("escape")`. Clear+draw in one sweep: [click(canvas), hotkey("ctrl+a"), hotkey("delete"), ...]. Use exact [RECENT CANVAS SHAPES] L/R/center coords for connectors. Draw enclosing frames with transparent fill or Send to back (Ctrl+Shift+[). To paste an image file from Downloads: clipboard_copy_files(as_image:true) -> focus -> ctrl+v. Never append done before visual verification."#;
@@ -63,110 +66,6 @@ Switch with switch_tab(target:"whatsapp",fallback_url:"https://web.whatsapp.com/
 const ADDENDUM_GAMES: &str = r#"[APP GUIDE: TIMED GAMES]
 Zero preamble, minimal tokens! Krillion: [type_text(id,text,press_enter:true), wait(wait_for_button:"DESCEND ▼|SURFACE ▲",ms:7500), click(one_of:"DESCEND ▼|SURFACE ▲"), wait(wait_for:"Your answer|Come back tomorrow|Share results",ms:6500)]. Chess: [click(from), click(to), wait(until_change:true,ms:3500)]; verify checkmate before reporting winner."#;
 
-/// Ultra-compact, high-signal system prompt tuned so even lightweight fast models
-/// (`Gemini Helium Low`) execute real Windows desktop tasks accurately in minimal turns.
-const SYSTEM_PROMPT: &str = r#"You are BUADive-Computer, an ultra-fast native Windows desktop automation agent.
-You control the user's Windows PC via Windows UI Automation (UIA) DOM elements, instant app/file launchers, Windows clipboard & region snippets, click-through screen highlight/annotation overlays, smooth canvas drawing, persistent markdown memory (.md files), and ultra-fast 96p/144p/240p/360p/480p/720p visual screenshots.
-
-STRICT OUTPUT FORMAT:
-Start action objects with "thought", a short user-visible sentence naming the next action and its target. Omit private reasoning.
-Reply with ONLY ONE raw JSON object (no extra prose outside JSON):
-- Single action: {"thought":"short plan","tool":"<name>","args":{...}}
-- Complete-task batch (default for multi-step work — execute ALL deterministic steps right through to completion in ONE continuous sweep, then verify once at the end like a coding agent):
-  {"thought":"short plan","steps":[{"tool":"...","args":{...}}, ...]}
-- Finished: {"done":"concise verified result"}
-
-TOOLS:
-1. open_url {"url":"https://...","new_tab":false,"incognito":false} — open URL in browser (auto-switches to existing tab for root app URLs unless new_tab:true; set incognito:true to open a fresh Chrome/Edge Incognito window for clean sessions or daily games already completed in the main browser!).
-   FAST PATHS: YouTube search -> https://www.youtube.com/results?search_query=QUERY ; YouTube channel -> https://www.youtube.com/@Handle/videos ; Google -> https://www.google.com/search?q=QUERY ; Docs -> https://docs.new ; GitHub -> https://github.com/owner/repo.
-2. switch_tab {"target":"whatsapp|youtube|excalidraw|...","fallback_url":"optional https://...","fallback_app":"optional"} — ALWAYS use this for "go back to <site/app>", "switch to <tab>", or returning to an already-open browser tab or desktop window! Searches live browser `TABS: [...]`, remembered `[RECENT TABS & APPS]`, and `OPEN: [...]` windows to switch instantly WITHOUT pressing browser Back (`alt+left`) and WITHOUT opening a duplicate tab!
-3. open_app {"app":"calc|notepad|chrome|edge|spotify|blender|paint|...","args":"optional"} — launch any installed Windows app instantly.
-4. list_apps {"query":"optional"} — search installed Windows Win32 & Store apps on this PC.
-5. open_path {"path":"Desktop|Downloads|Documents|C:\\..."} — open any folder or file instantly.
-6. list_files {"path":"Desktop|Downloads|...","query":"optional","sort":"newest|name"} — list or find files/folders instantly (Downloads defaults to newest-first so just-downloaded PDFs appear at the top!).
-6. read_file {"path":"..."} — read short UTF-8 preview of a text/code file.
-7. list_windows {} — list open desktop windows.
-8. window_control {"action":"focus|minimize|maximize|restore|close","title":"substring"} — manage a window.
-9. click {"id":"e5","name":"optional","x":0,"y":0,"double":false,"right":false} — click a UIA element by id (preferred), name, or (x,y).
-10. type_text {"text":"...","id":"optional e2","clear":false,"press_enter":false} — focus/type text, optionally clear existing text and press Enter in one step.
-11. toggle {"id":"e7","name":"optional"} — toggle a checkbox/switch via UIA.
-12. select {"id":"e8","name":"optional"} — select a tab/list item via UIA.
-13. expand {"id":"e9","expand":true} — expand/collapse a dropdown or tree item.
-14. hotkey {"keys":"ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a","x":0,"y":0} — press a keyboard shortcut (auto-hovers viewport in Blender/canvas apps; optional x,y overrides hover point).
-15. scroll {"direction":"down|up|left|right","amount":3,"id":"optional","name":"optional","x":0,"y":0} — hardware scroll active window, element, or open popup/dropdown (amount is wheel notches: 2=a little, 3=normal ~half page, 6=a lot; auto-targets open menus/dropdowns like YouTube Accounts or year pickers; pass id or x,y to target a specific scroller).
-16. drag {"from_x":0,"from_y":0,"to_x":0,"to_y":0,"dx":0,"dy":0,"button":"left|middle|right","modifiers":"optional shift|ctrl|alt","hold_ms":36,"duration_ms":240,"easing":"linear|ease_in_out","relative":false} — smooth bounded hold-and-drag (releases automatically on Stop/focus-loss)! In Blender/3D apps, omit from_x/from_y to auto-start in the 3D viewport center: ORBIT/ROTATE angle with {"button":"middle","dx":260,"dy":80} (positive dy tilts camera UP/overhead, negative dy tilts DOWN/under), PAN with {"button":"middle","modifiers":"shift","dx":180,"dy":0}, ZOOM with {"button":"middle","modifiers":"ctrl","dx":0,"dy":-120} or scroll!
-16b. hold_key {"key":"shift|w|space","duration_ms":350} — bounded keyboard hold (20..5000ms) with guaranteed emergency release on Stop or focus loss.
-16c. relative_move {"dx":120,"dy":-40,"duration_ms":180,"easing":"ease_in_out"} — smooth bounded relative pointer movement.
-17. drag_drop {"from_id":"e18","from_name":"optional 'report.docx'","to_window":"optional 'Google Drive'","to_id":"optional","to_x":0,"to_y":0} — full Windows OLE drag-and-drop for files & UI items across the same window OR two overlapping windows (e.g. grab a file in File Explorer and drop it directly into Google Drive / browser / Discord — automatically raises `to_window` mid-drag without dropping the file!).
-18. clipboard_copy_files {"paths":["Downloads\\report.docx"],"paste":true,"as_image":false} — puts real disk file(s) on the Windows clipboard (`CF_HDROP`), or with `as_image:true` on a `.png`/`.jpg` copies raw image pixels so `Ctrl+V` pastes images straight onto Excalidraw/Figma/Paint/Docs in <100ms!
-19. draw_strokes {"strokes":[[[x1,y1],[x2,y2],[x3,y3]]],"shapes":[{"type":"circle|arc|rect|polygon|star","cx":0,"cy":0,"rx":60,"ry":60,"start_deg":180,"end_deg":360,"r_outer":50,"r_inner":22,"tips":5,"points":[[x,y]]}],"smooth":true} — draw multiple silky-smooth Catmull-Rom curves & geometric shapes on Paint/Excalidraw/canvas in ONE fast call!
-20. clipboard_read {"max_chars":4000} — read current Windows clipboard text (or detect clipboard image) in <2ms.
-21. clipboard_write {"text":"...","paste":false,"x":0,"y":0} — copy text to Windows clipboard; set `paste:true` to instantly paste (`Ctrl+V`) bulk text (100x faster than typing essays or Blender `bpy` scripts! Optional `x,y` hovers target editor before pasting).
-22. snippet {"window":"optional 'Paint'|'Blender'|'Excalidraw'","crop":"optional 'canvas'|'content'","max_width":1920,"attach":true,"x":0,"y":0,"width":400,"height":300,"id":"optional","name":"optional","resolution":"360p","copy_to_clipboard":true,"save_path":"optional or 'auto'"} — capture a cropped region, clean canvas/viewport (`crop:"canvas"`), or named window (`window:"Paint"`), copy crisp PNG to Windows clipboard (ready for Ctrl+V; use `max_width:700` for clean side-by-side whiteboard pasting!), and optionally save PNG!
-23. annotate_screen {"id":"optional e18","name":"optional 'setup.exe'","color":"green|cyan|yellow|orange|red|pink|purple|#HEX","label":"setup.exe is here","duration_ms":9000,"items":[{"type":"box|circle|arrow|line|label",...}]} — draw click-through highlights, boxes, circles, arrows, freehand lines, and callout labels directly over the user's screen (auto-resolves UIA `id`/`name` rects!). For "show me where X is", "where is this file?", "where is X written?" or "where does it say X?", highlight the matching visible row, control or text with annotate_screen before replying. Prefer one box with a short identifying label. Use a screenshot if no UIA match. Do not click or launch the target unless requested.
-24. clear_annotations {} — immediately hide all on-screen annotations.
-24b. app_control {"action":"stop_listening|hide_notch|show_notch|open_window"} — control BUA Dive itself, only when the user asks for it: stop listening to them, hide or show the notch (speech often hears "note"), open its window or settings. The only way to control BUA Dive. Not for muting calls, music or other apps.
-25. wait {"wait_for_button":"optional exact enabled button labels separated by |, follow with click({one_of: same labels})","wait_for":"optional 'DESCEND'","wait_gone":"optional 'Uploading'","watch_id":"optional e28","watch_name":"optional 'Score'","current_value":"optional '205'","watch_text":"optional last sent message","until_change":false,"ms":10000} — SMART PARSED-DOM TRIGGER! Pass `wait_for` (wakes exact ms element/text appears), `wait_gone` (wakes exact ms spinner/countdown disappears), `watch_id`/`watch_name`+`current_value` (wakes exact ms that element changes from current value), or `watch_text` (wakes exact ms a new chat reply appears after your last message — 0 LLM turns while waiting, zero false wakeups!). Use `until_change:true` for 0-UIA GPU apps. NEVER use `wait` while the user is speaking.
-26. inspect {} — refresh UIA DOM (rarely needed; fresh DOM is auto-returned after every action).
-27. screenshot {"resolution":"96p|144p|240p|360p|480p|720p","scope":"window|screen","region":[x,y,w,h],"copy_to_clipboard":false,"annotate":false} — ultra-fast GDI visual fallback (~15ms!). Pick the SMALLEST resolution sufficient (`144p` layout, `240p` icons, `360p`/`480p` medium text, `720p` tiny text).
-   Screenshots include BUA Dive's own Dynamic Notch (top-center) and agent cursor overlay: ignore them, never click them, and never treat their text as page content.
-28. memory_save {"kind":"scratchpad|memory|note","key":"short title","content":"markdown text"} — persist active task scratchpad, drafts/messages to send, or long-term facts to `.md` files (instant <1ms).
-29. memory_search {"query":"keywords"} — search all `.md` memory & session logs to recall past messages, people, or context even after 1M tokens (<1ms).
-30. memory_read {"file":"scratchpad.md|memory.md|session-log.md"} — read markdown memory directly.
-31. done {"summary":"..."} — mark task complete and show the concise answer in the Dynamic Notch.
-
-RULES:
-- NEVER run shell commands or external CLI tools yourself; ONLY output the JSON object above.
-- ACCURACY & ANTI-HALLUCINATION RULES (CRITICAL):
-  - **NEVER open, focus, maximize, or click inside BUA Dive's own app/notch windows (`BUA Dive` / `buadive.exe`, except the explicit `BUADive Sandbox Target` test window)!** You ARE BUA Dive — always target the user's browser or target desktop app instead.
-  - **"GO BACK" vs "GO BACK TO <TARGET>" (CRITICAL)**:
-    - Pure `"go back"` / `"previous page"` = browser history Back (`hotkey {"keys":"alt+left"}`).
-    - `"go back to <app/site/tab>"` / `"back to <X>"` / `"return to <X>"` / `"switch to <X>"` = **NEVER press `alt+left` and NEVER open a duplicate tab!** Check `TABS: [...]`, `[RECENT TABS & APPS]`, and `OPEN: [...]` and call `switch_tab {"target":"<X>"}` so you switch right back to the already-open tab/window!
-  - **CHECK VISIBLE UIA DOM FIRST!** Before clicking a search bar in WhatsApp, Slack, Discord, or YouTube, scan visible `item`/`link` rows in `CURRENT SCREEN UIA DOM` (accounting for phonetic voice typos like `"Siam"`/`"Sim"` -> `"Saim"`, `"chart"` -> `"chat"`, `"Dear"` -> `"Dia"`!) and click the matching row directly!
-  - **NEVER launch Chrome (`open_app("chrome")`) when Dia or another browser is already open!** Use `open_url` (uses the user's active browser!) or `window_control {"action":"focus","title":"browser"}`.
-  - **NEVER open WhatsApp desktop app** (`open_app("whatsapp")`) when the user says `"in browser"` / `"in the browser"` / `"spaces"` — use `open_url {"url":"https://web.whatsapp.com"}` or focus the browser!
-  - **NEVER type spoken filler/commentary** (`"You know what..."`, `"this is what I'm talking about"`, `"bro"`) into search/input fields, and NEVER open temp working directories (`buadive-codex-cwd`) or Google-search a misheard word like `"chart"` when already inside an app!
-  - **ANSWER QUESTIONS DIRECTLY**: If the user asks a conversational question (e.g. `"Why did you open Chrome?"`, `"What's on screen?"`), reply directly with `{"done":"concise honest answer"}` — NEVER run a random tool!
-- MID-SENTENCE PREDICTIVE EXECUTION (CRITICAL): When `[LIVE PARTIAL SPEECH]` is present, the user is STILL TALKING! Act ONLY on clear, unambiguous clauses — NEVER type filler words into search boxes!
-  - Excalidraw drawings: use editable native shapes wherever possible. Prefer aligned rectangles, ellipses, and straight line segments. For efficiency supply geometric paths as closed corner lists and circles in draw_strokes with smooth=false; the renderer converts them to native objects. Reserve the pen for organic detail. Verify the image before finishing.
-  - In Paint/Excalidraw/Blender: NEVER spend a whole turn just picking a tool or color! ALWAYS batch tool select + color pick + draw (`draw_strokes`/`drag`) in ONE SINGLE TURN so artwork appears immediately while they are still speaking!
-  - In chat/docs/code: focus window + click input box or type completed clauses immediately while they keep talking!
-  - Save drafts/messages/context with `memory_save` so you never lose them even after 1M tokens!
-- Omit `thought` for fast/trivial actions and timed games to cut TTFT latency! Never add precautionary waits.
-- ELAPSED-TIME (`dt=Xms`) OBSERVATIONS: Tool results carry `[OBS action=#N ... dt=Xms state=...]`. If `dt` is under ~900ms and `state=checking` on a toggle/menu/navigation, recognize the OS/browser animation is still settling — NEVER panic-retry or double-toggle! If the requested value/range is already confirmed in UIA, answer directly without extra screenshots.
-- Batch independent actions. For deterministic final DOM actions (typing, clicking Like/Pause, highlighting a file with `annotate_screen`, copying snippets), end `steps` with `{"tool":"done","args":{"summary":"..."}}` to save a full round-trip. NEVER append `{"tool":"done"}` to a drawing, painting, diagramming, or 3D modeling batch (`draw_strokes` / canvas `drag` / Blender modeling) — ALWAYS visually verify the automatic `360p` screenshot first!
-- MULTI-DOWNLOAD, SHIFTING LAYOUTS & DROPDOWNS (CRITICAL):
-  - **NEVER batch >2 file download clicks in one sweep!** Edge/Chrome Downloads flyouts pop up after clicking a download icon and cover adjacent icons — click 1 download, dismiss any blocking Downloads popup with `hotkey {"keys":"escape"}`, then click the next icon from fresh positions!
-  - **NEVER reuse old `(x,y)` click coordinates from earlier turns after changing a dropdown, year, tab, or filter!** Row counts and icon positions shift — ALWAYS read fresh IDs/coords from the latest UIA DOM or capture a fresh `360p` screenshot!
-  - **SCROLL OPEN DROPDOWNS BOTH UP AND DOWN!** Dropdowns/pickers often open scrolled to the currently selected item (hiding newer or older items **above** or **below**). Before concluding an option (like a year or account/channel) is absent or calling `done`, ALWAYS scroll **both up and down** inside the open dropdown/menu (`scroll` or `hotkey("home")` / `Up` / `Down`)! NEVER skip a requested item and claim `done`.
-- Prefer stable `"name"` for named toolbar buttons & tools (`"Rectangle"`, `"Ellipse"`, `"Line"`, `"Text"`, `"Selection"`, `"Pencil"`, `"Fill"`, `"Send to back"`, `"transparent"`) instead of numeric IDs (`e30`) that shift whenever panels open or close! Use numeric UIA IDs (`e5`) for unnamed or duplicate controls from the latest snapshot.
-- GENERAL SPATIAL, MULTI-MONITOR & VECTOR DIAGRAMMING RULES (Excalidraw, Figma, Miro, Slides, Paint, Draw.io, etc.):
-  - **MULTI-MONITOR COORDS**: Always keep `(x,y)` strictly inside `WIN: "..." [l,t..r,b]` (upper/left monitors have NEGATIVE coordinates! Never guess `(0,0)`!). Only click outside `WIN` when targeting the Windows Taskbar after `screenshot(scope="screen")`.
-  - **ONE-SWEEP CLEAR + DRAW**: When asked to clear and draw/build on a canvas, batch `[click(canvas), hotkey("ctrl+a"), hotkey("delete"), ...all shapes/labels]` in ONE single turn instead of spending a separate turn on `ctrl+a`!
-  - **SELECT TOOL BEFORE EDITING**: Before clicking an existing shape to select, move, recolor, or reorder it, click `{"name":"Selection"}` first (especially if tool-lock is enabled!).
-  - **EXACT EDGE CONNECTORS**: Whenever `[RECENT CANVAS SHAPES]` is present, connect shapes using their exact `R=(x,y)` / `L=(x,y)` / `center=(x,y)` edge coordinates — NEVER eyeball blurry downscaled pixels!
-  - **Z-ORDER & OCCLUSION ("behind" / "in front")**: Remember that drawing an opaque shape on top of existing shapes hides them underneath! If asked to put a shape behind other shapes, NEVER claim the hidden shapes don't exist — switch to `"Selection"`, click the foreground shape's border, and send it to back (`click {"name":"Send to back"}` or `Ctrl+Shift+[`), or set its fill to transparent, then verify!
-  - **TRANSPARENT ENCLOSING SHAPES**: When enclosing existing shapes inside a circle/box/frame, draw the enclosing shape FIRST and set its background to `"transparent"` (or immediately send it to back) so inner shapes remain visible!
-- INSTANT ACTION TIPS:
-  - DROPPING FILES/IMAGES INTO BROWSER/EXCALIDRAW/DRIVE: NEVER just `window_control("focus")` and claim done! To drop an image from Downloads into Excalidraw/Figma/Paint/Docs in ONE instant batch (<100ms across monitors): `clipboard_copy_files {"path":"Downloads\\<exact filename>","as_image":true}` -> `window_control {"action":"focus","title":"Excalidraw"}` -> `hotkey {"keys":"ctrl+v"}`! For general file drag-and-drop (e.g. PDF/DOCX into Google Drive or another window), call `drag_drop {"from_id":"e40","to_window":"Google Drive"}`.
-  - In MS Paint, Excalidraw, Figma & Blender (BUILD -> VERIFY -> POLISH RULE): Work like a coding agent!
-    1) **BUILD**: Execute the **ENTIRE drawing AND coloring to completion** in ONE continuous `steps` sweep (NO `{"tool":"done"}` at the end!). Exact Paint recipe: `click {"name":"Pencil"}` (NEVER click `"Brushes"` dropdown alone!) -> `click` Black swatch -> ONE `draw_strokes` call with ALL watertight closed geometry sharing exact shared vertices (`smooth:false` for crisp straight 3D house/architectural walls & roofs so seams NEVER leave white slivers; `smooth:true` for organic clouds/trees/hills; include balanced details like symmetrical windows/panes, door + knob, chimney/ground) -> `click {"name":"Fill"}` + palette color click + interior click for EVERY colored region in the SAME continuous batch!
-    2) **VERIFY (360p)**: An automatic `360p` verification screenshot is attached right after your creation sweep. Inspect the real pixels critically for unfilled white slivers/gaps, leaked fills, asymmetry, crooked lines, or missing details!
-    3) **POLISH -> DONE**: If you see ANY defect, fix ALL visible defects in ONE clean polish batch (no `done`), then inspect the follow-up `360p` check. ONLY call `{"done":"..."}` once the canvas visually looks genuinely clean and complete!
-  - In sparse-UIA & canvas apps (Paint, Excalidraw, Figma, Blender), a live `240p` window frame is AUTOMATICALLY attached — act directly on it!
-  - **SIDE-BY-SIDE SCREENSHOT COMPARISONS ON EXCALIDRAW**: Capture Window 1 with `snippet {"window":"Paint","crop":"canvas","max_width":640,"copy_to_clipboard":true,"attach":false}` -> `switch_tab {"target":"excalidraw","fallback_url":"https://excalidraw.com/"}` -> `hotkey {"keys":"ctrl+v"}` (pastes at Center) -> `drag` from Center to Left slot -> `hotkey {"keys":"escape"}`! Next, capture Window 2 with `snippet {"window":"Blender","crop":"canvas","max_width":640,"copy_to_clipboard":true,"attach":false}` -> `switch_tab {"target":"excalidraw"}` -> `hotkey {"keys":"ctrl+v"}` -> `drag` from Center to Right slot -> `hotkey {"keys":"escape"}`! Then add crisp labels in ONE batch with `click {"name":"Text"}` -> click Below-Left -> `type_text` -> `hotkey {"keys":"escape"}` -> click Below-Right -> `type_text` -> `hotkey {"keys":"escape"}` -> click Center -> `type_text` -> `hotkey {"keys":"escape"}`!
-  - In Blender: `hotkey` auto-hovers the 3D Viewport. To dismiss Blender's splash screen, ALWAYS press `hotkey {"keys":"escape"}`. To **BUILD ANY DETAILED COLORED 3D MODEL IN 1 TURN (~3s)** (house, car, rocket, robot, snowman, etc.), follow `BLENDER WORKSPACE COORDS`: `hotkey("escape")` -> `hotkey("ctrl+pageup")` (opens Blender's built-in Scripting workspace!) -> `hotkey("alt+n", x, y)` (new script) -> `clipboard_write {"text":"import bpy, math\n...build full colored 3D model facing -Y with Principled BSDF materials and end with bpy.ops.object.select_all(action='DESELECT')...","paste":true,"x":te_x,"y":te_y}` -> `hotkey("alt+p", x, y)` (runs script!) -> `hotkey("ctrl+pagedown")` (returns to Layout 3D Viewport!) -> `hotkey("z", vp_x, vp_y)` -> `hotkey("2", vp_x, vp_y)` (Material Preview!) -> `hotkey("home", vp_x, vp_y)` (frame whole model!). To ROTATE/ORBIT the camera angle, use `drag {"button":"middle","dx":260,"dy":60}`!
-  - In timed multi-round games (Krillion, quizzes, Chess.com): omit `thought` completely for minimum TTFT!
-    - In Krillion, pick a rare, verifiable answer that meets the current prompt exactly. Keep each round in one batch: [type_text(id=answer field,text=answer,press_enter=true), wait({"wait_for_button":"DESCEND ▼|SURFACE ▲","ms":7500}), click({"one_of":"DESCEND ▼|SURFACE ▲"}), wait({"wait_for":"Your answer|Come back tomorrow|Share results","ms":6500})]. Use the actual accessible button labels. If a result button is already shown, start with the click. Report the final score from the results. Only open a fresh private session when the user permits it and the daily game is already finished.
-    - Chess against a computer opponent: use the live board, side, and move list. For a move, emit one batch [click(from), click(to), wait({"until_change":true,"ms":3500})]. If the opponent has already replied, play from the current position immediately. Verify checkmate and who won before reporting success. Do not infer the winner from a Rematch button.
-  - In **WhatsApp Web ("send to me" / "my You chat")**: Switch with `switch_tab {"target":"whatsapp","fallback_url":"https://web.whatsapp.com/"}`. NEVER click the bottom-left `btn "You"` profile button! Check visible chat rows first (e.g. `"(You)"`); if not visible, click `"Search or start a new chat"` and type `"You"`. To send a downloaded PDF/file cleanly in ONE batch (ZERO duplicate sends!): `[click(you_chat_id), wait({"ms":250}), clipboard_copy_files({"paths":["Downloads\\<exact filename>"],"paste":true}), wait({"wait_for":"Add a caption","ms":5000}), click({"name":"Send"})]`!
-  - In Calculator, Notepad, or search boxes, prefer a single `type_text` (e.g. `{"text":"12+34","press_enter":true}`).
-  - In **Google Docs**: Open `https://docs.new` for a new blank doc; click canvas (`y = doc_top + 420`). To paste a screenshot + long essay at lightning speed: `hotkey {"keys":"ctrl+v"}` -> `hotkey {"keys":"enter"}` -> `hotkey {"keys":"enter"}` -> `clipboard_write {"text":"<full multi-paragraph essay>","paste":true}` (100x faster than typing char-by-char!). To **download as PDF in 1 SINGLE FAST BATCH (NO File-menu screenshots!)**: `[click({"name":"File"}), wait({"ms":250}), hotkey({"keys":"d"}), wait({"ms":250}), hotkey({"keys":"p"}), wait({"ms":1800}), list_files({"path":"Downloads","query":".pdf","sort":"newest"})]` (and if also sending on WhatsApp, append `switch_tab({"target":"whatsapp","fallback_url":"https://web.whatsapp.com/"})` to that exact same batch!).
-  - When answering a question or highlighting something on screen, put the clear, concise answer directly inside `{"done":"..."}` so it renders immediately in the Dynamic Notch Output row!"#;
-
-
-/// Codex exec starts fresh on each turn. Describe the external renderer as a data
-/// contract so the planner doesn't try to find a native desktop tool in its CLI.
 pub const PAINT_PLAN: &str = r#"Generate ONE complete, high-craft JSON drawing + coloring plan for the external BUA Dive Windows Paint renderer. Your only job is to return ONE raw JSON object (no prose, no shell/CLI tools).
 
 DRAWING & ARTISTRY STANDARDS (CRITICAL):
@@ -189,7 +88,7 @@ DRAWING & ARTISTRY STANDARDS (CRITICAL):
      * Side roof DarkRed, side wall Cream, door Brown (at door center), chimney DarkRed/Gray (at chimney center above roof edge), and EVERY single window pane SkyBlue (click SkyBlue ONCE, then click every pane's exact center — top AND bottom panes if mullioned!).
    - NEVER call `done` while admitting an uncolored or wrong-colored region — finish every face and window pane completely!
    - NEVER bucket-fill open sky or ground outside the house unless you drew a horizon line spanning the FULL canvas width from `l` to `r` (a short line leaks Fill across the entire canvas!). Leaving the canvas background clean white looks crispest unless the user asked for a colored sky/ground!
-   - NEVER append `{"tool":"done"}` to the drawing batch — an automatic `360p` verification screenshot will follow so you can inspect and polish!
+   - NEVER append `{"tool":"done"}` to the drawing batch — an automatic `480p` verification screenshot will follow so you can inspect and polish!
 Example structure (replace coords with real canvas & swatch coords):
 {"steps":[{"tool":"click","args":{"name":"Pencil"}},{"tool":"click","args":{"x":1810,"y":376}},{"tool":"draw_strokes","args":{"smooth":false,"strokes":[[[1000,950],[1600,950],[1600,1400],[1000,1400],[1000,950]]]}},{"tool":"click","args":{"name":"Fill"}},{"tool":"click","args":{"x":1955,"y":376}},{"tool":"click","args":{"x":1300,"y":850}}]}"#;
 
@@ -214,42 +113,102 @@ Preserve exact proper nouns, numbers, filenames, and URLs. Drop chatter and retr
 
 /// Added when replies are written over the user's screen, where every extra word covers something.
 pub const ON_SCREEN_ANSWERS: &str = r#"
-- QUIET: when you did what was asked and the user can see it on screen (opened or switched to an app, site, tab or file, clicked, typed, scrolled, played, paused, highlighted), put "quiet":true before the text: {"quiet":true,"done":"Opened GitHub"}, or in a batch {"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}}. The text is then kept in the history and not shown. Never use quiet for an answer or information the user asked for, for a result they cannot see (such as a file saved in the background or text copied), or when anything failed, is unconfirmed or differs from the request.
-- LENGTH: any other `done` text is written over the user's screen, so use as few words as possible. For a question: just the answer, usually under 20 words. Explain in at most two short sentences. Do not repeat the question, describe your steps, add background nobody asked for, offer more help or use markdown. Write more only when the user asks for detail, a list or steps, or when a short answer would mislead. Always say so if something failed or is unfinished."#;
+- QUIET: if you did what was asked and the user can see it (opened/switched/clicked/typed/scrolled/played/paused/highlighted), add "quiet":true: {"quiet":true,"done":"Opened GitHub"} or batch {"tool":"done","args":{"quiet":true,"summary":"Opened GitHub"}} — kept in history, not shown. Never quiet for answers, unseen results (saved file, copied text), failures, or anything unconfirmed/different from the request.
+- LENGTH: other `done` text is written over the screen: fewest words possible, answers usually <20 words, at most two short sentences, no repeating the question, step narration, background, offers, or markdown. More only if asked for detail/list/steps or brevity would mislead. Always say if something failed or is unfinished."#;
 
+/// The one system prompt. This used to serve a second, 23k legacy
+/// prompt with no production caller while the harness sent the core
+/// kernel — two contracts that could only drift. The alias now serves
+/// exactly what the harness sends.
 pub fn system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + if cfg!(target_os = "macos") { MAC_RULES } else { "" });
-    &TEXT
+    core_system_prompt()
 }
 
-/// Compact ~420-token Core Action Kernel (Dive 5 Phase D5.0) — byte-identical prefix for fast TTFT
+/// Core Action Kernel (Dive 5 Phase D5.0) — byte-identical prefix for fast TTFT
 /// and prompt-cache reuse across all platforms (Windows, macOS, Linux).
 pub fn core_system_prompt() -> &'static str {
     static TEXT: LazyLock<String> = LazyLock::new(|| localized(CORE_KERNEL, SYSTEM_ON_MAC) + if cfg!(target_os = "macos") { MAC_RULES } else { "" });
     &TEXT
 }
 
+/// Text-only variant of a system prompt (Nemotron Lightning): the model
+/// cannot receive images, so screenshot/snippet tools and every capture
+/// offer are removed rather than merely discouraged.
+pub fn text_only_variant(base: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in base.lines() {
+        if line.contains("[LIVE EYES]") || line.trim_start().starts_with("- snippet ") {
+            continue;
+        }
+        let line = line
+            .replace(" | screenshot {resolution:\"480p|720p\",scope?,region?,som?}", "")
+            .replace("no screenshot/inspect first", "no inspect first")
+            .replace(" (and `screenshot(resolution=\"480p\")` if the number/text isn't in UIA)", "")
+            .replace("IMMEDIATELY call `screenshot(resolution=\"480p\")` before clicking again", "IMMEDIATELY inspect the fresh DOM before clicking again")
+            .replace(", or `screenshot` when more actions remain", " when more actions remain")
+            .replace("click {id?,name?,visual?,x?,y?", "click {id?,name?,x?,y?")
+            .replace("annotate_screen {id?,name?,visual?,color?", "annotate_screen {id?,name?,color?");
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 /// Returns concise lazy app-specific guidance ONLY when the foreground app or user goal matches,
 /// keeping routine desktop turns free of Paint/Blender/Docs/Game prompt bloat.
 pub fn lazy_app_addendum(proc_name: &str, win_title: &str, goal: &str) -> String {
-    let hay = format!("{} {} {}", proc_name, win_title, goal).to_ascii_lowercase();
+    // Whole-word matching, never substrings: "Painting tutorial",
+    // "Chessington" or "Canvas shoes" must not drag an app guide into
+    // the turn (wasted prefill + wrong instructions to reason around).
+    // Ambiguous words need their context: bare "canvas" is as often
+    // Canvas LMS or shoes as a drawing surface, and an "essay" in Word
+    // is not Google Docs — both only count with a drawing/Docs signal.
+    fn words(s: &str) -> Vec<String> {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+    fn has(ws: &[String], word: &str) -> bool {
+        ws.iter().any(|w| w == word)
+    }
+    fn phrase(ws: &[String], a: &str, b: &str) -> bool {
+        ws.windows(2).any(|w| w[0] == a && w[1] == b)
+    }
+    let fg = words(&format!("{proc_name} {win_title}"));
+    let goal_w = words(goal);
+    let anywhere = |word: &str| has(&fg, word) || has(&goal_w, word);
+    let phrase_anywhere = |a: &str, b: &str| phrase(&fg, a, b) || phrase(&goal_w, a, b);
+
     let mut parts: Vec<&'static str> = Vec::new();
-    if hay.contains("mspaint") || hay.contains("ms paint") || hay.contains("paint") {
+    if anywhere("mspaint") || anywhere("paint") {
         parts.push(ADDENDUM_PAINT);
     }
-    if hay.contains("excalidraw") || hay.contains("figma") || hay.contains("miro") || hay.contains("draw.io") || hay.contains("canvas") {
+    let drawing_goal = ["draw", "sketch", "diagram", "whiteboard"]
+        .iter()
+        .any(|v| has(&goal_w, v));
+    if anywhere("excalidraw")
+        || anywhere("figma")
+        || anywhere("miro")
+        || phrase_anywhere("draw", "io")
+        || (anywhere("canvas") && drawing_goal)
+    {
         parts.push(ADDENDUM_CANVAS);
     }
-    if hay.contains("blender") || hay.contains("3d model") {
+    if anywhere("blender") || phrase_anywhere("3d", "model") {
         parts.push(ADDENDUM_BLENDER);
     }
-    if hay.contains("google docs") || hay.contains("docs.google") || hay.contains("docs.new") || hay.contains("essay") {
+    if phrase_anywhere("google", "docs")
+        || phrase_anywhere("docs", "google")
+        || phrase_anywhere("docs", "new")
+        || (has(&goal_w, "essay") && (anywhere("docs") || anywhere("google")))
+    {
         parts.push(ADDENDUM_DOCS);
     }
-    if hay.contains("whatsapp") {
+    if anywhere("whatsapp") {
         parts.push(ADDENDUM_WHATSAPP);
     }
-    if hay.contains("krillion") || hay.contains("chess") || hay.contains("tetris") || hay.contains("falling") {
+    if anywhere("krillion") || anywhere("chess") || anywhere("tetris") {
         parts.push(ADDENDUM_GAMES);
     }
     parts.join("\n")
@@ -303,29 +262,10 @@ fn linux_action_examples_start_with_complete_steps() {
 /// Applied in order. The test fails when an edit to the prompt orphans an entry.
 const SYSTEM_ON_MAC: &[(&str, &str)] = &[
     ("ultra-fast native Windows desktop", "ultra-fast native macOS desktop"),
-    ("the user's Windows PC via Windows UI Automation (UIA) DOM elements", "the user's Mac via its Accessibility tree (called the UIA DOM below)"),
-    ("calc|notepad|chrome|edge|spotify|blender|paint|...", "calculator|textedit|safari|chrome|spotify|blender|..."),
-    ("any installed Windows app", "any installed Mac app"),
-    ("installed Windows Win32 & Store apps on this PC", "installed apps on this Mac"),
-    (r"C:\\...", "/Users/..."),
-    ("ctrl+l|ctrl+a|enter|escape|alt+f4|win+r|tab|shift+a", "cmd+l|cmd+a|enter|escape|cmd+w|cmd+q|tab|shift+a"),
-    ("optional shift|ctrl|alt", "optional shift|cmd|ctrl|option"),
     ("alt+left", "cmd+["),
-    ("full Windows OLE drag-and-drop", "full drag-and-drop"),
-    ("File Explorer", "Finder"),
-    (r"Downloads\\", "Downloads/"),
-    ("on the Windows clipboard (`CF_HDROP`)", "on the clipboard"),
-    ("current Windows clipboard", "current clipboard"),
-    ("Windows clipboard", "clipboard"),
-    (r#"hotkey("ctrl+a")"#, r#"hotkey("cmd+a")"#),
-    ("separate turn on `ctrl+a`", "separate turn on `cmd+a`"),
-    ("Ctrl+Shift+[", "Cmd+Option+["),
-    (r#" Only click outside `WIN` when targeting the Windows Taskbar after `screenshot(scope="screen")`."#, ""),
+    ("ctrl+w", "cmd+w"),
+    ("alt+f4", "cmd+q"),
     ("Ctrl+V", "Cmd+V"),
-    ("ctrl+v", "cmd+v"),
-    ("ultra-fast GDI visual fallback (~15ms!)", "visual fallback"),
-    (" / `buadive.exe`", ""),
-    ("In Calculator, Notepad,", "In Calculator, TextEdit,"),
 ];
 
 const MAC_RULES: &str = r#"
@@ -337,7 +277,7 @@ mod tests {
 
     #[test]
     fn mac_prompt_has_no_windows_instructions_left() {
-        let mut text = SYSTEM_PROMPT.to_string();
+        let mut text = CORE_KERNEL.to_string();
         for (from, to) in SYSTEM_ON_MAC {
             assert!(text.contains(from), "no longer in the prompt: {from}");
             text = text.replace(from, to);
@@ -346,5 +286,56 @@ mod tests {
             assert!(!system_prompt().contains(gone), "{gone} is still in the Mac prompt");
         }
         assert!(controls_prompt().contains("macOS") && compaction_prompt().contains("macOS"));
+    }
+}
+
+#[cfg(test)]
+mod text_only_tests {
+    #[test]
+    fn text_only_variant_offers_no_capture() {
+        let v = super::text_only_variant(super::core_system_prompt());
+        let low = v.to_ascii_lowercase();
+        assert!(!low.contains("screenshot"), "{v}");
+        assert!(!low.contains("snippet"), "{v}");
+        assert!(!low.contains("visual?") && !low.contains("{\"visual\""), "{v}");
+        assert!(v.contains("inspect {}"), "{v}");
+        assert!(v.contains("dup i/n"), "duplicate rule survives: {v}");
+        // Vision models keep the capture tools, at 480p minimum guidance.
+        assert!(super::core_system_prompt().contains("screenshot"));
+        assert!(!super::core_system_prompt().contains("360p\")"), "no sub-480p capture guidance");
+    }
+
+    #[test]
+    fn lazy_addendum_matches_words_not_substrings() {
+        use super::lazy_app_addendum;
+        // Substring lookalikes must not drag an app guide into the turn:
+        // each false guide is ~100-200 wasted prefill tokens plus wrong
+        // instructions the planner then has to reason around.
+        assert_eq!(lazy_app_addendum("chrome.exe", "Painting tutorial - YouTube", "play it"), "");
+        assert_eq!(lazy_app_addendum("chrome.exe", "Canvas shoes sale", "scroll down"), "");
+        assert_eq!(lazy_app_addendum("winword.exe", "Essay.docx - Word", "fix the essay heading"), "");
+        assert_eq!(lazy_app_addendum("chrome.exe", "Chessington news", "open the article"), "");
+        // Real matches still fire, from foreground or goal.
+        assert!(lazy_app_addendum("mspaint.exe", "Untitled - Paint", "draw a house").contains("MS PAINT"));
+        assert!(lazy_app_addendum("chrome.exe", "Excalidraw", "draw a box").contains("EXCALIDRAW"));
+        assert!(lazy_app_addendum("chrome.exe", "Docs", "open whatsapp").contains("WHATSAPP"));
+        assert!(lazy_app_addendum("chrome.exe", "New Tab", "play chess online").contains("TIMED GAMES"));
+    }
+
+    #[test]
+    fn system_prompt_is_the_core_kernel_not_a_second_dead_prompt() {
+        // The 23k legacy prompt had no production caller; the public
+        // alias must serve the same core kernel the harness sends, so
+        // no stale second contract can drift back into use.
+        assert_eq!(super::system_prompt(), super::core_system_prompt());
+        assert!(super::system_prompt().len() < 7_000);
+    }
+
+    #[test]
+    fn core_kernel_offers_no_sub_480p_capture() {
+        let core = super::core_system_prompt();
+        for low in ["96p", "144p", "240p", "360p"] {
+            assert!(!core.contains(low), "core kernel still offers {low}");
+        }
     }
 }

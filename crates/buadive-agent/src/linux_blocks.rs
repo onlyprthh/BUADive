@@ -543,6 +543,9 @@ mod tests {
             orig_top: 11,
             orig_width: 2 * width as i32,
             orig_height: 2 * height as i32,
+            hwnd: None,
+            seq: 0,
+            captured_at: std::time::Instant::now(),
         }
     }
 

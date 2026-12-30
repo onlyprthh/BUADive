@@ -14,6 +14,13 @@ use buadive_providers::ReflexDecision;
 use buadive_uia::{is_self_process, is_self_window, UiNode, UiSnapshot};
 use std::collections::HashSet;
 
+/// A reflex is an instant simple action (click, type, Enter), not a
+/// planner. A batch beyond this is a degenerate local-model output:
+/// escalate to the cloud planner instead of executing it serially.
+const MAX_REFLEX_STEPS: usize = 8;
+/// Same bound for one annotate step's items (badges cap at 48).
+const MAX_REFLEX_ANNOTATE_ITEMS: usize = 64;
+
 const INTERACTIVE_ROLES: &[&str] = &[
     "btn", "link", "tab", "item", "chk", "rad", "edit", "combo", "menu", "slider",
 ];
@@ -160,6 +167,45 @@ pub fn should_attempt_local_reflex(
         return Err("multi-clause final goal -> Cloud LLM");
     }
 
+    // Grounding pre-check: validate_step rejects every click/toggle/
+    // select/annotate whose label has zero lexical overlap with the
+    // speech, so when a click-like goal names nothing on screen the
+    // reflex attempt can only burn its serial inference (~1s) before
+    // the cloud turn starts. Bypass instantly instead. UIA-blind
+    // windows are exempt: there the vision path grounds from pixels,
+    // not DOM labels. The search-box exception mirrors validate_step.
+    const CLICK_VERBS: &[&str] = &[
+        "click", "press", "tap", "hit", "select", "toggle", "highlight", "annotate",
+    ];
+    let click_like = words.iter().any(|w| {
+        CLICK_VERBS.contains(&w.trim_matches(|c: char| !c.is_alphanumeric()))
+    }) && !words.iter().any(|w| {
+        // Named keys ("press enter") are hotkeys, not element clicks.
+        matches!(
+            w.trim_matches(|c: char| !c.is_alphanumeric()),
+            "enter" | "return" | "escape" | "esc" | "tab" | "space" | "backspace" | "delete"
+        )
+    });
+    if click_like && !is_uia_blind_window(snap) {
+        let query_tokens = content_tokens(&low);
+        let search_exception = (low.contains("search") || low.contains("find"))
+            && snap.nodes.iter().any(|n| {
+                n.is_enabled
+                    && matches!(n.role.as_str(), "edit" | "combo")
+                    && (n.name.to_ascii_lowercase().contains("search")
+                        || n.name.to_ascii_lowercase().contains("find"))
+            });
+        let groundable = search_exception
+            || snap.nodes.iter().any(|n| {
+                n.is_enabled
+                    && INTERACTIVE_ROLES.contains(&n.role.as_str())
+                    && lexical_overlap_score(&query_tokens, &n.name) > 0
+            });
+        if !groundable {
+            return Err("click target not on screen -> Cloud LLM");
+        }
+    }
+
     Ok(())
 }
 
@@ -246,6 +292,19 @@ pub fn build_reflex_dom(snap: &UiSnapshot, speech: &str, max_nodes: usize) -> St
 /// Hard deterministic post-validation gate proving a `Dive-Reflex-0.6B` output is 100% grounded.
 /// Returns `Err(reason)` whenever the output looks ungrounded/hallucinated so `harness.rs`
 /// discards it cleanly and routes directly to the Cloud LLM!
+/// Courtesy speech with nothing after it. A courtesy *prefix*
+/// ("okay open calculator") is a command, and a noop there would
+/// report Ready without acting.
+fn courtesy_only(low: &str) -> bool {
+    let trimmed = low.trim().trim_end_matches(['.', '!', ',']);
+    matches!(
+        trimmed,
+        "thanks" | "thank you" | "thank you so much" | "thanks a lot" | "thx" | "okay"
+            | "ok" | "okay thanks" | "ok thanks" | "cool" | "nice" | "got it"
+            | "never mind" | "nevermind" | "all good" | "that's fine" | "leave it"
+    )
+}
+
 pub fn validate_reflex_decision(
     decision: &ReflexDecision,
     speech: &str,
@@ -267,11 +326,7 @@ pub fn validate_reflex_decision(
             Err("done! without action escalated to Cloud LLM".into())
         }
         ReflexDecision::Noop => {
-            const COURTESY: &[&str] = &[
-                "thanks", "thank you", "thx", "okay", "ok", "cool", "nice", "got it",
-                "never mind", "nevermind", "all good", "that's fine", "leave it",
-            ];
-            if COURTESY.iter().any(|c| low == *c || low.starts_with(&format!("{c} "))) {
+            if courtesy_only(&low) {
                 Ok(())
             } else {
                 Err("noop! rejected for non-courtesy speech".into())
@@ -293,6 +348,12 @@ pub fn validate_reflex_decision(
             if steps.is_empty() {
                 return Err("empty reflex action batch".into());
             }
+            if steps.len() > MAX_REFLEX_STEPS {
+                return Err(format!(
+                    "reflex batch of {} steps exceeds {MAX_REFLEX_STEPS} -> Cloud LLM",
+                    steps.len()
+                ));
+            }
             for sa in steps {
                 validate_step(sa, &low, is_final, snap)?;
             }
@@ -310,6 +371,19 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
         "click" | "click_element" | "double_click_element" | "right_click_element" | "toggle" | "select" => {
             if let Some(block_msg) = crate::plan_guard::blocks_click_for_highlight_goal(low_speech, &sa.step, Some(snap)) {
                 return Err(block_msg);
+            }
+            // A double/right click is a different effect than the plain
+            // click the user asked for (opens files, opens menus):
+            // it needs its own words in the speech.
+            let wants_double = tool == "double_click_element"
+                || args.get("double").and_then(|v| v.as_bool()).unwrap_or(false);
+            let wants_right = tool == "right_click_element"
+                || args.get("right").and_then(|v| v.as_bool()).unwrap_or(false);
+            if wants_double && !low_speech.contains("double") {
+                return Err("double click rejected without 'double' in speech".into());
+            }
+            if wants_right && !low_speech.contains("right") {
+                return Err("right click rejected without 'right' in speech".into());
             }
             // Text-only 0.6B must never invent raw screen coordinates without visual grounding!
             if args.get("x").is_some() || args.get("y").is_some() {
@@ -381,6 +455,15 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
                     "type_text(\"{}\") not grounded in user utterance",
                     truncate_str(text, 24)
                 ));
+            }
+            // Pressing Enter sends/submits: typing words alone do not
+            // authorize the send half of the step.
+            if args.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false)
+                && !["enter", "submit", "send", "search", "find", "look up", "bhejo", "भेजो"]
+                    .iter()
+                    .any(|w| low_speech.contains(w))
+            {
+                return Err("type_text press_enter rejected without send/search intent".into());
             }
             Ok(())
         }
@@ -461,6 +544,30 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
             Ok(())
         }
         "focus_window" | "window_control" => {
+            // The action itself must be spoken: "focus Chrome" must
+            // never validate a window_control(close) on Chrome — that
+            // is the tab-X/window-X confusion at reflex speed.
+            if tool == "window_control" {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("focus")
+                    .trim()
+                    .to_ascii_lowercase();
+                let spoken: &[&str] = match action.as_str() {
+                    "focus" => &["focus", "switch", "go to", "bring", "show", "open", "kholo"],
+                    "close" => &["close", "band", "shut", "बंद"],
+                    "minimize" | "minimise" => &["minimize", "minimise", "chhota"],
+                    "maximize" | "maximise" => &["maximize", "maximise", "full screen", "fullscreen", "bada"],
+                    "restore" => &["restore", "wapas"],
+                    _ => return Err(format!("unsupported reflex window_control action '{action}'")),
+                };
+                if !spoken.iter().any(|w| low_speech.contains(w)) {
+                    return Err(format!(
+                        "window_control({action}) rejected without that action in speech"
+                    ));
+                }
+            }
             let target = args
                 .get("title")
                 .or_else(|| args.get("target"))
@@ -511,12 +618,38 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
                 && !low_speech.contains("launch")
                 && !low_speech.contains("start")
                 && !low_speech.contains("run")
+                && !low_speech.contains("kholo")
                 && !low_speech.contains("کھولو")
                 && !low_speech.contains("افتح")
                 && !low_speech.contains("открой")
                 && !low_speech.contains("buka")
             {
                 return Err(format!("open_app('{app}') rejected without launch verb"));
+            }
+            // Launch arguments are code execution with parameters the
+            // user never spoke; the reflex never carries them.
+            if args.get("args").and_then(|v| v.as_str()).is_some_and(|a| !a.trim().is_empty()) {
+                return Err("reflex open_app with launch arguments rejected".into());
+            }
+            // The app itself must be named: "open calculator" must not
+            // validate open_app(powershell). A few spoken aliases map
+            // to the canonical app name.
+            let compact = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+            let app_compact = compact(&app);
+            let aliases: &[&str] = match app_compact.as_str() {
+                "calculator" | "calc" => &["calculator", "calc"],
+                "explorer" => &["explorer", "files"],
+                "paint" | "mspaint" => &["paint"],
+                "code" | "vscode" => &["code", "vscode"],
+                "chrome" | "edge" | "dia" | "brave" | "firefox" => {
+                    &["chrome", "edge", "dia", "brave", "firefox", "browser"]
+                }
+                _ => &[],
+            };
+            if !compact(low_speech).contains(&app_compact)
+                && !aliases.iter().any(|a| low_speech.contains(a))
+            {
+                return Err(format!("open_app('{app}') not named in speech"));
             }
             Ok(())
         }
@@ -525,11 +658,42 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
                 "scroll", "down", "up", "left", "right", "page", "bottom", "top", "more",
                 "نیچے", "اوپر", "вниз", "вверх", "أسفل", "أعلى", "bawah", "atas",
             ];
-            if SCROLL_WORDS.iter().any(|w| low_speech.contains(w)) {
-                Ok(())
-            } else {
-                Err("scroll rejected without scroll intent word".into())
+            if !SCROLL_WORDS.iter().any(|w| low_speech.contains(w)) {
+                return Err("scroll rejected without scroll intent word".into());
             }
+            // Direction is part of the effect: "scroll down" must not
+            // validate scrolling up. Hindi directions count too; with
+            // no spoken direction only the default (down) is grounded.
+            let direction = args
+                .get("direction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("down")
+                .trim()
+                .to_ascii_lowercase();
+            let spoken: &[&str] = match direction.as_str() {
+                "down" => &["down", "neeche", "niche", "bottom", "नीचे"],
+                "up" => &["up", "upar", "top", "ऊपर"],
+                "left" => &["left", "baye", "baayein"],
+                "right" => &["right", "daye", "daayein"],
+                _ => return Err(format!("unsupported reflex scroll direction '{direction}'")),
+            };
+            let any_direction_spoken = [
+                "down", "up", "left", "right", "neeche", "niche", "upar", "bottom", "top",
+                "नीचे", "ऊपर",
+            ]
+            .iter()
+            .any(|w| low_speech.contains(w));
+            if any_direction_spoken && !spoken.iter().any(|w| low_speech.contains(w)) {
+                return Err(format!(
+                    "scroll {direction} rejected: speech names a different direction"
+                ));
+            }
+            if !any_direction_spoken && direction != "down" {
+                return Err(format!(
+                    "scroll {direction} rejected without a spoken direction"
+                ));
+            }
+            Ok(())
         }
         "hotkey" => {
             let keys = args
@@ -544,15 +708,16 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
                 }
                 return Err("key!return rejected without typing/enter intent".into());
             }
-            const KEY_HINTS: &[&str] = &[
-                "copy", "paste", "undo", "redo", "save", "close", "back", "forward",
-                "refresh", "reload", "escape", "esc", "tab", "find", "zoom", "fullscreen",
-                "mute", "pause", "play", "ctrl", "alt", "shift", "select all", "new tab",
-            ];
-            if KEY_HINTS.iter().any(|h| low_speech.contains(h)) {
+            // The chord must match the spoken effect, not merely share
+            // a hint word with it: "close the tab" contains "close",
+            // but alt+f4 closes the whole window — the duplicate-X
+            // confusion at reflex speed. Unknown chords escalate.
+            if hotkey_intent_ok(&keys, low_speech) {
                 Ok(())
             } else {
-                Err(format!("hotkey('{keys}') rejected without shortcut intent"))
+                Err(format!(
+                    "hotkey('{keys}') rejected: chord does not match spoken intent"
+                ))
             }
         }
         "annotate_screen" => {
@@ -579,7 +744,29 @@ fn validate_step(sa: &StreamedAction, low_speech: &str, is_final: bool, snap: &U
             }
             Ok(())
         }
-        "app_control" => Ok(()),
+        "app_control" => {
+            // Our own window/notch controls still need spoken intent:
+            // a reflex must not stop listening or hide the notch on a
+            // goal that never asked for it.
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let spoken: &[&str] = match action.as_str() {
+                "stop_listening" => &["stop listening", "stop sunna", "band karo sunna"],
+                "hide_notch" => &["hide", "chhupao", "chupao"],
+                "show_notch" => &["show", "dikhao"],
+                "open_window" => &["open", "show", "kholo", "dikhao"],
+                _ => return Err(format!("unsupported reflex app_control action '{action}'")),
+            };
+            if spoken.iter().any(|w| low_speech.contains(w)) {
+                Ok(())
+            } else {
+                Err(format!("app_control({action}) rejected without spoken intent"))
+            }
+        }
         _ => Err(format!("unsupported reflex tool '{tool}'")),
     }
 }
@@ -621,11 +808,7 @@ pub fn validate_vision_reflex_decision(
         }
         ReflexDecision::Done(_) => Err("done! without action escalated to Cloud LLM".into()),
         ReflexDecision::Noop => {
-            const COURTESY: &[&str] = &[
-                "thanks", "thank you", "thx", "okay", "ok", "cool", "nice", "got it",
-                "never mind", "nevermind", "all good", "that's fine", "leave it",
-            ];
-            if COURTESY.iter().any(|c| low == *c || low.starts_with(&format!("{c} "))) {
+            if courtesy_only(&low) {
                 Ok(())
             } else {
                 Err("noop! rejected for non-courtesy speech".into())
@@ -646,6 +829,12 @@ pub fn validate_vision_reflex_decision(
         ReflexDecision::Actions { steps, .. } => {
             if steps.is_empty() {
                 return Err("empty visual reflex action batch".into());
+            }
+            if steps.len() > MAX_REFLEX_STEPS {
+                return Err(format!(
+                    "visual reflex batch of {} steps exceeds {MAX_REFLEX_STEPS} -> Cloud LLM",
+                    steps.len()
+                ));
             }
             for sa in steps {
                 validate_vision_step(sa, &low, target_rect)?;
@@ -683,6 +872,12 @@ fn validate_vision_step(
             if items.is_empty() {
                 return Err("visual annotate_screen empty items".into());
             }
+            if items.len() > MAX_REFLEX_ANNOTATE_ITEMS {
+                return Err(format!(
+                    "visual annotate_screen {} items exceeds {MAX_REFLEX_ANNOTATE_ITEMS}",
+                    items.len()
+                ));
+            }
             for item in items {
                 let (Some(cx), Some(cy)) = (
                     item.get("cx").and_then(|v| v.as_i64()),
@@ -715,6 +910,82 @@ fn validate_vision_step(
     }
 }
 
+
+/// True only when the exact chord's effect is what the user said.
+/// Close chords are the sharp edge: ctrl+w needs a spoken tab,
+/// alt+f4 / ctrl+shift+w / cmd+q need a spoken window/app — an
+/// ambiguous "close it" escalates instead of guessing which one.
+fn hotkey_intent_ok(keys: &str, speech: &str) -> bool {
+    let parts: Vec<&str> = keys.split('+').map(str::trim).filter(|k| !k.is_empty()).collect();
+    let has = |k: &str| parts.contains(&k);
+    let ctrl = has("ctrl") || has("control");
+    let cmd = has("cmd") || has("command");
+    let alt = has("alt") || has("option") || has("opt");
+    let shift = has("shift");
+    let says = |words: &[&str]| words.iter().any(|w| speech.contains(w));
+    // System-shell chords are never a reflex guess.
+    if has("win") || has("super") || has("meta") || has("lwin") {
+        return false;
+    }
+    match parts.as_slice() {
+        ["escape"] | ["esc"] => says(&["escape", "esc", "cancel", "close", "band"]),
+        ["tab"] => says(&["press tab", "next field", "next box"]),
+        ["space"] => says(&["pause", "play", "space", "roko", "chalao"]),
+        ["delete"] | ["del"] | ["backspace"] | ["bksp"] => {
+            says(&["delete", "backspace", "hatao", "mitao", "erase"])
+        }
+        ["f5"] => says(&["refresh", "reload"]),
+        ["f11"] => says(&["fullscreen", "full screen"]),
+        _ if (ctrl || cmd) && has("w") && !shift => {
+            says(&["tab"]) && says(&["close", "band", "बंद"])
+        }
+        _ if (ctrl || cmd) && has("w") && shift => {
+            says(&["window", "app", "browser"]) && says(&["close", "band", "बंद"])
+        }
+        _ if alt && has("f4") => {
+            says(&["window", "app", "browser", "program"]) && says(&["close", "band", "बंद"])
+        }
+        _ if cmd && has("q") => {
+            says(&["window", "app", "browser", "quit"]) && says(&["close", "band", "quit", "बंद"])
+        }
+        _ if (ctrl || cmd) && has("t") && !shift => says(&["new tab", "naya tab"]),
+        _ if (ctrl || cmd) && has("t") && shift => {
+            says(&["reopen", "restore", "closed tab", "wapas"])
+        }
+        _ if (alt && has("left")) || (cmd && has("[")) => {
+            says(&["back", "peeche", "pichhe", "previous page"])
+        }
+        _ if (alt && has("right")) || (cmd && has("]")) => {
+            says(&["forward", "aage", "next page"])
+        }
+        _ if (alt || cmd) && has("tab") => {
+            says(&["switch", "alt tab", "dusri window", "other window", "other app"])
+        }
+        _ if (ctrl || cmd) && has("r") => says(&["refresh", "reload"]),
+        _ if (ctrl || cmd) && has("c") => says(&["copy"]),
+        _ if (ctrl || cmd) && has("v") => says(&["paste"]),
+        _ if (ctrl || cmd) && has("x") => says(&["cut"]),
+        _ if (ctrl || cmd) && has("z") && !shift => says(&["undo", "wapas karo"]),
+        _ if ((ctrl || cmd) && has("z") && shift) || (ctrl && has("y")) => says(&["redo"]),
+        _ if (ctrl || cmd) && has("a") => says(&["select all", "sab select", "sab chun"]),
+        _ if (ctrl || cmd) && has("s") => says(&["save"]),
+        _ if (ctrl || cmd) && has("f") => says(&["find", "search", "dhundho", "dhoondo"]),
+        _ if (ctrl || cmd) && has("l") => says(&["address", "url", "link bar"]),
+        _ if (ctrl || cmd) && has("enter") || (ctrl || cmd) && has("return") => {
+            says(&["send", "submit", "bhejo", "भेजो"])
+        }
+        _ if (ctrl || cmd) && (has("=") || has("+") || has("-") || has("0")) => {
+            says(&["zoom", "bada karo", "chhota karo"])
+        }
+        _ if ctrl && shift && has("tab") => says(&["previous tab", "pichla tab"]),
+        _ if ctrl && has("tab") => says(&["next tab", "dusra tab", "agla tab"]),
+        _ if (ctrl || cmd) && (has("pageup") || has("pagedown")) => {
+            says(&["next tab", "previous tab", "dusra tab", "pichla tab", "agla tab"])
+        }
+        _ => false,
+    }
+}
+
 fn is_highlight_speech(low: &str) -> bool {
     const WORDS: &[&str] = &[
         "highlight", "annotate", "point", "circle", "box", "mark", "show me", "where is",
@@ -731,10 +1002,11 @@ fn has_typing_verb(low: &str) -> bool {
 }
 
 fn content_tokens(s: &str) -> HashSet<String> {
-    let stops: HashSet<&str> = STOPWORDS.iter().copied().collect();
+    // No per-call stopword HashSet: this runs on the decision path
+    // (pre-filter, DOM build, validation) for every reflex candidate.
     s.to_ascii_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| tok.len() >= 2 && !stops.contains(*tok))
+        .filter(|tok| tok.len() >= 2 && !STOPWORDS.contains(tok))
         .map(str::to_string)
         .collect()
 }
@@ -912,6 +1184,32 @@ mod tests {
     }
 
     #[test]
+    fn oversized_reflex_batches_and_annotate_items_escalate() {
+        // A reflex is an instant simple action, not a planner: a
+        // degenerate local model emitting hundreds of steps (or
+        // annotate items) must escalate to the cloud planner instead
+        // of executing serially at reflex speed.
+        let yt = youtube_snap();
+        // The RIL parser caps atoms at 16; the validator cap is the
+        // tighter, semantic one and also covers decisions built by
+        // other constructors (vision scaling, future parsers).
+        let many_scrolls = format!("«{}»", vec!["scroll!down,1"; 16].join(">"));
+        let decision = parse_reflex_ril(&many_scrolls).unwrap();
+        assert!(
+            validate_reflex_decision(&decision, "scroll down", true, &yt).is_err(),
+            "16-step reflex batch must escalate"
+        );
+        assert!(
+            validate_vision_reflex_decision(&decision, "scroll down", true, (0, 0, 1920, 1080))
+                .is_err(),
+            "vision validator applies the same batch cap"
+        );
+        // A normal small batch still passes.
+        let small = parse_reflex_ril("«scroll!down,5»").unwrap();
+        assert!(validate_reflex_decision(&small, "scroll down", true, &yt).is_ok());
+    }
+
+    #[test]
     fn validates_dive_vision_annotate_and_blocks_highlight_clicks() {
         use buadive_providers::scale_normalized_vision_decision;
 
@@ -955,5 +1253,104 @@ mod tests {
         assert!(validate_reflex_decision(&bad_hf, "open hugging face", true, &yt).is_err());
         let tab_open = parse_reflex_ril("«open!\"https://huggingface.co\"»").unwrap();
         assert!(validate_reflex_decision(&tab_open, "open the hugging face tab", true, &yt).is_err());
+    }
+
+    #[test]
+    fn click_with_no_groundable_target_bypasses_reflex_without_burning_inference() {
+        let yt = youtube_snap();
+        // validate_step rejects every click whose label has zero lexical
+        // overlap with speech, so a click naming nothing on screen can
+        // only waste the serial ~1s reflex attempt before the cloud turn.
+        assert!(should_attempt_local_reflex("click settings", true, &yt, 0).is_err());
+        assert!(should_attempt_local_reflex("press the download button", true, &yt, 0).is_err());
+        // A groundable target still attempts the reflex.
+        assert!(should_attempt_local_reflex("click subscribe", true, &yt, 0).is_ok());
+        assert!(should_attempt_local_reflex("click notifications", true, &yt, 0).is_ok());
+        // Search-box clicks keep their validate_step exception.
+        assert!(should_attempt_local_reflex("search lofi beats", true, &yt, 0).is_ok());
+        // Named keys are hotkeys, not element clicks: no DOM label needed.
+        assert!(should_attempt_local_reflex("press enter", true, &yt, 0).is_ok());
+        // UIA-blind windows route to vision grounding, not the DOM: a
+        // target absent from the DOM may still be visible in pixels.
+        let blind = UiSnapshot {
+            window: WindowInfo { title: "Game".into(), process_name: "game.exe".into(), ..Default::default() },
+            ..Default::default()
+        };
+        assert!(should_attempt_local_reflex("click settings", true, &blind, 0).is_ok());
+    }
+
+    #[test]
+    fn reflex_effect_must_match_the_spoken_effect() {
+        use buadive_providers::{PlannedStep, StreamedAction};
+        use serde_json::json;
+        let yt = youtube_snap();
+        let step = |tool: &str, args: serde_json::Value| {
+            ReflexDecision::Actions {
+                steps: vec![StreamedAction {
+                    seq: 1,
+                    step: PlannedStep { tool: tool.into(), args },
+                    invalidates_elements: false,
+                    is_consequential: false,
+                }],
+                done_summary: None,
+            }
+        };
+        // Duplicate-close at reflex speed: "close the tab" must never
+        // validate alt+f4 (window), and "close the window" never ctrl+w.
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "alt+f4"})), "close the tab", true, &yt).is_err());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "ctrl+w"})), "close the tab", true, &yt).is_ok());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "ctrl+w"})), "tab band karo", true, &yt).is_ok());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "ctrl+w"})), "close the window", true, &yt).is_err());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "alt+f4"})), "close the window", true, &yt).is_ok());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "ctrl+w"})), "close it", true, &yt).is_err());
+        // A hint word elsewhere does not authorize an unrelated chord.
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "ctrl+shift+delete"})), "close the tab", true, &yt).is_err());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "win+r"})), "open run dialog", true, &yt).is_err());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "ctrl+c"})), "copy this", true, &yt).is_ok());
+        assert!(validate_reflex_decision(&step("hotkey", json!({"keys": "ctrl+v"})), "copy this", true, &yt).is_err());
+        // The named app, the window action, the scroll direction and
+        // the send half of typing are each part of the effect.
+        assert!(validate_reflex_decision(&step("open_app", json!({"app": "powershell"})), "open calculator", true, &yt).is_err());
+        assert!(validate_reflex_decision(&step("open_app", json!({"app": "calculator"})), "open calculator", true, &yt).is_ok());
+        assert!(validate_reflex_decision(&step("open_app", json!({"app": "calculator", "args": "--eval 1"})), "open calculator", true, &yt).is_err());
+        let mut with_chrome = yt.clone();
+        with_chrome.open_windows.push(WindowInfo {
+            title: "YouTube - Chrome".into(),
+            process_name: "chrome.exe".into(),
+            ..Default::default()
+        });
+        assert!(validate_reflex_decision(
+            &step("window_control", json!({"action": "close", "title": "chrome"})),
+            "focus chrome", true, &with_chrome
+        ).is_err());
+        assert!(validate_reflex_decision(&step("scroll", json!({"direction": "up"})), "scroll down", true, &yt).is_err());
+        assert!(validate_reflex_decision(&step("scroll", json!({"direction": "down"})), "neeche scroll karo", true, &yt).is_ok());
+        assert!(validate_reflex_decision(
+            &step("type_text", json!({"text": "hello", "press_enter": true})),
+            "type hello", true, &yt
+        ).is_err());
+        assert!(validate_reflex_decision(
+            &step("click", json!({"id": "e57", "double": true})),
+            "click subscribe", true, &yt
+        ).is_err());
+        assert!(validate_reflex_decision(
+            &step("app_control", json!({"action": "stop_listening"})),
+            "click subscribe", true, &yt
+        ).is_err());
+    }
+
+    #[test]
+    fn reflex_noop_is_courtesy_only_never_a_prefixed_command() {
+        // "okay open calculator" starts with a courtesy word but is a
+        // command: a noop there reports Ready without acting.
+        let yt = youtube_snap();
+        for speech in ["thanks", "thank you", "okay", "never mind", "thanks a lot"] {
+            assert!(validate_reflex_decision(&ReflexDecision::Noop, speech, true, &yt).is_ok(), "{speech}");
+            assert!(validate_vision_reflex_decision(&ReflexDecision::Noop, speech, true, (0, 0, 100, 100)).is_ok(), "{speech}");
+        }
+        for speech in ["okay open calculator", "thanks, now click subscribe", "ok scroll down", "never mind that, open paint"] {
+            assert!(validate_reflex_decision(&ReflexDecision::Noop, speech, true, &yt).is_err(), "{speech}");
+            assert!(validate_vision_reflex_decision(&ReflexDecision::Noop, speech, true, (0, 0, 100, 100)).is_err(), "{speech}");
+        }
     }
 }

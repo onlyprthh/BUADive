@@ -177,6 +177,9 @@ mod tests {
             orig_top: 0,
             orig_width: w as i32,
             orig_height: h as i32,
+            hwnd: None,
+            seq: 0,
+            captured_at: std::time::Instant::now(),
         };
         for y in 0..44 {
             for x in 0..w {

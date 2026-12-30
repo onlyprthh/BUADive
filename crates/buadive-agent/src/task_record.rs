@@ -336,6 +336,14 @@ impl TaskRecord {
             }
             existing.is_final |= ev.is_final;
         } else {
+            // Only recent utterances can still be revised; the record
+            // is never read back beyond dedupe, so an uncapped Vec was
+            // pure long-session growth (and made every ingest scan
+            // longer). Keep the newest 32.
+            if self.source_utterances.len() >= 32 {
+                let drop_n = self.source_utterances.len() - 31;
+                self.source_utterances.drain(0..drop_n);
+            }
             self.source_utterances.push(UtteranceRecord {
                 session: ev.session,
                 utterance: ev.utterance,
@@ -349,9 +357,22 @@ impl TaskRecord {
         // Append explicit dependency clauses ("And then open WhatsApp...")
         if ev.signal == SteerSignal::AppendDependency {
             let dep = strip_dependency_lead(trimmed);
-            if !dep.is_empty() && !self.dependencies.iter().any(|d| d.eq_ignore_ascii_case(dep)) {
+            // Bounded queue: beyond 64 pending clauses the ingest
+            // retain/normalize scan grows quadratically per utterance.
+            if !dep.is_empty()
+                && self.dependencies.len() < 64
+                && !self.dependencies.iter().any(|d| d.eq_ignore_ascii_case(dep))
+            {
                 self.dependencies.push(dep.to_string());
             }
+        } else {
+            // A queued clause issued as the goal itself is no longer
+            // queued: keeping it would re-run it after it finishes.
+            // Exact normalized equality only — merely mentioning the
+            // clause ("don't open WhatsApp") retires nothing.
+            let goal_key = normalize_clause(trimmed);
+            self.dependencies
+                .retain(|d| normalize_clause(d) != goal_key);
         }
 
         self.goal = trimmed.to_string();
@@ -374,10 +395,16 @@ impl TaskRecord {
             return false;
         }
         // Don't swallow explicit control commands into the draft body
-        let low = body.trim_end_matches(['.', '!', '?']).to_ascii_lowercase();
+        let low = body.trim_end_matches(['.', '!', '?', '।']).to_ascii_lowercase();
         if matches!(
             low.as_str(),
             "stop" | "cancel" | "wait" | "pause" | "pause it" | "wait, pause it" | "what's left" | "whats left" | "scratch that" | "never mind"
+            // Hindi/Hinglish controls are commands, not dictation:
+            // swallowing "ruko" / "mat bhejo" as the draft body would
+            // put the stop order itself into the comment to be sent.
+            | "ruko" | "ruk jao" | "rukjao" | "band karo" | "mat bhejo" | "bhejo mat"
+            | "nahi bhejo" | "cancel karo" | "rehne do" | "chhodo" | "send" | "bhej do"
+            | "bhejdo" | "रुको" | "बंद करो" | "मत भेजो" | "नहीं भेजो" | "भेज दो"
         ) || buadive_core::indonesian::command(body).is_some()
             || buadive_core::romanian::is_control(body)
         {
@@ -388,8 +415,10 @@ impl TaskRecord {
         slot.awaiting_body = false;
         self.unresolved_steps
             .retain(|s| !s.to_ascii_lowercase().contains("waiting for"));
-        self.unresolved_steps
-            .push(format!("Draft ready ({:?}): \"{}\"", slot.kind, exact));
+        // No "Draft ready" unresolved entry: the draft slot itself
+        // renders in the prompt block, and an unresolved copy would
+        // duplicate the body every turn and never be retired after
+        // sending, telling the planner the draft is still pending.
         true
     }
 
@@ -775,7 +804,7 @@ impl TaskRecord {
             }
         }
         if !self.dependencies.is_empty() {
-            parts.push(format!("Queued next: {}", self.dependencies.join(" -> ")));
+            parts.push(format!("Queued next: {}", render_dependencies(&self.dependencies)));
         }
         if !self.constraints.is_empty() {
             parts.push(format!("Constraints: {}", self.constraints.join("; ")));
@@ -814,12 +843,26 @@ impl TaskRecord {
             }
         }
         if !self.completed_effects.is_empty() || !self.unresolved_steps.is_empty() {
-            let done: Vec<&str> = self.completed_effects.iter().map(|e| e.summary.as_str()).collect();
+            // This block is re-sent every turn: render only the recent
+            // tail of the done-list (plus a count), never the whole
+            // history growing the prefill turn after turn.
+            const DONE_TAIL: usize = 8;
+            let total = self.completed_effects.len();
+            let skip = total.saturating_sub(DONE_TAIL);
+            let mut done: Vec<String> = Vec::new();
+            if skip > 0 {
+                done.push(format!("(+{skip} earlier)"));
+            }
+            done.extend(
+                self.completed_effects[skip..]
+                    .iter()
+                    .map(|e| e.summary.chars().take(100).collect()),
+            );
             out.push_str(&format!("[PLAN] done: {} | remaining: {}\n", done.join("; "), self.unresolved_steps.join("; ")));
         }
         if !self.dependencies.is_empty() {
             out.push_str("[QUEUED DEPENDENCIES]: ");
-            out.push_str(&self.dependencies.join(" -> "));
+            out.push_str(&render_dependencies(&self.dependencies));
             out.push('\n');
         }
         if !self.canvas_shapes.is_empty() {
@@ -983,6 +1026,33 @@ impl SessionStateViews {
     }
 }
 
+/// Case/punctuation/whitespace-insensitive clause identity, so
+/// "Open WhatsApp." retires the queued "open WhatsApp".
+fn normalize_clause(s: &str) -> String {
+    strip_dependency_lead(s.trim())
+        .trim_end_matches(['.', '!', '?', '।'])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The queue renders every turn (prompt block and status report):
+/// head of the queue plus a count, each clause truncated, never the
+/// whole list growing the prefill turn after turn.
+fn render_dependencies(deps: &[String]) -> String {
+    const HEAD: usize = 4;
+    let mut shown: Vec<String> = deps
+        .iter()
+        .take(HEAD)
+        .map(|d| d.chars().take(100).collect())
+        .collect();
+    if deps.len() > HEAD {
+        shown.push(format!("+{} more", deps.len() - HEAD));
+    }
+    shown.join(" -> ")
+}
+
 fn strip_dependency_lead(s: &str) -> &str {
     let low = s.to_ascii_lowercase();
     for p in ["and then ", "after that, ", "after that ", "then "] {
@@ -1036,7 +1106,7 @@ mod tests {
         // Bind selected video & pause, then user says "Good video." -> fills exact draft slot!
         rec.bind_target(10, "Dia.exe", "Niko Omilana - YouTube", "Niko Omilana: Most Popular Video");
         // A cancel phrase must never become the comment text.
-        for text in ["Scratch that.", "Batalkan.", "Gak jadi deh"] {
+        for text in ["Scratch that.", "Batalkan.", "Gak jadi deh", "Ruko.", "Mat bhejo.", "नहीं भेजो।"] {
             assert!(!rec.try_fill_pending_draft(&SteerEvent::voice_final(text, 1)), "{text}");
         }
         let u2 = SteerEvent::voice_final("Good video.", 2).in_session(1).in_utterance(2);
@@ -1105,5 +1175,67 @@ mod tests {
 
         rec.clear_canvas_shapes();
         assert!(!rec.to_prompt_block().contains("RECENT CANVAS SHAPES"));
+    }
+
+    #[test]
+    fn prompt_block_never_duplicates_the_draft_or_replays_the_whole_history() {
+        let ev = SteerEvent::voice_final("comment", 1).in_session(3).in_utterance(1);
+        let mut rec = TaskRecord::from_utterance(&ev);
+        let fill = SteerEvent::voice_final("Good video.", 2).in_session(3).in_utterance(2);
+        assert!(rec.try_fill_pending_draft(&fill));
+        let block = rec.to_prompt_block();
+        // The draft body renders once (in [ACTIVE DRAFT]); a second copy
+        // under "remaining:" is pure prefill and never gets retired, so
+        // it would keep telling the planner the draft is still pending.
+        assert_eq!(block.matches("Good video.").count(), 1, "{block}");
+        assert!(!block.contains("remaining:"), "{block}");
+
+        // A long task re-sends its done-list every turn; only the recent
+        // tail plus a count belongs in the prompt.
+        for i in 0..24 {
+            rec.record_effect(i, "click", format!("effect number {i} done"), VerificationState::Executed);
+        }
+        let block = rec.to_prompt_block();
+        assert!(block.contains("effect number 23 done"), "{block}");
+        assert!(!block.contains("effect number 0 done"), "{block}");
+        assert!(block.len() < 900, "prompt block grew unbounded: {} chars", block.len());
+    }
+
+    #[test]
+    fn queued_dependencies_retire_when_they_become_the_goal_and_render_bounded() {
+        let mut rec = TaskRecord::from_utterance(&SteerEvent::voice_final("Open YouTube", 2));
+        for text in [
+            "and then open WhatsApp",
+            "and then download the invoice from Gmail and save it somewhere safe",
+            "and then message Ana",
+            "and then check the calendar",
+            "and then open the spreadsheet",
+            "and then play some music",
+        ] {
+            rec.ingest_utterance(
+                &SteerEvent::voice_final(text, 5).with_signal(SteerSignal::AppendDependency),
+            );
+        }
+        assert_eq!(rec.dependencies.len(), 6, "{:?}", rec.dependencies);
+        // The queue renders every turn: head of the queue plus a count,
+        // never the whole list growing the prefill.
+        let block = rec.to_prompt_block();
+        assert!(block.contains("open WhatsApp"), "{block}");
+        assert!(!block.contains("play some music"), "{block}");
+        assert!(block.contains("+2 more"), "{block}");
+        assert!(!rec.status_report().contains("play some music"));
+
+        // When a queued clause is later issued as the goal itself, it is
+        // no longer queued — keeping it would re-run it after finishing.
+        rec.ingest_utterance(&SteerEvent::voice_final("Open WhatsApp.", 2));
+        assert!(
+            !rec.dependencies.iter().any(|d| d.eq_ignore_ascii_case("open WhatsApp")),
+            "{:?}",
+            rec.dependencies
+        );
+        assert_eq!(rec.dependencies.len(), 5);
+        // An unrelated goal retires nothing.
+        rec.ingest_utterance(&SteerEvent::voice_final("Scroll down", 2));
+        assert_eq!(rec.dependencies.len(), 5);
     }
 }

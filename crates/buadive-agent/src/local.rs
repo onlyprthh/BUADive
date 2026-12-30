@@ -18,6 +18,7 @@ pub struct LocalLaunch {
 fn command(goal: &str) -> String {
     if let Some(english) = buadive_core::russian::command(goal)
         .or_else(|| buadive_core::arabic::command(goal))
+        .or_else(|| buadive_core::hindi::command(goal))
         .or_else(|| buadive_core::romanian::command(goal))
     {
         return english;
@@ -325,13 +326,22 @@ pub fn launch_with_catalog_state(
     is_final: bool,
     apps: Option<&AppCatalog>,
 ) -> Option<(&'static str, Value)> {
-    // Preserve exact case for direct URLs (e.g. file:///C:/Users/... or https://...)
+    // Preserve exact case for direct web URLs. Direct dispatch bypasses
+    // the consent dialog, so only http/https may take it: file:, ms-msdt:
+    // and every other scheme go to the planner + consent path, where the
+    // effect can be judged before anything launches.
     let trimmed = goal.trim().trim_end_matches(['.', '!', '?']);
     let low = trimmed.to_ascii_lowercase();
     for prefix in ["open ", "go to ", "launch ", "start "] {
         if low.starts_with(prefix) {
             let raw_target = trimmed[prefix.len()..].trim();
-            if raw_target.contains("://") && !raw_target.contains(char::is_whitespace) {
+            let lower_target = raw_target.to_ascii_lowercase();
+            let web_url = ["https://", "http://"].iter().any(|scheme| {
+                lower_target
+                    .strip_prefix(scheme)
+                    .is_some_and(|rest| !rest.is_empty() && !rest.starts_with(['/', '?', '#']))
+            });
+            if web_url && !raw_target.contains(char::is_whitespace) {
                 return Some(("open_url", json!({"url": raw_target})));
             }
         }
@@ -868,7 +878,8 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
     for suffix in [
         " and", " then", " а потом", " и потом", " и", " потом", " затем", " وبعدين",
-        " وبعد ذلك", " ثم", " و", " și apoi", " si apoi", " și", " si", " apoi", ",", "،",
+        " وبعد ذلك", " ثم", " و", " și apoi", " si apoi", " și", " si", " apoi",
+        " aur", " phir", " और", " फिर", ",", "،",
     ] {
         if let Some(head) = low.strip_suffix(suffix) {
             let head_raw = &raw[..head.len()];
@@ -886,7 +897,8 @@ pub fn early_launch(input: &buadive_core::SteerEvent, apps: Option<&AppCatalog>)
     // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
     for sep in [
         " and ", " then ", " а потом ", " и потом ", " и ", " потом ", " затем ", " وبعدين ",
-        " وبعد ذلك ", " ثم ", " و ", " și apoi ", " si apoi ", " și ", " si ", " apoi ", ", ", "، ",
+        " وبعد ذلك ", " ثم ", " و ", " și apoi ", " si apoi ", " și ", " si ", " apoi ",
+        " aur ", " phir ", " और ", " फिर ", ", ", "، ",
     ] {
         if let Some(pos) = low.find(sep) {
             let head_raw = &raw[..pos];
@@ -1380,14 +1392,13 @@ mod tests {
         assert_eq!(blender_comma.args["app"], "blender");
         assert!(blender_comma.has_trailing_clause);
 
-        let file_url = early_launch(
+        // Non-web schemes never take direct dispatch, clause boundary
+        // or not: file:// goes to the planner + consent path.
+        assert!(early_launch(
             &final_ev("Open file:///C:/Temp/Form.html and fill Full Name"),
             None,
         )
-        .unwrap();
-        assert_eq!(file_url.tool, "open_url");
-        assert_eq!(file_url.args["url"], "file:///C:/Temp/Form.html");
-        assert!(file_url.has_trailing_clause);
+        .is_none());
 
         assert!(early_launch(&partial("Open YouTube Music"), None).is_none());
         assert!(early_launch(&partial("Open my account"), None).is_none());
@@ -1403,6 +1414,20 @@ mod tests {
         );
         assert!(launch("open youtube and find music").is_none());
         assert!(launch("do not open YouTube").is_none());
+        // Direct dispatch bypasses the consent dialog, so only web URLs
+        // may take it; other schemes go to the planner + consent path.
+        assert_eq!(
+            launch("open https://example.com/page").unwrap().1["url"],
+            "https://example.com/page"
+        );
+        for goal in [
+            "open file:///C:/Users/alice/secret.txt",
+            "open ms-msdt://example",
+            "open javascript://example",
+            "go to ftp://example.com/file",
+        ] {
+            assert!(launch(goal).is_none(), "{goal}");
+        }
         assert!(launch("open youtube.example").is_none());
         assert!(playback("pause it", &UiSnapshot::default()).is_none());
     }
@@ -1656,6 +1681,34 @@ mod tests {
         for text in ["Salut, deschide fur.", "Salut, deschide folderul."] {
             let half = buadive_core::SteerEvent::voice_partial(text, text, 3);
             assert!(early_launch(&half, None).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn hindi_commands_use_the_same_local_actions() {
+        let event = |text: &str| buadive_core::SteerEvent::voice_final(text, text.split_whitespace().count());
+        for (text, tool, trailing) in [
+            ("Calculator kholo.", "open_app", false),
+            ("Downloads kholo.", "open_path", false),
+            ("Neeche scroll karo.", "scroll", false),
+            ("Tab band karo", "hotkey", false),
+            ("YouTube par jao", "switch_tab", false),
+            ("Arre, youtube kholo na!", "open_url", false),
+            ("यूट्यूब खोलो", "open_url", false),
+            ("टैब बंद करो", "hotkey", false),
+            ("YouTube kholo aur MrBeast search karo", "open_url", true),
+            ("Notepad kholo, phir kuch likho", "open_app", true),
+        ] {
+            let launch = early_launch(&event(text), None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!((launch.tool, launch.has_trailing_clause), (tool, trailing), "{text}");
+        }
+        // The DirectLocal fast path launches Hindi exactly like English.
+        let direct = event("youtube kholo").with_signal(buadive_core::SteerSignal::DirectLocal);
+        assert_eq!(early_launch(&direct, None).unwrap().args["url"], "https://www.youtube.com/");
+        assert!(is_scroll_command("neeche scroll karo"));
+        assert!(is_scroll_command("ऊपर स्क्रॉल करो"));
+        for text in ["Mujhe ek video dikhao", "YouTube mat kholo", "Band practice tomorrow"] {
+            assert!(early_launch(&event(text), None).is_none(), "{text}");
         }
     }
 

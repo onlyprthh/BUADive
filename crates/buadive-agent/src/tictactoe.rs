@@ -730,6 +730,9 @@ mod tests {
             orig_top: 0,
             orig_width: 1600,
             orig_height: 960,
+            hwnd: None,
+            seq: 0,
+            captured_at: std::time::Instant::now(),
         };
         let det = detect_google_board(&frame).expect("should detect Google teal Tic-Tac-Toe board");
         assert_eq!(det.board[4], Cell::X);
