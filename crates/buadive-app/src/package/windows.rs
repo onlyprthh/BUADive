@@ -48,12 +48,42 @@ pub fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
+fn create_stage(target: &Path) -> Result<(PathBuf, fs::File)> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage = target.with_extension(format!("{}-{nanos}-{seq}.tmp", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&stage) {
+            Ok(file) => return Ok((stage, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    anyhow::bail!("Could not create a unique installation staging file")
+}
+
 fn copy_app(source: &Path, target: &Path, shortcut: &Path) -> Result<()> {
     let folder = target.parent().context("Missing installation folder")?;
     fs::create_dir_all(folder).context("Could not create the installation directory")?;
     fs::create_dir_all(shortcut.parent().context("Missing Start menu")?).context("Could not create the Start menu directory")?;
-    let temp = target.with_extension(format!("{}.tmp", std::process::id()));
-    fs::copy(source, &temp).context("Could not copy the application into the installation directory")?;
+    // Unique create_new stage, never the predictable
+    // `buadive.{pid}.tmp`: fs::copy truncates through a symlink
+    // planted there (overwriting its target with the exe) and
+    // the rename then installed the link itself. Same root fix
+    // as the update/model staging files.
+    let (temp, mut stage) = create_stage(target)?;
+    let copied = std::fs::File::open(source)
+        .and_then(|mut src| std::io::copy(&mut src, &mut stage))
+        .and_then(|_| stage.sync_data());
+    drop(stage);
+    if let Err(err) = copied {
+        let _ = fs::remove_file(&temp);
+        return Err(err).context("Could not copy the application into the installation directory");
+    }
     if let Err(err) = rename_with_retry(&temp, target) {
         let _ = fs::remove_file(&temp);
         return Err(err).context("Close BUA Dive and try setup again");
@@ -136,6 +166,28 @@ fn install_and_replace_in_isolated_profile() -> Result<()> {
         assert_eq!(fs::read(&target)?, data);
         assert!(link.metadata()?.len() > 0);
     }
+    fs::remove_dir_all(folder)?;
+    Ok(())
+}
+
+#[test]
+fn install_never_writes_through_a_planted_stage_symlink() -> Result<()> {
+    let folder = std::env::temp_dir().join(format!("bua-package-link-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("app"))?;
+    let source = folder.join(ASSET);
+    fs::write(&source, b"new")?;
+    let target = folder.join("app").join("buadive.exe");
+    let victim = folder.join("victim.txt");
+    fs::write(&victim, b"keep me")?;
+    // The old predictable stage name, planted as a link.
+    let planted = target.with_extension(format!("{}.tmp", std::process::id()));
+    std::os::windows::fs::symlink_file(&victim, &planted)?;
+    let link = folder.join("Start Menu").join("BUA Dive.lnk");
+    copy_app(&source, &target, &link)?;
+    assert_eq!(fs::read(&victim)?, b"keep me");
+    assert_eq!(fs::read(&target)?, b"new");
+    assert!(!target.symlink_metadata()?.file_type().is_symlink());
     fs::remove_dir_all(folder)?;
     Ok(())
 }

@@ -1,12 +1,23 @@
-//! Stable public GitHub releases only.
+//! Fork-safe updates: **off unless this build carries its own signed channel.**
 //!
-//! Security model:
-//! - Every auto-update downloads over HTTPS from GitHub Releases and verifies both exact asset
-//!   byte size and GitHub's immutable SHA-256 asset digest (re-verified right before install).
-//! - When an off-GitHub Ed25519 release public key is pinned at build time
-//!   (`BUADIVE_RELEASE_PUBKEY` or `PINNED_RELEASE_PUBKEY_HEX`), auto-updates **strictly require**
-//!   a detached `.sig` asset signed over the canonical `(tag, asset, size, sha256)` manifest and
-//!   fail closed if missing or invalid.
+//! This fork must never apply upstream (`AliSharjeell/BUADive`)
+//! releases: they would overwrite the fork executable on quit,
+//! silently replacing every fork fix with the upstream build.
+//! So there is no default release repo at all. Updates exist
+//! only when the build was compiled with BOTH:
+//! - `BUADIVE_UPDATE_REPO=<owner>/<repo>` naming the fork's own
+//!   release repo (upstream is rejected even if named), and
+//! - a pinned off-GitHub Ed25519 release key
+//!   (`BUADIVE_RELEASE_PUBKEY` or `PINNED_RELEASE_PUBKEY_HEX`),
+//!   and every staged release must carry a valid detached `.sig`
+//!   over the canonical `(tag, asset, size, sha256)` manifest —
+//!   digest-only trust in a GitHub account is not enough.
+//!
+//! Both are compile-time only: a runtime environment variable
+//! can never turn updates on. With no channel, `check()` is
+//! offline, nothing is ever staged, `ready()` stays false, and
+//! `finish()` on exit installs nothing. A staged file a previous
+//! build left behind is inert: pending state is in-memory only.
 
 use crate::package::{self, ASSET};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -23,7 +34,144 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 
-const REPO: &str = "AliSharjeell/BUADive";
+/// The upstream repo this fork diverged from. Named only to
+/// reject it: its releases must never be applied here.
+const UPSTREAM_REPO: &str = "AliSharjeell/BUADive";
+
+/// Status shown whenever this build has no signed channel.
+pub const DISABLED_STATUS: &str =
+    "Updates are off for this build — no signed release channel is configured";
+
+/// A build-time update channel: the fork's own release repo plus
+/// the pinned key its releases must be signed with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateChannel {
+    pub repo: String,
+    pub pubkey: [u8; 32],
+}
+
+/// Resolves the channel from build-time inputs. Both halves are
+/// required; upstream and malformed repos resolve to no channel
+/// (updates off) rather than to a best-effort download URL.
+pub fn resolve_update_channel(
+    repo: Option<&str>,
+    pubkey: Option<[u8; 32]>,
+) -> Option<UpdateChannel> {
+    let repo = repo?.trim();
+    let pubkey = pubkey?;
+    if pubkey == [0u8; 32] {
+        return None; // placeholder key, not a signing identity
+    }
+    let (owner, name) = repo.split_once('/')?;
+    // GitHub's own naming rules: anything else could only ever
+    // 404 while the UI claimed automatic updates were on.
+    let valid_owner = (1..=39).contains(&owner.len())
+        && !owner.starts_with('-')
+        && !owner.ends_with('-')
+        && !owner.contains("--")
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    let valid_name = (1..=100).contains(&name.len())
+        && !matches!(name, "." | "..")
+        && !name.ends_with('.')
+        && !name.to_ascii_lowercase().ends_with(".git")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid_owner || !valid_name || name.contains('/') {
+        return None;
+    }
+    if repo.eq_ignore_ascii_case(UPSTREAM_REPO) {
+        return None;
+    }
+    Some(UpdateChannel {
+        repo: repo.to_string(),
+        pubkey,
+    })
+}
+
+/// This build's channel, from compile-time configuration only.
+/// Resolved once: `ready()`/`enabled()` are read on render
+/// paths, so they must stay a lock-free load, not a re-parse.
+pub fn update_channel() -> Option<UpdateChannel> {
+    static CHANNEL: std::sync::OnceLock<Option<UpdateChannel>> = std::sync::OnceLock::new();
+    CHANNEL
+        .get_or_init(|| {
+            resolve_update_channel(
+                option_env!("BUADIVE_UPDATE_REPO"),
+                pinned_release_pubkey().ok().flatten(),
+            )
+        })
+        .clone()
+}
+
+pub fn enabled() -> bool {
+    update_channel().is_some()
+}
+
+/// Status when a channel exists but this copy cannot replace
+/// itself from where it is running.
+pub const UNINSTALLABLE_STATUS: &str =
+    "This copy can't install updates from its current location — install new builds manually";
+
+/// Whether a staged update could actually be applied here.
+/// Windows portable installs through the setup path on restart;
+/// a Linux/macOS copy outside its installed location silently
+/// discarded the staged file on quit while the UI said "ready",
+/// so it must never stage one.
+fn update_installable(windows_setup_path: bool, installed_ok: bool) -> bool {
+    windows_setup_path || installed_ok
+}
+
+pub fn installable() -> bool {
+    update_installable(cfg!(windows), package::installed_path().is_ok())
+}
+
+/// The settings card's explanatory note. Every claim must
+/// match what this build actually does: a channel that cannot
+/// install from here never runs the six-hour check (the task
+/// is only spawned when installable), and a staged update is
+/// installed by `finish()` on quit as well as on restart —
+/// the note said neither, claiming periodic checks that never
+/// ran and hiding the install-on-quit.
+pub fn card_note(ready: bool, busy: bool, enabled: bool, installable: bool) -> &'static str {
+    if ready && busy {
+        "Finish your task and turn off the microphone to restart."
+    } else if ready {
+        "A signed update is ready to install."
+    } else if enabled && installable {
+        "BUA Dive checks every six hours for signed updates and installs them when you quit or restart."
+    } else if enabled {
+        UNINSTALLABLE_STATUS
+    } else {
+        "This build has no signed update channel, so it never downloads or installs updates. New builds are installed manually."
+    }
+}
+
+/// Whether the card's action button is disabled. "Check now"
+/// must not look live when the check can only answer
+/// "unavailable" (no channel, or nowhere to install to);
+/// "Install and restart" stays live for a staged update.
+pub fn card_action_disabled(
+    checking: bool,
+    ready: bool,
+    busy: bool,
+    enabled: bool,
+    installable: bool,
+) -> bool {
+    checking || (ready && busy) || (!ready && !(enabled && installable))
+}
+
+/// Honest initial status for the settings card.
+pub fn status_label() -> &'static str {
+    if !enabled() {
+        DISABLED_STATUS
+    } else if installable() {
+        "Automatic updates enabled"
+    } else {
+        UNINSTALLABLE_STATUS
+    }
+}
+
 const LIMIT: u64 = 128 * 1024 * 1024;
 const SIG_LIMIT: u64 = 4096;
 #[cfg(windows)]
@@ -115,7 +263,24 @@ pub fn generate_signing_keypair(out: &Path) -> Result<String> {
         "# BUA Dive offline Ed25519 release signing private key (KEEP OFF GITHUB!)\n# pubkey={pub_hex}\n{}\n",
         base64::engine::general_purpose::STANDARD.encode(pkcs8.as_ref())
     );
-    std::fs::write(out, encoded_priv)
+    // create_new, never truncate: re-running keygen at the same
+    // path must not destroy the existing offline private key
+    // (every build pinned to it would lose its update channel).
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(out).with_context(|| {
+        format!(
+            "Refusing to overwrite or create private key at {}",
+            out.display()
+        )
+    })?;
+    use std::io::Write;
+    file.write_all(encoded_priv.as_bytes())
         .with_context(|| format!("Failed to write private key to {}", out.display()))?;
     Ok(pub_hex)
 }
@@ -128,6 +293,16 @@ pub fn sign_release_file(
     installer_path: &Path,
     sig_out: Option<&Path>,
 ) -> Result<(PathBuf, String)> {
+    // The signed payload is line-based and the verifier only
+    // ever accepts a stable semver tag: refuse anything else
+    // here, or a tag carrying newlines could mint a signature
+    // that reads as a different (tag, asset, size, hash) tuple.
+    let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag))
+        .with_context(|| format!("Release tag {tag:?} is not a version"))?;
+    ensure!(
+        version.pre.is_empty() && version.build.is_empty(),
+        "Release tag {tag:?} is not a stable version this build can install"
+    );
     let raw_key = std::fs::read_to_string(key_path)
         .with_context(|| format!("Could not read signing key {}", key_path.display()))?;
     let b64 = raw_key
@@ -148,6 +323,10 @@ pub fn sign_release_file(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(ASSET);
+    ensure!(
+        !asset.contains(['\n', '\r']),
+        "Installer file name cannot be signed unambiguously"
+    );
     let mut file = std::fs::File::open(installer_path)?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut file, &mut hasher)?;
@@ -205,13 +384,13 @@ struct Candidate {
     tag_name: String,
     version: Version,
     url: String,
-    sig_url: Option<String>,
+    sig_url: String,
     size: u64,
     sig_size: u64,
     hash: String,
 }
 
-fn candidate(rel: Release, require_signature: bool) -> Result<Option<Candidate>> {
+fn candidate(rel: Release, channel: &UpdateChannel) -> Result<Option<Candidate>> {
     let version = Version::parse(rel.tag_name.strip_prefix('v').unwrap_or(&rel.tag_name))?;
     if version <= Version::parse(env!("CARGO_PKG_VERSION"))? {
         // Genuinely nothing newer: the only "Up to date" case.
@@ -234,26 +413,22 @@ fn candidate(rel: Release, require_signature: bool) -> Result<Option<Candidate>>
         (1..=LIMIT).contains(&asset.size),
         "Unexpected installer size"
     );
-    let (sig_url, sig_size) = if require_signature {
-        let sig_asset = rel
-            .assets
-            .iter()
-            .find(|a| a.name == SIG_ASSET)
-            .with_context(|| format!("Release is missing detached Ed25519 signature ({SIG_ASSET})"))?;
-        ensure!(
-            (1..=SIG_LIMIT).contains(&sig_asset.size),
-            "Unexpected signature size"
-        );
-        (
-            Some(format!(
-                "https://github.com/{REPO}/releases/download/{}/{SIG_ASSET}",
-                rel.tag_name
-            )),
-            sig_asset.size,
-        )
-    } else {
-        (None, 0)
-    };
+    // A channel only exists with a pinned key, so the detached
+    // signature is always required — never digest-only.
+    let sig_asset = rel
+        .assets
+        .iter()
+        .find(|a| a.name == SIG_ASSET)
+        .with_context(|| format!("Release is missing detached Ed25519 signature ({SIG_ASSET})"))?;
+    ensure!(
+        (1..=SIG_LIMIT).contains(&sig_asset.size),
+        "Unexpected signature size"
+    );
+    let sig_url = format!(
+        "https://github.com/{}/releases/download/{}/{SIG_ASSET}",
+        channel.repo, rel.tag_name
+    );
+    let sig_size = sig_asset.size;
     let hash = asset
         .digest
         .as_deref()
@@ -267,8 +442,8 @@ fn candidate(rel: Release, require_signature: bool) -> Result<Option<Candidate>>
         tag_name: rel.tag_name.clone(),
         version,
         url: format!(
-            "https://github.com/{REPO}/releases/download/{}/{ASSET}",
-            rel.tag_name
+            "https://github.com/{}/releases/download/{}/{ASSET}",
+            channel.repo, rel.tag_name
         ),
         sig_url,
         size: asset.size,
@@ -288,6 +463,13 @@ static RESTART: AtomicBool = AtomicBool::new(false);
 /// Best-effort startup cleanup of leftover update downloads and previous-version backups.
 pub fn cleanup_stale() {
     if let Ok(dir) = package::updates_dir() {
+        // Same stale-age rule for every build, channel or not:
+        // a fresh download may be another copy's staged update
+        // sharing this dir, and a leftover file alone is never
+        // applied by anyone — pending state is in-memory and
+        // only a verified in-process check stages it. Deleting
+        // fresh files protected against nothing and broke the
+        // other copy's "ready" update.
         cleanup_stale_in(&dir, None);
     }
     #[cfg(windows)]
@@ -338,26 +520,91 @@ fn cleanup_stale_at(
 
 #[cfg(windows)]
 fn cleanup_previous_exes(install_dir: &Path) {
+    cleanup_previous_exes_at(install_dir, std::time::SystemTime::now());
+}
+
+/// Same stale-age rule as update downloads: a fresh
+/// `buadive.previous.*.exe` may be another profile copy's live
+/// rollback (the install dir is per-install, instances are
+/// per-profile, so a second profile starting mid-update used
+/// to delete the first copy's backup before its successor
+/// launch could fail and roll back). Only a backup older than
+/// any live update finish is leftover.
+#[cfg(any(windows, test))]
+fn cleanup_previous_exes_at(install_dir: &Path, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(install_dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
         let lower = name.to_ascii_lowercase();
-        let stale_backup = lower == "buadive.previous.exe"
+        let backup = lower == "buadive.previous.exe"
             || (lower.starts_with("buadive.previous.") && lower.ends_with(".exe"))
             || (lower.starts_with("buadive.failed.") && lower.ends_with(".exe"));
-        if stale_backup {
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_DOWNLOAD_AGE);
+        if backup && stale {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
+/// Creates the staging file for a download: a unique name,
+/// opened `create_new` so a pre-planted file or symlink at a
+/// predictable `{pid}.download` path is never truncated or
+/// written through.
+fn create_staged_download(dir: &Path) -> Result<(PathBuf, std::fs::File)> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let file = dir.join(format!("{}-{nanos}-{seq}.download", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+            Ok(handle) => return Ok((file, handle)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    anyhow::bail!("Could not create a unique update staging file")
+}
+
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], limit: u64) -> Result<()> {
+    ensure!(
+        buf.len() as u64 + chunk.len() as u64 <= limit,
+        "Update response body too large"
+    );
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+/// Streams a response body with a hard cap, instead of
+/// buffering it whole and size-checking afterwards.
+async fn read_capped(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        push_capped(&mut buf, &chunk, limit)?;
+    }
+    Ok(buf)
+}
+
 pub async fn check() -> Result<String> {
+    // No signed channel: offline by construction. A manual
+    // "Check now" gets the honest status, never a network call
+    // to upstream and never a staged download.
+    let Some(channel) = update_channel() else {
+        return Ok(DISABLED_STATUS.into());
+    };
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.lock().await;
     if let Some(p) = PENDING.lock().as_ref() {
         if p.file.is_file() || RESTART.load(Ordering::Acquire) {
-            return Ok(format!("Version {} ready", p.version));
+            return Ok(format!("Version {} ready (verified signature)", p.version));
         }
         // Staged file vanished (cleanup, antivirus, another
         // profile): claiming "ready" would fail only at restart.
@@ -367,7 +614,11 @@ pub async fn check() -> Result<String> {
     if PENDING.lock().as_ref().is_some_and(|p| !p.file.is_file()) {
         *PENDING.lock() = None;
     }
-    let pubkey = pinned_release_pubkey()?;
+    if !installable() {
+        // Never stage an update this copy cannot apply: the
+        // staged file would be silently discarded on quit.
+        return Ok(UNINSTALLABLE_STATUS.into());
+    }
     let client = reqwest::Client::builder()
         .https_only(true)
         .user_agent(concat!("BUA-Dive/", env!("CARGO_PKG_VERSION")))
@@ -375,7 +626,7 @@ pub async fn check() -> Result<String> {
         .build()?;
     let response = client
         .get(format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
+            "https://api.github.com/repos/{}/releases/latest", channel.repo
         ))
         .timeout(Duration::from_secs(15))
         .send()
@@ -383,38 +634,38 @@ pub async fn check() -> Result<String> {
     if response.status() == 404 {
         return Ok("No public release yet".into());
     }
-    let Some(next) = candidate(response.error_for_status()?.json().await?, pubkey.is_some())? else {
+    let release: Release =
+        serde_json::from_slice(&read_capped(response.error_for_status()?, 1024 * 1024).await?)
+            .context("Invalid release response")?;
+    let Some(next) = candidate(release, &channel)? else {
         return Ok("Up to date".into());
     };
-    // 1. When an off-GitHub signing key is pinned, verify the detached Ed25519 signature BEFORE downloading!
-    let verified_sig = if let (Some(pubkey), Some(sig_url)) = (pubkey.as_ref(), next.sig_url.as_deref()) {
-        let sig_bytes_raw = client
-            .get(sig_url)
+    // 1. Verify the detached Ed25519 signature BEFORE downloading!
+    let verified_sig = {
+        let sig_response = client
+            .get(&next.sig_url)
             .timeout(Duration::from_secs(15))
             .send()
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+            .error_for_status()?;
+        let sig_bytes_raw = read_capped(sig_response, SIG_LIMIT).await?;
         ensure!(
-            sig_bytes_raw.len() as u64 == next.sig_size && sig_bytes_raw.len() as u64 <= SIG_LIMIT,
+            sig_bytes_raw.len() as u64 == next.sig_size,
             "Unexpected signature file size"
         );
         let sig_text = std::str::from_utf8(&sig_bytes_raw).context("Signature file is not UTF-8")?;
         let signature = parse_signature_bytes(sig_text)?;
-        verify_release_signature(pubkey, &next.tag_name, ASSET, next.size, &next.hash, &signature)?;
-        Some(signature)
-    } else {
-        None
+        verify_release_signature(&channel.pubkey, &next.tag_name, ASSET, next.size, &next.hash, &signature)?;
+        signature
     };
 
     // 2. Download installer and verify exact byte size + SHA-256 (cleaning up partial file on error).
     let dir = package::updates_dir()?;
     tokio::fs::create_dir_all(&dir).await?;
-    let file = dir.join(format!("{}.download", std::process::id()));
+    let (file, staged) = create_staged_download(&dir)?;
     let download = async {
         let mut response = client.get(&next.url).send().await?.error_for_status()?;
-        let mut out = tokio::fs::File::create(&file).await?;
+        let mut out = tokio::fs::File::from_std(staged);
         let mut sha = Sha256::new();
         let mut size = 0;
         while let Some(chunk) = response.chunk().await? {
@@ -430,9 +681,7 @@ pub async fn check() -> Result<String> {
             size == next.size && computed_hash == next.hash,
             "Update hash verification failed"
         );
-        if let (Some(pubkey), Some(signature)) = (pubkey.as_ref(), verified_sig.as_ref()) {
-            verify_release_signature(pubkey, &next.tag_name, ASSET, size, &computed_hash, signature)?;
-        }
+        verify_release_signature(&channel.pubkey, &next.tag_name, ASSET, size, &computed_hash, &verified_sig)?;
         Ok::<(), anyhow::Error>(())
     }
     .await;
@@ -441,11 +690,7 @@ pub async fn check() -> Result<String> {
         return Err(err);
     }
 
-    let label = if verified_sig.is_some() {
-        format!("Version {} ready (verified signature)", next.version)
-    } else {
-        format!("Version {} ready", next.version)
-    };
+    let label = format!("Version {} ready (verified signature)", next.version);
     *PENDING.lock() = Some(Pending {
         file,
         hash: next.hash,
@@ -455,13 +700,13 @@ pub async fn check() -> Result<String> {
 }
 
 pub fn ready() -> bool {
-    PENDING.lock().is_some()
+    enabled() && PENDING.lock().is_some()
 }
 pub fn restart() {
     // Only with a staged update: setting the flag bare made the
     // exit path hold the instance slot for a successor that
     // finish() would never launch.
-    if PENDING.lock().is_some() {
+    if ready() {
         RESTART.store(true, Ordering::Release);
     }
 }
@@ -477,6 +722,13 @@ pub fn finish() -> Result<()> {
     let Some(next) = PENDING.lock().take() else {
         return Ok(());
     };
+    if !enabled() {
+        // Defence in depth: a pending entry can only exist if a
+        // channel staged it, but exit must never apply anything
+        // in a build without one.
+        let _ = std::fs::remove_file(next.file);
+        return Ok(());
+    }
     install(next, RESTART.load(Ordering::Acquire))
 }
 
@@ -639,6 +891,7 @@ mod tests {
 
     #[test]
     fn stable_upgrades_require_matching_asset_digest_and_signature_asset() -> Result<()> {
+        let channel = resolve_update_channel(Some("onlyprthh/BUADive"), Some([7u8; 32])).unwrap();
         let release = |tag: &str| Release {
             tag_name: tag.into(),
             draft: false,
@@ -656,34 +909,32 @@ mod tests {
                 },
             ],
         };
-        assert!(candidate(release("v0.0.1"), true)?.is_none());
+        assert!(candidate(release("v0.0.1"), &channel)?.is_none());
         // Newer but not installable stable: an error the UI shows,
         // never a false "Up to date".
-        assert!(candidate(release("v99.0.0-beta.1"), true).is_err());
-        assert!(candidate(release("v99.0.0+build"), true).is_err());
+        assert!(candidate(release("v99.0.0-beta.1"), &channel).is_err());
+        assert!(candidate(release("v99.0.0+build"), &channel).is_err());
         let mut newer_draft = release("v99.0.0");
         newer_draft.draft = true;
-        assert!(candidate(newer_draft, true).is_err());
-        assert!(candidate(release(env!("CARGO_PKG_VERSION")), true)?.is_none());
-        let ok = candidate(release("v99.0.0"), true)?.unwrap();
+        assert!(candidate(newer_draft, &channel).is_err());
+        assert!(candidate(release(env!("CARGO_PKG_VERSION")), &channel)?.is_none());
+        let ok = candidate(release("v99.0.0"), &channel)?.unwrap();
         assert!(ok.url.ends_with(&format!("/v99.0.0/{ASSET}")));
-        assert!(ok.sig_url.as_deref().unwrap().ends_with(&format!("/v99.0.0/{SIG_ASSET}")));
+        assert!(ok.sig_url.ends_with(&format!("/v99.0.0/{SIG_ASSET}")));
+        assert!(ok.url.contains("onlyprthh/BUADive"), "downloads come from the fork channel");
 
         let mut no_digest = release("v99.0.0");
         no_digest.assets[0].digest = None;
-        assert!(candidate(no_digest, false).is_err());
+        assert!(candidate(no_digest, &channel).is_err());
 
-        // Missing detached Ed25519 signature asset MUST be rejected when a signing key is pinned,
-        // while digest-verified releases succeed when no key is pinned yet.
+        // Missing detached Ed25519 signature asset MUST be
+        // rejected: a channel exists only with a pinned key, so
+        // digest-only trust in the GitHub account never stages.
         let mut no_sig = release("v99.0.0");
         no_sig.assets.pop();
-        assert!(candidate(no_sig, true).is_err());
-        let mut no_sig_digest_only = release("v99.0.0");
-        no_sig_digest_only.assets.pop();
-        let digest_ok = candidate(no_sig_digest_only, false)?.unwrap();
-        assert!(digest_ok.sig_url.is_none());
+        assert!(candidate(no_sig, &channel).is_err());
 
-        assert!(candidate(release("../other"), false).is_err());
+        assert!(candidate(release("../other"), &channel).is_err());
         Ok(())
     }
 
@@ -697,6 +948,18 @@ mod tests {
         std::fs::write(&installer, b"legitimate-installer-bytes")?;
 
         let pub_hex = generate_signing_keypair(&key_path)?;
+        // Re-running keygen at the same path must never destroy
+        // the existing offline private key.
+        let key_before = std::fs::read(&key_path)?;
+        assert!(generate_signing_keypair(&key_path).is_err(),
+            "keygen refuses to overwrite an existing private key");
+        assert_eq!(std::fs::read(&key_path)?, key_before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&key_path)?.permissions().mode() & 0o777, 0o600,
+                "private key file is owner-only");
+        }
         let other_pub_hex = generate_signing_keypair(&other_key_path)?;
         let pubkey: [u8; 32] = decode_hex(&pub_hex)?.try_into().unwrap();
         let other_pubkey: [u8; 32] = decode_hex(&other_pub_hex)?.try_into().unwrap();
@@ -738,8 +1001,15 @@ mod tests {
         std::fs::write(&staged, b"next")?;
         replace_image(&current, &staged, &hash, false)?;
         assert_eq!(std::fs::read(&current)?, b"next");
+        // The fresh rollback backup survives startup cleanup;
+        // only once it is stale does cleanup take it.
         cleanup_previous_exes(&root);
         assert!(current.exists());
+        assert_eq!(std::fs::read_dir(&root)?.count(), 2);
+        cleanup_previous_exes_at(
+            &root,
+            std::time::SystemTime::now() + STALE_DOWNLOAD_AGE + Duration::from_secs(1),
+        );
         assert_eq!(std::fs::read_dir(&root)?.count(), 1);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -752,6 +1022,177 @@ mod tests {
         let b = Path::new(r"\\?\c:\users\alice\appdata\local\programs\bua dive\BUADIVE.EXE");
         assert!(same_exe_path(a, b));
         assert!(!same_exe_path(a, Path::new(r"C:\Temp\buadive.exe")));
+    }
+
+    #[test]
+    fn fork_build_without_signed_channel_never_stages_upstream() {
+        // Default fork build: no compile-time repo + pinned key,
+        // so no channel exists and nothing can be staged/applied.
+        assert!(resolve_update_channel(None, None).is_none());
+        assert!(resolve_update_channel(Some("onlyprthh/BUADive"), None).is_none(),
+            "a repo without a pinned signing key must not enable updates");
+        assert!(resolve_update_channel(None, Some([7u8; 32])).is_none(),
+            "a key without a repo must not enable updates");
+        // Upstream is rejected even if a build tries to point at
+        // it with a key: applying it would overwrite the fork.
+        assert!(resolve_update_channel(Some("AliSharjeell/BUADive"), Some([7u8; 32])).is_none());
+        assert!(resolve_update_channel(Some("alisharjeell/buadive"), Some([7u8; 32])).is_none());
+        // Malformed repos never become download URLs.
+        for bad in ["", "noslash", "a/b/c", "../x", "a/../b", "a b/c", "a/b?x=1", "/b", "a/",
+            // Not valid GitHub owners/repos: such a channel could
+            // only ever 404 while the UI claimed updates were on.
+            "onlyprthh-/BUADive", "only--prthh/BUADive", "only_prthh/BUADive",
+            "onlyprthh/BUADive.git", "onlyprthh/..", "onlyprthh/."] {
+            assert!(resolve_update_channel(Some(bad), Some([7u8; 32])).is_none(), "{bad:?}");
+        }
+        let long_owner = format!("{}/BUADive", "a".repeat(40));
+        assert!(resolve_update_channel(Some(&long_owner), Some([7u8; 32])).is_none(),
+            "GitHub owners are at most 39 chars");
+        assert!(resolve_update_channel(Some("onlyprthh/BUADive"), Some([0u8; 32])).is_none(),
+            "an all-zero placeholder key must not enable a channel");
+        let ok = resolve_update_channel(Some("onlyprthh/BUADive"), Some([7u8; 32])).unwrap();
+        assert_eq!(ok.repo, "onlyprthh/BUADive");
+    }
+
+    #[test]
+    fn update_card_claims_only_what_this_build_does() {
+        // Channel present but nowhere to install to: no
+        // six-hour check ever runs, so the card must not claim
+        // one, and Check now must not look live.
+        assert_eq!(card_note(false, false, true, false), UNINSTALLABLE_STATUS);
+        assert!(card_action_disabled(false, false, false, true, false));
+        // No channel: never downloads, button dead.
+        assert!(card_note(false, false, false, true).contains("never downloads"));
+        assert!(card_action_disabled(false, false, false, false, true));
+        // Live channel: periodic checks and install-on-quit
+        // are both real, and both are stated.
+        let note = card_note(false, false, true, true);
+        assert!(note.contains("every six hours") && note.contains("when you quit"), "{note}");
+        assert!(!card_action_disabled(false, false, false, true, true));
+        // A staged update stays installable even if the copy
+        // later looks uninstallable; busy still blocks restart.
+        assert!(!card_action_disabled(false, true, false, true, false));
+        assert!(card_action_disabled(false, true, true, true, true));
+        assert!(card_note(true, true, true, true).contains("Finish your task"));
+    }
+
+    #[test]
+    fn disabled_updates_check_is_offline_and_never_ready() {
+        if enabled() { return; } // a signed-channel build checks for real
+        // Runtime environment can never turn updates on: the
+        // channel is compile-time only.
+        unsafe {
+            std::env::set_var("BUADIVE_UPDATE_REPO", "onlyprthh/BUADive");
+            std::env::set_var("BUADIVE_RELEASE_PUBKEY", "07".repeat(32));
+        }
+        assert!(!enabled(), "runtime env must not enable updates");
+        unsafe {
+            std::env::remove_var("BUADIVE_UPDATE_REPO");
+            std::env::remove_var("BUADIVE_RELEASE_PUBKEY");
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let status = rt.block_on(check()).unwrap();
+        assert_eq!(status, DISABLED_STATUS);
+        assert!(!ready());
+        restart();
+        assert!(!restart_requested());
+        finish().unwrap();
+    }
+
+    #[test]
+    fn staged_download_file_is_unique_and_never_truncates_a_planted_path() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("bua-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        // The old predictable {pid}.download path, pre-planted as
+        // a symlink to a victim file: staging must not write
+        // through it.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"keep me")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, dir.join(format!("{}.download", std::process::id())))?;
+        let (first, _f1) = create_staged_download(&dir)?;
+        let (second, _f2) = create_staged_download(&dir)?;
+        assert_ne!(first, second, "each staging gets its own file");
+        assert_eq!(first.extension().and_then(|e| e.to_str()), Some("download"));
+        assert_eq!(std::fs::read(&victim)?, b"keep me");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn uninstallable_copy_never_stages_a_ready_update() {
+        // Windows portable can still install via the setup path
+        // on restart; a Linux/macOS copy outside its installed
+        // location silently discarded the staged file on quit
+        // while the UI said "ready".
+        assert!(update_installable(true, false));
+        assert!(update_installable(false, true));
+        assert!(!update_installable(false, false));
+    }
+
+    #[test]
+    fn update_response_bodies_are_capped_before_buffering() {
+        // The signature and release JSON were buffered whole
+        // (.bytes()/.json()) and only size-checked afterwards:
+        // a hostile or broken endpoint could stream unbounded
+        // data into memory inside the timeout window.
+        let mut buf = Vec::new();
+        push_capped(&mut buf, b"abc", 4).unwrap();
+        assert!(push_capped(&mut buf, b"de", 4).is_err());
+        assert_eq!(buf, b"abc", "oversized chunk is not buffered");
+        push_capped(&mut buf, b"d", 4).unwrap();
+        assert_eq!(buf, b"abcd");
+    }
+
+
+    #[test]
+    fn cleanup_keeps_a_fresh_rollback_backup() -> Result<()> {
+        // A second profile starting while the first is mid-update
+        // deleted its buadive.previous.*.exe at startup, so a
+        // failed successor launch had nothing to roll back to.
+        // Fresh backups are a live rollback; only stale ones go.
+        let dir = std::env::temp_dir().join(format!("bua-prev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let backup = dir.join("buadive.previous.123.exe");
+        let failed = dir.join("buadive.failed.123.exe");
+        let keep = dir.join("buadive.exe");
+        for f in [&backup, &failed, &keep] { std::fs::write(f, b"x")?; }
+        cleanup_previous_exes_at(&dir, std::time::SystemTime::now());
+        assert!(backup.exists(), "fresh rollback backup kept");
+        assert!(failed.exists(), "fresh failed image kept");
+        let later = std::time::SystemTime::now() + STALE_DOWNLOAD_AGE + Duration::from_secs(1);
+        cleanup_previous_exes_at(&dir, later);
+        assert!(!backup.exists(), "stale backup removed");
+        assert!(!failed.exists(), "stale failed image removed");
+        assert!(keep.exists());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn signing_rejects_tags_that_could_forge_the_canonical_payload() -> Result<()> {
+        // The payload is line-based; a tag carrying newlines
+        // could make one signature read as a different
+        // (tag, asset, size, hash) tuple. The verifier only ever
+        // sees semver tags, so signing must refuse anything else
+        // instead of minting an ambiguous signature.
+        let dir = std::env::temp_dir().join(format!("bua-signtag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let key_path = dir.join("release.key");
+        generate_signing_keypair(&key_path)?;
+        let installer = dir.join(ASSET);
+        std::fs::write(&installer, b"installer")?;
+        for bad in ["v1.0.0\nasset=evil", "not-a-version", "v1.0.0-beta.1", "v1.0", ""] {
+            assert!(sign_release_file(&key_path, bad, &installer, None).is_err(), "{bad:?}");
+            assert!(!dir.join(format!("{ASSET}.sig")).exists(),
+                "no signature minted for {bad:?}");
+        }
+        assert!(sign_release_file(&key_path, "v1.0.0", &installer, None).is_ok());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -776,6 +1217,13 @@ mod tests {
         cleanup_stale_at(&dir, Some(&active), later);
         assert!(!old.exists(), "stale download removed");
         assert!(active.exists());
+        assert!(keep.exists());
+        // Even a build with no channel must not delete a fresh
+        // download: it may be another (signed-channel) copy's
+        // staged update sharing this dir, and a leftover file
+        // alone is never applied by anyone — pending state is
+        // in-memory and only a verified in-process check stages.
+        assert!(active.exists(), "fresh download survives cleanup in every build");
         assert!(keep.exists());
         std::fs::remove_dir_all(dir)?;
         Ok(())

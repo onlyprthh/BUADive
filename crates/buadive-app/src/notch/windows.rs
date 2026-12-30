@@ -281,7 +281,7 @@ fn add_tray_icon(hwnd: HWND) {
         for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
             *dst = src;
         }
-        TRAY_READY.store(Shell_NotifyIconW(NIM_ADD, &nid).as_bool(), Ordering::Release);
+        set_tray_ready(Shell_NotifyIconW(NIM_ADD, &nid).as_bool());
     }
 }
 
@@ -332,7 +332,7 @@ fn pick_tray_command(hwnd: HWND) -> Option<TrayCommand> {
 }
 
 fn remove_tray_icon(hwnd: HWND) {
-    TRAY_READY.store(false, Ordering::Release);
+    set_tray_ready(false);
     unsafe {
         let nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
@@ -407,10 +407,11 @@ unsafe extern "system" fn notch_wnd_proc(
                                 Arc::clone(&st.shared.open_companion),
                                 Arc::clone(&st.shared.quit),
                                 st.shared.hub.clone(),
+                                Arc::clone(&st.shared.mark_quitting),
                             )
                         });
-                        if let Some((open, quit, hub)) = targets {
-                            command.signal(&open, &quit, &hub);
+                        if let Some((open, quit, hub, mark_quitting)) = targets {
+                            command.signal(&open, &quit, &hub, &*mark_quitting);
                         }
                     }
                 }
@@ -575,7 +576,11 @@ unsafe extern "system" fn notch_wnd_proc(
             };
             let interactive = unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
                 && notch_is_interactive(pt.x, pt.y);
-            LRESULT(if interactive { HTCLIENT } else { HTTRANSPARENT } as isize)
+            LRESULT(if interactive {
+                HTCLIENT as isize
+            } else {
+                HTTRANSPARENT as isize
+            })
         }
         WM_SETCURSOR => {
             let hand = is_cursor_over_interactive(hwnd);
