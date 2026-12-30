@@ -58,11 +58,131 @@ const MAX_EXPAND_LINES: usize = 7;
 const OUTPUT_HOLD_SECS: u64 = 14;
 
 static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// Whether the tray icon is up. Without it, a window hidden to the tray could not be reopened.
-static TRAY_READY: AtomicBool = AtomicBool::new(false);
+/// Whether the tray icon is up. Without it, a window hidden to
+/// the tray could not be reopened. The notch thread adds the
+/// icon asynchronously, so one-shot sampling at companion-ready
+/// raced it: a background launch stayed visible whenever the
+/// icon landed second. Waiters registered with `on_tray_ready`
+/// fire on the actual transition instead — no polling, no
+/// sleep-and-recheck.
+/// Tray icon state as a decision input: `Pending` (first add
+/// still outstanding) is neither ready nor failed — sampling
+/// it as "no tray" made a close click in that window quit the
+/// app despite Close-to-tray, and made settings claim a tray
+/// that might never appear.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrayState {
+    Pending,
+    Ready,
+    Failed,
+}
 
-pub fn tray_ready() -> bool {
-    TRAY_READY.load(Ordering::Acquire)
+struct TrayGate {
+    ready: bool,
+    /// A tray add has been attempted (and failed, or the icon
+    /// was removed). Waiters only queue while the first attempt
+    /// is still outstanding: after a failure the window stayed
+    /// visible and may be in use, so a re-add minutes later
+    /// (Explorer restart after a login-time failure) must not
+    /// fire a stale hide.
+    attempted: bool,
+    /// Settled waiters receive the outcome: ready-only waiters
+    /// ignore a failure, while a deferred close must learn of
+    /// it to finish quitting instead of hanging visible.
+    waiters: Vec<Box<dyn FnOnce(bool) + Send>>,
+}
+
+impl TrayGate {
+    fn state(&self) -> TrayState {
+        if self.ready {
+            TrayState::Ready
+        } else if self.attempted {
+            TrayState::Failed
+        } else {
+            TrayState::Pending
+        }
+    }
+
+    fn set(&mut self, ready: bool) -> Vec<Box<dyn FnOnce(bool) + Send>> {
+        self.ready = ready;
+        self.attempted = true;
+        std::mem::take(&mut self.waiters)
+    }
+
+    /// Returns the callback back when it should run now.
+    fn on_ready(
+        &mut self,
+        callback: Box<dyn FnOnce() + Send>,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.ready {
+            Some(callback)
+        } else if self.attempted {
+            None // failed add: dropped, never queued stale
+        } else {
+            self.waiters.push(Box::new(move |ready| {
+                if ready {
+                    callback();
+                }
+            }));
+            None
+        }
+    }
+
+    /// Like `on_ready`, but the callback always runs exactly
+    /// once with the settled outcome — immediately when the
+    /// first attempt already settled either way.
+    fn on_settled(
+        &mut self,
+        callback: Box<dyn FnOnce(bool) + Send>,
+    ) -> Option<(Box<dyn FnOnce(bool) + Send>, bool)> {
+        match self.state() {
+            TrayState::Ready => Some((callback, true)),
+            TrayState::Failed => Some((callback, false)),
+            TrayState::Pending => {
+                self.waiters.push(callback);
+                None
+            }
+        }
+    }
+}
+
+static TRAY_GATE: parking_lot::Mutex<TrayGate> = parking_lot::Mutex::new(TrayGate {
+    ready: false,
+    attempted: false,
+    waiters: Vec::new(),
+});
+
+pub fn tray_state() -> TrayState {
+    TRAY_GATE.lock().state()
+}
+
+/// Runs `callback` once the tray icon is up (immediately if it
+/// already is, never if adding it failed — a failed add drops
+/// waiters so a later re-add cannot fire them stale). Callbacks
+/// run outside the gate lock.
+pub fn on_tray_ready(callback: impl FnOnce() + Send + 'static) {
+    let run_now = TRAY_GATE.lock().on_ready(Box::new(callback));
+    if let Some(callback) = run_now {
+        callback();
+    }
+}
+
+/// Runs `callback` exactly once with whether the tray icon is
+/// up, waiting for the first add attempt to settle if it is
+/// still outstanding. A later re-add or removal never re-fires
+/// it. Callbacks run outside the gate lock.
+pub fn on_tray_settled(callback: impl FnOnce(bool) + Send + 'static) {
+    let run_now = TRAY_GATE.lock().on_settled(Box::new(callback));
+    if let Some((callback, ready)) = run_now {
+        callback(ready);
+    }
+}
+
+pub(super) fn set_tray_ready(ready: bool) {
+    let waiters = TRAY_GATE.lock().set(ready);
+    for waiter in waiters {
+        waiter(ready);
+    }
 }
 
 pub struct NotchShared {
@@ -72,6 +192,10 @@ pub struct NotchShared {
     pub config: Arc<RwLock<AppConfig>>,
     pub open_companion: Arc<AtomicBool>,
     pub quit: Arc<AtomicBool>,
+    /// Marks this copy as quitting at the tray Quit signal
+    /// site, so a launch racing shutdown waits out the quit
+    /// instead of signalling a dying copy and exiting.
+    pub mark_quitting: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -107,7 +231,13 @@ impl TrayCommand {
     /// and the exit path. Quit cancels the run and releases held
     /// synthetic inputs here, at the signal site — the instant the
     /// user chooses it, not on a polling thread's next wakeup.
-    fn signal(self, open_companion: &AtomicBool, quit: &AtomicBool, hub: &SteeringHub) {
+    fn signal(
+        self,
+        open_companion: &AtomicBool,
+        quit: &AtomicBool,
+        hub: &SteeringHub,
+        mark_quitting: &dyn Fn(),
+    ) {
         match self {
             TrayCommand::Open => open_companion.store(true, Ordering::SeqCst),
             TrayCommand::Quit => {
@@ -116,6 +246,10 @@ impl TrayCommand {
                 // after the release meant to stop it.
                 hub.request_cancel_once();
                 let _ = buadive_cursor::emergency_release_all_inputs();
+                // Mark before signalling quit: a launch that
+                // arrives from here on is racing a quit that
+                // was already decided.
+                mark_quitting();
                 quit.store(true, Ordering::SeqCst);
             }
             TrayCommand::ResetPos => {}
@@ -3501,7 +3635,7 @@ fn tray_menu_opens_or_quits_and_ignores_dismissal() {
         let (open, quit) = (AtomicBool::new(false), AtomicBool::new(false));
         let hub = SteeringHub::new();
         if let Some(command) = TrayCommand::from_id(id) {
-            command.signal(&open, &quit, &hub);
+            command.signal(&open, &quit, &hub, &|| {});
         }
         (open.into_inner(), quit.into_inner(), hub.is_cancelled())
     };
@@ -3763,6 +3897,65 @@ fn panel_tracks_equal_sized_displays_and_preserves_top_inset() {
     assert_eq!(panel_origin((-1920, 0, 0, 1080), 166, 0), (-1043, 0));
     assert_eq!(panel_origin((0, -1080, 1920, 0), 332, 20), (794, -1060));
     assert_eq!(panel_origin((1920, 120, 4480, 1560), 738, 15), (2831, 135));
+}
+
+#[test]
+fn tray_gate_fires_waiters_on_transition_only() {
+    use std::sync::atomic::AtomicUsize;
+    let fired = Arc::new(AtomicUsize::new(0));
+    let mut gate = TrayGate { ready: false, attempted: false, waiters: Vec::new() };
+    let counter = Arc::clone(&fired);
+    assert!(gate.on_ready(Box::new(move || { counter.fetch_add(1, Ordering::SeqCst); })).is_none(),
+        "not ready yet: waiter queues");
+    // A failed add settles the waiter with `false`: ready-only
+    // waiters ignore it, so the hide still never fires.
+    let settled = gate.set(false);
+    assert_eq!(settled.len(), 1);
+    for waiter in settled { waiter(false); }
+    assert_eq!(fired.load(Ordering::SeqCst), 0, "a failed add never fires the hide");
+    // A failed add drops the waiter for good: the window stayed
+    // visible and the user may be using it, so a tray re-add
+    // minutes later (Explorer restart after a login-time add
+    // failure) must not yank it away.
+    let counter = Arc::clone(&fired);
+    assert!(gate.on_ready(Box::new(move || { counter.fetch_add(1, Ordering::SeqCst); })).is_none(),
+        "registering after a failed add does not queue either");
+    assert!(gate.set(true).is_empty(),
+        "dropped waiters never fire on a later re-add");
+    assert_eq!(fired.load(Ordering::SeqCst), 0);
+    // Already ready: run now, and a later re-add (Explorer
+    // restart) must not re-fire consumed waiters.
+    let counter = Arc::clone(&fired);
+    let now = gate.on_ready(Box::new(move || { counter.fetch_add(1, Ordering::SeqCst); }));
+    now.unwrap()();
+    assert!(gate.set(false).is_empty());
+    assert!(gate.set(true).is_empty(), "consumed waiters never re-fire");
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn tray_gate_settled_waiters_learn_the_outcome_exactly_once() {
+    // A close deferred while the first tray add is outstanding
+    // must hide on success and finish quitting on failure —
+    // never hang, never fire twice on a later re-add.
+    let outcomes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let mut gate = TrayGate { ready: false, attempted: false, waiters: Vec::new() };
+    assert_eq!(gate.state(), TrayState::Pending);
+    let sink = Arc::clone(&outcomes);
+    assert!(gate.on_settled(Box::new(move |ready| sink.lock().push(ready))).is_none(),
+        "pending: settled waiter queues");
+    for waiter in gate.set(false) { waiter(false); }
+    assert_eq!(gate.state(), TrayState::Failed);
+    assert_eq!(*outcomes.lock(), [false]);
+    assert!(gate.set(true).is_empty(), "re-add never re-fires a settled waiter");
+    // Registering after the failure settles immediately with
+    // the known outcome instead of queueing for a re-add.
+    let sink = Arc::clone(&outcomes);
+    let (now, ready) = gate.on_settled(Box::new(move |ready| sink.lock().push(ready)))
+        .expect("already settled: run now");
+    assert!(ready, "the re-add landed, so the known outcome is ready");
+    now(ready);
+    assert_eq!(*outcomes.lock(), [false, true]);
 }
 
 #[cfg(test)]

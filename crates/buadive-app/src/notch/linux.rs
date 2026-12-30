@@ -50,10 +50,11 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     if let Err(e) = control::listen() {
         tracing::warn!("Compositor controls unavailable: {e}");
     }
-    let (open_companion, quit, hub) = (
+    let (open_companion, quit, hub, mark_quitting) = (
         Arc::clone(&shared.open_companion),
         Arc::clone(&shared.quit),
         shared.hub.clone(),
+        Arc::clone(&shared.mark_quitting),
     );
     let logo = include_bytes!(concat!(env!("OUT_DIR"), "/logo.rgba")).to_vec();
     let spec = TraySpec::new("buadive", "BUA Dive", TrayIcon::rgba(256, 256, logo))
@@ -66,7 +67,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
         TrayEvent::Activate { .. } => send(Input::Toggle),
         TrayEvent::Menu(id) => {
             if let Some(command) = id.parse().ok().and_then(TrayCommand::from_id) {
-                command.signal(&open_companion, &quit, &hub);
+                command.signal(&open_companion, &quit, &hub, &*mark_quitting);
             }
         }
         _ => {}
@@ -74,7 +75,7 @@ pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     if let Err(e) = &tray {
         tracing::warn!("Tray icon unavailable: {e}");
     }
-    TRAY_READY.store(tray.is_ok(), Ordering::Release);
+    set_tray_ready(tray.is_ok());
 
     let panel = Panel::spawn("BUADive Dynamic Notch", true, |line| {
         let mut words = line.split_whitespace();
@@ -253,6 +254,6 @@ pub fn rebind(previous: &str, requested: &str) -> Result<()> {
 
 /// Rune drops its registrations when its loop ends. This removes the menu bar icon.
 pub fn release_shortcut() {
-    TRAY_READY.store(false, Ordering::Release);
+    set_tray_ready(false);
     HOTKEY.lock().take();
 }

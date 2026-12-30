@@ -152,7 +152,7 @@ fn pointer_screen(mtm: MainThreadMarker) -> Option<Retained<NSScreen>> {
     Some(screen)
 }
 
-fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>, hub: SteeringHub) {
+fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<AtomicBool>, hub: SteeringHub, mark_quitting: Arc<dyn Fn() + Send + Sync>) {
     if let Some(screen) = pointer_screen(mtm) {
         BACKING_SCALE.store((screen.backingScaleFactor() as f32).to_bits(), Ordering::Relaxed);
     }
@@ -186,7 +186,7 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
         TrayEvent::Activate { .. } => send(Input::Toggle),
         TrayEvent::Menu(id) => {
             if let Some(command) = id.parse().ok().and_then(TrayCommand::from_id) {
-                command.signal(&open_companion, &quit, &hub);
+                command.signal(&open_companion, &quit, &hub, &*mark_quitting);
             }
         }
         _ => {}
@@ -194,19 +194,20 @@ fn create(mtm: MainThreadMarker, open_companion: Arc<AtomicBool>, quit: Arc<Atom
     if let Err(e) = &tray {
         tracing::warn!("Menu bar icon unavailable: {e}");
     }
-    TRAY_READY.store(tray.is_ok(), Ordering::Release);
+    set_tray_ready(tray.is_ok());
     UI.set(Some((panel, tray.ok())));
 }
 
 pub(super) fn run_notch_window(shared: Arc<NotchShared>) -> Result<()> {
     let (tx, rx) = channel();
     INPUT.set(tx).map_err(|_| anyhow!("The notch is already running"))?;
-    let (open_companion, quit, hub) = (
+    let (open_companion, quit, hub, mark_quitting) = (
         Arc::clone(&shared.open_companion),
         Arc::clone(&shared.quit),
         shared.hub.clone(),
+        Arc::clone(&shared.mark_quitting),
     );
-    on_main(move |mtm| create(mtm, open_companion, quit, hub));
+    on_main(move |mtm| create(mtm, open_companion, quit, hub, mark_quitting));
     wake();
 
     let mut next_frame = Instant::now();
@@ -426,7 +427,7 @@ pub fn rebind(previous: &str, requested: &str) -> Result<()> {
 
 /// Rune drops its registrations when its loop ends. This removes the menu bar icon.
 pub fn release_shortcut() {
-    TRAY_READY.store(false, Ordering::Release);
+    set_tray_ready(false);
     HOTKEY.lock().take();
     UI.take();
 }

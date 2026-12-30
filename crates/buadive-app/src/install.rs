@@ -224,28 +224,56 @@ async fn probe_range(client: &reqwest::Client, url: &str) -> Option<(String, u64
     Some((final_url, total))
 }
 
+/// Creates the staging file for one download: a unique name,
+/// opened `create_new` so a pre-planted file or symlink at the
+/// predictable `{name}.part` path is never truncated or written
+/// through, and two installs of the same pack (GUI + CLI, two
+/// profiles) never share one stage — sharing let one install
+/// rename the stage out from under the other, whose positioned
+/// writes then landed in the installed file after its hash had
+/// already verified. Same root fix as the update staging file.
+fn create_stage_file(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage = dir.join(format!("{name}.{}-{nanos}-{seq}.part", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create_new(true)
+            .open(&stage)
+        {
+            Ok(file) => return Ok((stage, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("create staging file {}", stage.display()))
+            }
+        }
+    }
+    anyhow::bail!("Could not create a unique staging file for {name}")
+}
+
 /// Downloads a large file across `workers` parallel HTTP byte-range slices with per-slice retry,
 /// mirroring `webcamtotext/lipreader/assets.py`.
 async fn download_ranged_to_stage(
     client: &reqwest::Client,
     resolved_url: &str,
-    stage: &Path,
+    stage_file: std::fs::File,
     size: u64,
     workers: usize,
     done_before: u64,
     grand_total: u64,
     progress: &mut (dyn FnMut(u8) + Send),
 ) -> Result<()> {
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .read(true)
-        .truncate(true)
-        .open(stage)
-        .with_context(|| format!("create staging file {}", stage.display()))?;
-    file.set_len(size)
-        .with_context(|| format!("pre-allocate {size} bytes for {}", stage.display()))?;
-    let file = Arc::new(file);
+    stage_file
+        .set_len(size)
+        .with_context(|| format!("pre-allocate {size} bytes for staging file"))?;
+    let file = Arc::new(stage_file);
 
     let worker_count = workers.max(1) as u64;
     let part_size = size.div_ceil(worker_count);
@@ -343,31 +371,36 @@ async fn download_ranged_to_stage(
     Ok(())
 }
 
-/// Downloads a single pinned file to `stage` (6-way parallel byte-range for `>= range_threshold`,
-/// resilient single-stream with 3x retry otherwise) and verifies exact byte count + SHA-256!
+/// Downloads a single pinned file into a unique stage file in
+/// `dir` (6-way parallel byte-range for `>= range_threshold`,
+/// resilient single-stream with 3x retry otherwise), verifies
+/// exact byte count + SHA-256, and returns the stage path for
+/// the caller to rename into place. The stage is removed on
+/// every failure path.
 async fn download_one_verified(
     client: &reqwest::Client,
     name: &str,
     url: &str,
     size: u64,
     hash: &'static str,
-    stage: &Path,
+    dir: &Path,
     done_before: u64,
     grand_total: u64,
     range_threshold: u64,
     progress: &mut (dyn FnMut(u8) + Send),
-) -> Result<()> {
+) -> Result<PathBuf> {
     let probed = if size >= range_threshold {
         probe_range(client, url).await.filter(|(_, remote_sz)| *remote_sz == size)
     } else {
         None
     };
+    let (stage, stage_file) = create_stage_file(dir, name)?;
 
     let result: Result<()> = if let Some((resolved_url, _)) = probed {
         download_ranged_to_stage(
             client,
             &resolved_url,
-            stage,
+            stage_file,
             size,
             RANGE_WORKERS,
             done_before,
@@ -379,9 +412,22 @@ async fn download_one_verified(
         let mut last_err = None;
         let mut ok = false;
         for attempt in 0..SLICE_MAX_ATTEMPTS {
+            // Each attempt rewrites the stage from byte zero
+            // through the handle we created — never by path, so
+            // a swapped-in symlink at the stage name cannot
+            // redirect the download.
+            let attempt_file = match stage_file.try_clone() {
+                Ok(file) => file,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    break;
+                }
+            };
             let attempt_res: Result<()> = async {
                 let mut response = client.get(url).send().await?.error_for_status()?;
-                let mut file = tokio::fs::File::create(stage).await?;
+                let mut file = tokio::fs::File::from_std(attempt_file);
+                file.set_len(0).await?;
+                tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(0)).await?;
                 let mut count = 0u64;
                 let mut last_pct = u8::MAX;
                 while let Some(bytes) = response.chunk().await? {
@@ -421,16 +467,25 @@ async fn download_one_verified(
     };
 
     if let Err(e) = result {
-        let _ = tokio::fs::remove_file(stage).await;
+        let _ = tokio::fs::remove_file(&stage).await;
         return Err(e);
     }
 
-    let valid = verify_file_sha256(stage.to_path_buf(), size, hash).await?;
+    // A verify *error* (stage vanished, read failure) must
+    // remove the stage too: `?` here leaked a multi-hundred-MB
+    // .part on exactly the failure paths cleanup exists for.
+    let valid = match verify_file_sha256(stage.clone(), size, hash).await {
+        Ok(valid) => valid,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&stage).await;
+            return Err(e);
+        }
+    };
     if !valid {
-        let _ = tokio::fs::remove_file(stage).await;
+        let _ = tokio::fs::remove_file(&stage).await;
         anyhow::bail!("Could not verify SHA-256 for {name}. Retry the download.");
     }
-    Ok(())
+    Ok(stage)
 }
 
 async fn atomic_replace(stage: &Path, dest: &Path) -> Result<()> {
@@ -470,21 +525,23 @@ async fn download_pinned_set_with_client(
             progress(pct);
             continue;
         }
-        let stage = dir.join(format!("{name}.part"));
-        download_one_verified(
+        let stage = download_one_verified(
             client,
             name,
             url,
             size,
             hash,
-            &stage,
+            dir,
             received,
             total,
             range_threshold,
             &mut progress,
         )
         .await?;
-        atomic_replace(&stage, &dest).await?;
+        if let Err(e) = atomic_replace(&stage, &dest).await {
+            let _ = tokio::fs::remove_file(&stage).await;
+            return Err(e);
+        }
         received += size;
         let pct = ((received * 100) / total).min(100) as u8;
         progress(pct);
@@ -582,14 +639,56 @@ fn library_name(name: &str) -> Option<&str> {
     (name == TRANSCRIBE_LIB || (name.starts_with("libggml") && name.ends_with(".dylib"))).then_some(name)
 }
 
+/// Largest library a pinned wheel may unpack. The wheel hash
+/// is pinned, but extraction copied the decompressed entry
+/// unbounded, so an entry declaring a huge library filled the
+/// disk before anything checked it. Real runtime libraries
+/// are tens of MiB; this is generous headroom, not a target.
+const MAX_LIBRARY_BYTES: u64 = 256 * 1024 * 1024;
+
 fn unpack(archive: &Path, root: &Path) -> Result<()> {
+    unpack_with_cap(archive, root, MAX_LIBRARY_BYTES)
+}
+
+fn unpack_with_cap(archive: &Path, root: &Path, cap: u64) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
     for i in 0..zip.len() {
         let mut file = zip.by_index(i)?;
         let Some(path) = file.enclosed_name() else { continue };
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
         if let Some(name) = library_name(name) {
-            std::io::copy(&mut file, &mut std::fs::File::create(root.join(name))?)?;
+            ensure!(
+                file.size() <= cap,
+                "Library {name} in the pinned wheel is {} bytes, over the {cap}-byte cap",
+                file.size()
+            );
+            // Extract beside the destination and rename over it:
+            // creating the destination directly followed a
+            // pre-planted symlink there (overwriting its target
+            // with library bytes) and exposed a truncated library
+            // to a concurrent load for the whole copy. Rename
+            // replaces the link itself, atomically.
+            let (stage, mut stage_file) = create_stage_file(root, name)?;
+            let copied = (|| -> Result<()> {
+                let written =
+                    std::io::copy(&mut Read::take(&mut file, cap + 1), &mut stage_file)?;
+                ensure!(written <= cap, "Library {name} exceeded the {cap}-byte cap");
+                stage_file.sync_data()?;
+                Ok(())
+            })();
+            drop(stage_file);
+            let dest = root.join(name);
+            let replaced = copied.and_then(|()| {
+                #[cfg(windows)]
+                if dest.exists() {
+                    let _ = std::fs::remove_file(&dest);
+                }
+                std::fs::rename(&stage, &dest).map_err(anyhow::Error::from)
+            });
+            if let Err(e) = replaced {
+                let _ = std::fs::remove_file(&stage);
+                return Err(e);
+            }
         }
     }
     Ok(())
@@ -611,7 +710,6 @@ pub async fn download(
     let total = files.iter().map(|f| f.2).sum::<u64>().max(1);
     let mut received = 0u64;
     for (name, url, size, hash) in files {
-        let stage = dir.join(format!("{name}.part"));
         let dest = dir.join(name);
         if !name.ends_with(".whl")
             && verify_file_sha256(dest.clone(), size, hash).await.unwrap_or(false)
@@ -621,26 +719,30 @@ pub async fn download(
             progress(pct);
             continue;
         }
-        download_one_verified(
+        let stage = download_one_verified(
             &client,
             name,
             url,
             size,
             hash,
-            &stage,
+            dir,
             received,
             total,
             RANGE_THRESHOLD,
             &mut progress,
         )
         .await?;
-        if name.ends_with(".whl") {
+        let installed = if name.ends_with(".whl") {
             let (source, root) = (stage.clone(), dir.to_owned());
-            tokio::task::spawn_blocking(move || unpack(&source, &root)).await??;
-            tokio::fs::remove_file(stage).await?;
+            tokio::task::spawn_blocking(move || unpack(&source, &root)).await?
         } else {
-            atomic_replace(&stage, &dest).await?;
-        }
+            atomic_replace(&stage, &dest).await
+        };
+        // The stage is ours alone (unique name): remove it on
+        // every path, success or failure, so failed installs
+        // do not accumulate multi-hundred-MB stages.
+        let _ = tokio::fs::remove_file(&stage).await;
+        installed?;
         received += size;
         let pct = ((received * 100) / total).min(100) as u8;
         progress(pct);
@@ -791,7 +893,9 @@ async fn parallel_ranged_downloader_assembles_verifies_retries_and_skips_existin
     .unwrap();
     assert!(seen_100.load(Ordering::Relaxed));
     assert_eq!(std::fs::read(dir.join("model.gguf")).unwrap(), payload);
-    assert!(!dir.join("model.gguf.part").exists());
+    assert!(std::fs::read_dir(&dir).unwrap().flatten()
+        .all(|e| e.path().extension().is_none_or(|x| x != "part")),
+        "no stage file left behind");
     let count_after_first = req_count.load(Ordering::SeqCst);
     assert!(count_after_first >= 8, "expected probe + 6 slices + 1 retry, got {count_after_first}");
 
@@ -803,9 +907,94 @@ async fn parallel_ranged_downloader_assembles_verifies_retries_and_skips_existin
     let bad = [("bad.gguf", url, payload.len() as u64, "0000000000000000000000000000000000000000000000000000000000000000")];
     assert!(download_pinned_set_with_client(&client, &dir, &bad, 16 * 1024, |_| {}).await.is_err());
     assert!(!dir.join("bad.gguf").exists());
-    assert!(!dir.join("bad.gguf.part").exists());
+    assert!(std::fs::read_dir(&dir).unwrap().flatten()
+        .all(|e| e.path().extension().is_none_or(|x| x != "part")),
+        "failed download leaves no stage file");
 
     srv.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn stage_files_are_unique_and_never_the_predictable_part_path() {
+    // Two installs of one pack must not share a stage, and a
+    // symlink planted at the old predictable `{name}.part`
+    // path must never be the file a download writes through.
+    let dir = std::env::temp_dir().join(format!("buadive-stage-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "keep me").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&victim, dir.join("model.gguf.part")).unwrap();
+    let (first, mut first_file) = create_stage_file(&dir, "model.gguf").unwrap();
+    let (second, _second_file) = create_stage_file(&dir, "model.gguf").unwrap();
+    assert_ne!(first, second, "concurrent installs get distinct stages");
+    assert_ne!(first, dir.join("model.gguf.part"));
+    use std::io::Write;
+    first_file.write_all(b"downloaded bytes").unwrap();
+    drop(first_file);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me",
+        "planted symlink target untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unpack_replaces_a_planted_symlink_instead_of_writing_through_it() {
+    // The library destination is a symlink to a file outside
+    // the pack: extraction must replace the link with the
+    // library, never overwrite the link target.
+    let dir = std::env::temp_dir().join(format!("buadive-unpack-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.bin");
+    std::fs::write(&victim, "keep me").unwrap();
+    let lib = REQUIRED[2];
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&victim, dir.join(lib)).unwrap();
+    let archive = dir.join("runtime.whl");
+    {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(format!("pkg/{lib}"), options).unwrap();
+        use std::io::Write;
+        zip.write_all(b"library bytes").unwrap();
+        zip.finish().unwrap();
+    }
+    unpack(&archive, &dir).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    assert!(!dir.join(lib).symlink_metadata().unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(dir.join(lib)).unwrap(), b"library bytes");
+    assert!(std::fs::read_dir(&dir).unwrap().flatten()
+        .all(|e| e.path().extension().is_none_or(|x| x != "part")),
+        "no extraction stage left behind");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn unpack_refuses_a_library_larger_than_the_cap() {
+    // The wheel hash is pinned, but extraction copied the
+    // decompressed entry unbounded: a zip entry declaring a
+    // huge library would fill the disk before any check ran.
+    let dir = std::env::temp_dir().join(format!("buadive-unpack-cap-{}", buadive_core::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lib = REQUIRED[2];
+    let archive = dir.join("runtime.whl");
+    {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file(format!("pkg/{lib}"), options).unwrap();
+        use std::io::Write;
+        zip.write_all(&vec![0u8; 4096]).unwrap();
+        zip.finish().unwrap();
+    }
+    assert!(unpack_with_cap(&archive, &dir, 1024).is_err(),
+        "oversized library entry refused");
+    assert!(!dir.join(lib).exists(), "nothing installed from the oversized entry");
+    unpack_with_cap(&archive, &dir, 8192).unwrap();
+    assert_eq!(std::fs::metadata(dir.join(lib)).unwrap().len(), 4096);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

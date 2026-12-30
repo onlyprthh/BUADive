@@ -17,6 +17,13 @@ pub use platform::{claim, Instance};
 const SUCCESSOR_WAIT: Duration = Duration::from_secs(15);
 const SUCCESSOR_POLL: Duration = Duration::from_millis(50);
 
+/// How long a launch waits out a holder that is already
+/// quitting. Shutdown releases the slot right after the
+/// companion exits, so this is generous; on expiry the launch
+/// exits as before rather than starting a second copy beside a
+/// hung holder.
+const QUIT_WAIT: Duration = Duration::from_secs(5);
+
 /// Claim for a GUI launch: the copy an update restart launches
 /// (`gui --update-successor`, set only by `package::launch*`
 /// successor launches) waits out the old copy; ordinary launches
@@ -35,13 +42,105 @@ pub fn claim_for_launch(
         // window of a copy that is already running: the ordinary
         // claim signals "open", which is exactly what --background
         // promises not to do. Claim silently or exit silently.
-        // (If the holder is mid-quit the background copy exits and
-        // no copy remains — the same residual as the Windows
-        // signal race; a foreground launch still recovers.)
-        platform::try_claim(config)
+        // The one exception is a holder already mid-quit: exiting
+        // then left no copy running at all, so wait out an
+        // ordinary quit and claim the freed slot silently. An
+        // update quit already has a successor coming — never
+        // race it for the slot.
+        match platform::try_claim(config) {
+            Some(instance) => Some(instance),
+            None if quitting_kind(config) == Some(QuitKind::Ordinary) => {
+                successor_claim(
+                    QUIT_WAIT,
+                    SUCCESSOR_POLL,
+                    || platform::try_claim(config),
+                    || platform::try_claim(config),
+                )
+            }
+            None => None,
+        }
     } else {
-        claim(config)
+        // Signal the running copy to open. If it was already
+        // quitting, that signal lands on a dying copy and
+        // exiting here left no copy running despite the user
+        // launching the app — wait out the quit and claim.
+        // A quit decided only after this launch is not marked
+        // yet at the check, so this never resurrects an app the
+        // user quit after seeing its window open.
+        match claim(config) {
+            Some(instance) => Some(instance),
+            None if quitting_kind(config).is_some() => successor_claim(
+                QUIT_WAIT,
+                SUCCESSOR_POLL,
+                || platform::try_claim(config),
+                || platform::try_claim(config),
+            ),
+            None => None,
+        }
     }
+}
+
+/// Why the running copy is quitting, marked at the quit signal
+/// site so a launch racing shutdown can tell "already quitting
+/// when I arrived" from "running normally".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuitKind {
+    Ordinary,
+    Update,
+}
+
+fn quitting_marker_path(config: &Path, kind: QuitKind) -> PathBuf {
+    let mut path = config.as_os_str().to_owned();
+    path.push(match kind {
+        QuitKind::Ordinary => ".quitting",
+        QuitKind::Update => ".updating",
+    });
+    path.into()
+}
+
+/// The held marker file. An OS lock on it is the marker: the
+/// kernel drops it when this process exits or crashes, so a
+/// stale marker file can never make later launches wait on a
+/// dead holder — the same mechanism as the consent slot.
+static QUITTING_MARKER: parking_lot::Mutex<Option<File>> = parking_lot::Mutex::new(None);
+
+/// Marks this copy as quitting. First mark wins: an update
+/// restart followed by a tray quit is still an update quit
+/// with a successor coming.
+pub fn mark_quitting(config: &Path, kind: QuitKind) {
+    let mut held = QUITTING_MARKER.lock();
+    if held.is_some() {
+        return;
+    }
+    let path = quitting_marker_path(config, kind);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    match OpenOptions::new().create(true).write(true).open(&path) {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => *held = Some(file),
+            Err(e) => tracing::warn!("Could not mark quitting state: {e:?}"),
+        },
+        Err(e) => tracing::warn!("Could not mark quitting state: {e}"),
+    }
+}
+
+/// The quit kind a live holder has marked, if any. Probing
+/// takes and immediately drops the lock when it is free, so a
+/// leftover marker file reads as absent.
+pub fn quitting_kind(config: &Path) -> Option<QuitKind> {
+    for kind in [QuitKind::Update, QuitKind::Ordinary] {
+        let path = quitting_marker_path(config, kind);
+        let Ok(file) = OpenOptions::new().create(true).write(true).open(&path) else {
+            continue;
+        };
+        if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 pub fn claim_successor(config: &Path) -> Option<Instance> {
@@ -466,6 +565,30 @@ mod tests {
         // A foreground launch still asks for the window.
         assert!(claim_for_launch(&config, false, false).is_none());
         assert!(running.open_requested());
+    }
+
+    #[test]
+    fn launch_during_an_ordinary_quit_claims_the_freed_slot() {
+        // The holder marked itself quitting before this launch
+        // arrived: a background launch must wait out the quit
+        // and claim silently instead of exiting with no copy
+        // running, and must never signal the dying holder.
+        let config = std::env::temp_dir().join(format!("bua-quitting-{}", std::process::id()));
+        assert_eq!(quitting_kind(&config), None, "no marker, no quit in progress");
+        let running = claim_for_launch(&config, false, true).expect("first launch runs");
+        mark_quitting(&config, QuitKind::Ordinary);
+        assert_eq!(quitting_kind(&config), Some(QuitKind::Ordinary));
+        // First mark wins even if a later quit path disagrees.
+        mark_quitting(&config, QuitKind::Update);
+        assert_eq!(quitting_kind(&config), Some(QuitKind::Ordinary));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            running.release();
+        });
+        let claimed = claim_for_launch(&config, false, true)
+            .expect("background launch claims once the quitting holder releases");
+        assert!(!claimed.open_requested(), "waiting never signalled the holder");
+        claimed.release();
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! running app, so this covers a second copy of the app and launches from Terminal.
 use parking_lot::Mutex;
 use std::{
-    fs::{File, TryLockError},
-    io::Read,
+    fs::{File, OpenOptions, TryLockError},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -39,6 +39,50 @@ fn read_request(request: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).trim().to_string())
 }
 
+/// Opens the lock file without truncating it: `File::create`
+/// follows a planted symlink and erases its target on every
+/// launch. The lock is the OS lock on the open file, so the
+/// contents never mattered.
+fn open_lock(config: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(beside(config, ".lock"))
+}
+
+/// Writes the open-request nonce without following a planted
+/// symlink at `.open` (a plain write overwrote its target with
+/// the nonce): stage a unique sibling and rename over the link
+/// itself, atomically, so the holder only ever reads a whole
+/// nonce.
+fn write_request(config: &Path, nonce: &str) -> std::io::Result<()> {
+    let request = beside(config, ".open");
+    let parent = request.parent().unwrap_or(Path::new("."));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage = parent.join(format!(".buadive-open.{}-{nanos}-{seq}.tmp", std::process::id()));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&stage) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let written = file.write_all(nonce.as_bytes()).and_then(|_| file.sync_data());
+        drop(file);
+        let replaced = written.and_then(|_| std::fs::rename(&stage, &request));
+        if let Err(err) = replaced {
+            let _ = std::fs::remove_file(&stage);
+            return Err(err);
+        }
+        return Ok(());
+    }
+    Err(std::io::Error::other("could not create a unique open-request staging file"))
+}
+
 fn request_is_fresh(content: Option<&str>, stale: Option<&str>) -> bool {
     // Empty means a writer is mid-create (truncate, then nonce):
     // not fresh yet; the next poll sees the nonce.
@@ -65,7 +109,7 @@ pub fn try_claim(config: &Path) -> Option<Instance> {
     let file = config
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| File::create(beside(config, ".lock")));
+        .and_then(|_| open_lock(config));
     let lock = match file.map(|file| (file.try_lock(), file)) {
         Ok((Ok(()), file)) => Some(file),
         Ok((Err(TryLockError::WouldBlock), _)) => return None,
@@ -87,13 +131,13 @@ pub fn try_claim(config: &Path) -> Option<Instance> {
 /// lock was free (the holder exited first), so the caller must
 /// retry the claim instead of exiting with no copy running.
 pub fn signal_existing(config: &Path) -> bool {
-    let Ok(file) = File::create(beside(config, ".lock")) else {
+    let Ok(file) = open_lock(config) else {
         return false;
     };
     match file.try_lock() {
         Err(TryLockError::WouldBlock) => {
             let nonce = buadive_core::Uuid::new_v4().to_string();
-            if let Err(e) = std::fs::write(beside(config, ".open"), nonce) {
+            if let Err(e) = write_request(config, &nonce) {
                 tracing::warn!("Could not reach the running copy: {e}");
                 return false;
             }
@@ -194,4 +238,31 @@ mod tests {
         assert!(running.open_requested(), "newer nonce opens again");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn planted_symlinks_at_lock_and_open_paths_are_never_written_through() {
+        // File::create truncates through a symlink: a link planted
+        // at config.json.lock made every launch erase its target,
+        // and the open-request nonce write did the same at .open.
+        let dir = std::env::temp_dir().join(format!("bua-instance-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, beside(&config, ".lock")).unwrap();
+        let running = claim(&config).expect("first launch runs");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me",
+            "claiming must not truncate the lock link target");
+        let victim2 = dir.join("victim2.txt");
+        std::fs::write(&victim2, "keep me too").unwrap();
+        std::os::unix::fs::symlink(&victim2, beside(&config, ".open")).unwrap();
+        assert!(claim(&config).is_none(), "second launch asks the running copy");
+        assert_eq!(std::fs::read_to_string(&victim2).unwrap(), "keep me too",
+            "signalling must not write the nonce through the link");
+        assert!(running.open_requested(), "the request still lands");
+        assert!(!beside(&config, ".open").symlink_metadata().unwrap().file_type().is_symlink(),
+            "the link itself is replaced by the request file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

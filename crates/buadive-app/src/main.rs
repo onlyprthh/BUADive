@@ -1034,6 +1034,9 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool, update_succes
         config: Arc::clone(&cfg),
         open_companion: Arc::clone(&open_companion),
         quit: Arc::clone(&quit),
+        mark_quitting: Arc::new(|| {
+            instance::mark_quitting(&AppConfig::config_path(), instance::QuitKind::Ordinary)
+        }),
     });
     app_control::spawn(&rt, &hub, voice.clone(), Arc::clone(&cfg), Arc::clone(&open_companion));
     notch::spawn_dynamic_notch(notch_shared)?;
