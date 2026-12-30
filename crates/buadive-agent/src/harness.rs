@@ -104,6 +104,42 @@ impl LiveStatus {
         self.goal = buadive_core::redact_secrets(goal);
     }
 
+    /// Instant steer acknowledgement, published at receipt BEFORE
+    /// any provider-cancel await (up to 800ms): the notch shows
+    /// the heard goal immediately instead of the stale goal and
+    /// thinking caption, which read as deafness. Display-only —
+    /// never `publish_reply`, so nothing is spoken for a steer.
+    fn acknowledge_steer(&mut self, goal: &str) {
+        self.set_goal(goal);
+        self.clear_stale_ack_rows();
+        self.status_text = format!("Heard — {}", self.goal);
+    }
+
+    /// Ack a steer that does not become the goal (discard/drop a
+    /// paused task): heard, but the active goal stays on the notch
+    /// instead of the discard phrase posing as the new task.
+    fn acknowledge_heard(&mut self, heard: &str) {
+        self.clear_stale_ack_rows();
+        self.status_text = format!("Heard — {}", buadive_core::redact_secrets(heard));
+    }
+
+    fn acknowledge_stop(&mut self) {
+        self.clear_stale_ack_rows();
+        self.status_text = "Stopping…".into();
+    }
+
+    /// Rows describing the superseded goal's work: thinking, tool
+    /// caption/text and the unaccepted draft all go stale the
+    /// moment a steer lands, not just the caption.
+    fn clear_stale_ack_rows(&mut self) {
+        self.activity = Activity::Reading;
+        self.thinking_text.clear();
+        self.tool_caption = None;
+        self.action_flash = None;
+        self.tool_text.clear();
+        self.draft_text.clear();
+    }
+
     fn begin_tool(&mut self, tool: &str, args: &serde_json::Value) {
         self.activity = match tool {
             "wait" | "watch_dom" => Activity::Watching,
@@ -180,6 +216,14 @@ pub struct AgentRunOutcome {
     pub summary: String,
     pub steps_taken: usize,
     pending_tasks: Vec<Paused>,
+    /// Active task's done-evidence, restored only when the next
+    /// utterance continues this task (same rule as Paused).
+    evidence: agenda::DoneEvidence,
+    /// Zero-retry marks from this run, restored into the next
+    /// run's gate when the session resumes: a dispatched Send
+    /// must stay dispatched across utterances, not just within
+    /// one run invocation.
+    consequential_marks: Vec<(u64, isize)>,
     cancel_epoch: u64,
     pub task_record: Option<TaskRecord>,
     pub total_ms: u64,
@@ -420,6 +464,7 @@ fn commit_reflex_step(
     window: Option<&WindowBinding>,
     consent_cleared: bool,
     zero_retry: bool,
+    close: bool,
 ) -> GateVerdict {
     if gate.check_intent_generation(intent_generation, current_intent_generation)
         != GateVerdict::Allow
@@ -453,6 +498,9 @@ fn commit_reflex_step(
         gate.commit(&dispatch);
         if zero_retry {
             gate.mark_consequential_attempt(&dispatch);
+        }
+        if close {
+            gate.mark_close_attempt(&dispatch);
         }
     }
     verdict
@@ -883,6 +931,9 @@ impl AgentHarness {
             });
         }
         let mut exec_gate = ExecutionGate::new();
+        if let Some(prev) = resume.filter(|prev| prev.run_id == run_id) {
+            exec_gate.restore_consequential_marks(&prev.consequential_marks);
+        }
         if last_snap.is_some() {
             exec_gate.note_dom_refreshed();
         }
@@ -891,12 +942,13 @@ impl AgentHarness {
         let mut exec_total_ms = 0u64;
         let mut verify_total_ms = 0u64;
         let mut model_calls_count = 0usize;
-        let mut model_executed_actions = 0usize;
-        let mut non_nav_actions_executed = 0usize;
-        let mut annotation_succeeded = false;
-        let mut unexecuted_done_rejects = 0usize;
-        let mut premature_done_rejects = 0usize;
-        let mut missing_visual_checks = 0usize;
+        // Done-claim evidence is owned by the active task (see
+        // agenda::DoneEvidence): taken into Paused on interrupt,
+        // restored on resume, fresh on replace/detour. Run totals
+        // below stay run-scoped metrics only.
+        let mut evidence = continuation
+            .map(|prev| prev.evidence.clone())
+            .unwrap_or_default();
         let mut saw_visual_on_last_turn: bool;
         let mut local_actions_count = 0usize;
         let mut streamed_actions_count = 0usize;
@@ -971,7 +1023,6 @@ impl AgentHarness {
         let mut parse_failures = 0;
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
-        let mut reminded_annotate = false;
         let mut task_created_at = Instant::now();
         let mut last_action_report = String::new();
         let mut retargeted_scroll = None;
@@ -1171,6 +1222,7 @@ impl AgentHarness {
                     flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
                 }
                 let mut restore = None;
+                let mut carry_evidence = false;
                 if let Change::Interrupt(next) | Change::Replace(next) = &change {
                     if next.is_final {
                         pending.retain(|old| {
@@ -1271,6 +1323,7 @@ impl AgentHarness {
                         } else {
                             log("Paused task", &input.text);
                             pending.push(Paused {
+                                evidence: std::mem::take(&mut evidence),
                                 input: input.clone(),
                                 prefix: std::mem::take(&mut committed_prefix),
                                 actions: std::mem::take(&mut recent_actions),
@@ -1312,6 +1365,9 @@ impl AgentHarness {
                             }
                         }
                         if is_consecutive_scroll {
+                            // Same task continuing: its executed
+                            // actions remain its done-evidence.
+                            carry_evidence = true;
                             task_record.ingest_utterance(&next);
                         } else {
                             task_record.reset_for_unrelated_task(&next);
@@ -1326,7 +1382,6 @@ impl AgentHarness {
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
-                reminded_annotate = false;
                 progress = Progress::default();
                 last_tool_sig.clear();
                 repeat_count = 0;
@@ -1342,6 +1397,7 @@ impl AgentHarness {
                     final_quiet = false;
                 }
                 if let Some(old) = restore {
+                    evidence = old.evidence;
                     input = old.input;
                     committed_prefix = old.prefix;
                     recent_actions = old.actions;
@@ -1376,9 +1432,9 @@ impl AgentHarness {
                     log("New active task", &input.text);
                     round = 0;
                     task_actions_taken = 0;
-                    non_nav_actions_executed = 0;
-                    annotation_succeeded = false;
-                    premature_done_rejects = 0;
+                    if !carry_evidence {
+                        evidence = agenda::DoneEvidence::default();
+                    }
                     needs_visual_verify = false;
                     verify_passes = 0;
                     committed_prefix.clear();
@@ -1646,6 +1702,54 @@ impl AgentHarness {
                                     }
                                     crate::numbers::NumberVoiceCommand::Invalid => unreachable!(),
                                 };
+                                // A numbered badge can be a Close X
+                                // or Send: gate it like every other
+                                // dispatch instead of executing bare.
+                                // The user's explicit number command
+                                // is the authorization; a duplicate
+                                // close in this plan epoch still holds.
+                                if tool == "click_number" {
+                                    let label = self.executor.approval_label(tool, &args, last_snap.as_ref());
+                                    let close = label.as_deref().is_some_and(crate::consent::is_close_label);
+                                    let zero_retry = label.as_deref().is_some_and(crate::consent::is_zero_retry_label);
+                                    if peek_steer_fences(&mut steer_peek, &input) {
+                                        round = round.saturating_sub(1);
+                                        continue 'planning;
+                                    }
+                                    let dispatch = DispatchCheck {
+                                        key: ActionKey {
+                                            run_id: run_id.clone(),
+                                            plan_revision: exec_gate.next_plan_revision(),
+                                            seq: 1,
+                                        },
+                                        action_cancel_generation: cancel_epoch,
+                                        current_cancel_generation: self.hub.cancel_epoch(),
+                                        action_dom_generation: exec_gate.dom_generation(),
+                                        provider_ready: true,
+                                        local_dispatch: true,
+                                        tool,
+                                        args: &args,
+                                        bound_window: None,
+                                        current_window: None,
+                                        consequential_authorized: true,
+                                    };
+                                    let verdict = exec_gate.check(&dispatch);
+                                    if verdict != GateVerdict::Allow {
+                                        final_success = false;
+                                        verification_state = VerificationState::Blocked;
+                                        final_summary = format!(
+                                            "That numbered control was not clicked ({verdict:?}); it may already have been used in this plan. Check the current screen."
+                                        );
+                                        break;
+                                    }
+                                    exec_gate.commit(&dispatch);
+                                    if close {
+                                        exec_gate.mark_close_attempt(&dispatch);
+                                    }
+                                    if zero_retry {
+                                        exec_gate.mark_consequential_attempt(&dispatch);
+                                    }
+                                }
                                 local_actions_count += 1;
                                 self.live_status.write().begin_tool(tool, &args);
                                 match self
@@ -1661,6 +1765,7 @@ impl AgentHarness {
                                     .await
                                 {
                                     Ok(exec) => {
+                                        evidence.note_local_tool(tool);
                                         exec_total_ms += exec.duration_ms;
                                         if let Some(s) = exec.new_snapshot {
                                             self.record_snapshot_visit(&s);
@@ -1931,6 +2036,7 @@ impl AgentHarness {
                         );
                     }
                 }
+                'local_dispatch: {
                 if let Some(launch) = direct {
                     let tool = launch.tool;
                     let mut args = launch.args;
@@ -1963,7 +2069,7 @@ impl AgentHarness {
                         if last_snap.is_none() {
                             final_summary = "Could not locate the active scroll surface. No wheel input sent.".into();
                             verification_state = VerificationState::Blocked;
-                            break;
+                            break 'planning;
                         }
                     }
                     #[cfg(target_os = "linux")]
@@ -2004,9 +2110,24 @@ impl AgentHarness {
                     if exec_gate.check_intent_generation(local_intent_gen, self.hub.intent_generation())
                         != GateVerdict::Allow
                     {
-                        continue;
+                        continue 'planning;
                     }
-                    let verdict = exec_gate.check_and_commit(&DispatchCheck {
+                    // A correction queued during the awaits above
+                    // (scroll snapshot, window probe) fences this
+                    // dispatch; the main receiver applies it next
+                    // round.
+                    if peek_steer_fences(&mut steer_peek, &input) {
+                        round = round.saturating_sub(1);
+                        continue 'planning;
+                    }
+                    // Consent judgement for the marks the args alone
+                    // cannot see (id-only Close X / Send): local
+                    // dispatch used to mark neither, so a planner or
+                    // reflex repeat escaped duplicate-close/zero-retry.
+                    let local_label = self.executor.approval_label(tool, &args, last_snap.as_ref());
+                    let local_close = local_label.as_deref().is_some_and(crate::consent::is_close_label);
+                    let local_zero_retry = local_label.as_deref().is_some_and(crate::consent::is_zero_retry_label);
+                    let dispatch = DispatchCheck {
                         key: local_key,
                         action_cancel_generation: cancel_epoch,
                         current_cancel_generation: self.hub.cancel_epoch(),
@@ -2018,9 +2139,25 @@ impl AgentHarness {
                         bound_window: bound.as_ref(),
                         current_window: current.as_ref(),
                         consequential_authorized: false,
-                    });
+                    };
+                    let verdict = exec_gate.check(&dispatch);
                     if verdict != GateVerdict::Allow {
-                        continue;
+                        // Held (duplicate close / zero-retry / stale
+                        // target): fall through to reflex/planner
+                        // with the reason instead of re-entering the
+                        // same local dispatch every round until the
+                        // step cap.
+                        recovery_note = format!(
+                            "[LOCAL HELD]: {tool} held by execution gate ({verdict:?}); re-plan from the current screen without repeating finished steps."
+                        );
+                        break 'local_dispatch;
+                    }
+                    exec_gate.commit(&dispatch);
+                    if local_close {
+                        exec_gate.mark_close_attempt(&dispatch);
+                    }
+                    if local_zero_retry {
+                        exec_gate.mark_consequential_attempt(&dispatch);
                     }
                     if !first_dispatch_recorded {
                         first_dispatch_recorded = true;
@@ -2106,7 +2243,7 @@ impl AgentHarness {
                         }
                     };
                     let Some(local_res) = local_res else {
-                        break;
+                        break 'planning;
                     };
                     match local_res {
                         Ok(mut action) => {
@@ -2153,6 +2290,7 @@ impl AgentHarness {
                             push_recent_action(&mut recent_actions, format!("{}: {}", action.summary, action.output.chars().take(120).collect::<String>()));
                             total_actions_count += 1;
                             task_actions_taken += 1;
+                            evidence.note_local_tool(tool);
                             let retry_panel = tool == "scroll" && !action.observed_effect
                                 && should_retarget_scroll(last_snap.as_ref(), action.new_snapshot.as_ref(),
                                     action.scroll_point, action.scroll_panel_rect);
@@ -2165,12 +2303,12 @@ impl AgentHarness {
                             if self.hub.is_cancelled() || action.aborted_by_user {
                                 let _ = emergency_release_all_inputs();
                                 final_summary = "Cancelled by user.".into();
-                                break;
+                                break 'planning;
                             }
                             if tool == "toggle" && args["expect_checked"].is_boolean() && !action.observed_effect {
                                 verification_state = VerificationState::Uncertain;
                                 final_summary = "Could not confirm the requested toggle state. No second click was sent.".into();
-                                break;
+                                break 'planning;
                             }
                             let verified_scroll = tool == "scroll" && action.observed_effect;
                             let occurrence = (input.session, input.utterance);
@@ -2267,7 +2405,7 @@ impl AgentHarness {
                                     last_snap = self.executor.uia.snapshot_foreground(90).await.ok();
                                     if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                                 }
-                                continue;
+                                continue 'planning;
                             }
                             final_success = true;
                             verification_state = if action.observed_effect { VerificationState::Verified }
@@ -2277,11 +2415,11 @@ impl AgentHarness {
                             final_summary = std::mem::take(&mut last_action_report);
                             if !pending.is_empty() {
                                 transition = Some(Change::Finished);
-                                continue;
+                                continue 'planning;
                             }
                             self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::RunCompleted,
                                 "Done", &final_summary).with_duration(started.elapsed().as_millis() as u64));
-                            break;
+                            break 'planning;
                         }
                         Err(e) => {
                             self.live_status.write().action_flash = None;
@@ -2291,6 +2429,7 @@ impl AgentHarness {
                             if last_snap.is_some() { exec_gate.note_dom_refreshed(); }
                         }
                     }
+                }
                 }
             }
 
@@ -2331,6 +2470,7 @@ impl AgentHarness {
                     Ok(0) => {} // Menus and unfamiliar boards still need the planner.
                     Ok(n) => {
                         local_actions_count += n;
+                        evidence.note_local(n);
                         last_action_report = format!("Played {n} keys locally. The board stopped responding or changed. Check the current screen before acting. Do not restart a finished game.");
                         self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::ToolResult,
                             "Local game controls", &last_action_report));
@@ -2386,6 +2526,7 @@ impl AgentHarness {
                 {
                     exec_total_ms += res.elapsed_ms;
                     local_actions_count += res.moves_played.len();
+                    evidence.note_local(res.moves_played.len());
                     final_success = res.won;
                     final_quiet = false;
                     final_summary = res.summary;
@@ -3201,9 +3342,30 @@ impl AgentHarness {
                                                 // fall through cleanly so speech continues uninterrupted.
                                             }
                                             buadive_providers::ReflexDecision::Noop => {
-                                                final_success = true;
-                                                final_summary = "Ready".into();
-                                                break;
+                                                // A reflex noop is a done
+                                                // claim: same guard as any
+                                                // other, else an action
+                                                // goal ends "Ready" having
+                                                // done nothing.
+                                                match done_reject(
+                                                    &mut evidence,
+                                                    &input.text,
+                                                    "Ready",
+                                                    crate::plan_guard::goal_is_highlight_only(&input.text),
+                                                ) {
+                                                    DoneVerdict::Reject(reason) => recovery_note = reason,
+                                                    DoneVerdict::Exhausted(reason) => {
+                                                        final_success = false;
+                                                        verification_state = VerificationState::Uncertain;
+                                                        final_summary = reason;
+                                                        break;
+                                                    }
+                                                    DoneVerdict::Allow => {
+                                                        final_success = true;
+                                                        final_summary = "Ready".into();
+                                                        break;
+                                                    }
+                                                }
                                             }
                                             buadive_providers::ReflexDecision::Stop => {
                                                 self.hub.request_cancel();
@@ -3211,9 +3373,25 @@ impl AgentHarness {
                                                 break;
                                             }
                                             buadive_providers::ReflexDecision::Done(summary) => {
-                                                final_success = true;
-                                                final_summary = summary;
-                                                break;
+                                                match done_reject(
+                                                    &mut evidence,
+                                                    &input.text,
+                                                    &summary,
+                                                    crate::plan_guard::goal_is_highlight_only(&input.text),
+                                                ) {
+                                                    DoneVerdict::Reject(reason) => recovery_note = reason,
+                                                    DoneVerdict::Exhausted(reason) => {
+                                                        final_success = false;
+                                                        verification_state = VerificationState::Uncertain;
+                                                        final_summary = reason;
+                                                        break;
+                                                    }
+                                                    DoneVerdict::Allow => {
+                                                        final_success = true;
+                                                        final_summary = summary;
+                                                        break;
+                                                    }
+                                                }
                                             }
                                             buadive_providers::ReflexDecision::Actions { steps: reflex_steps, done_summary } => {
                                                 let mut all_ok = true;
@@ -3223,7 +3401,19 @@ impl AgentHarness {
                                                 // planner turn that may follow.
                                                 let reflex_rev = exec_gate.next_plan_revision();
                                                 let reflex_intent_gen = self.hub.intent_generation();
+                                                let reflex_len = reflex_steps.len();
                                                 for (reflex_idx, sa) in reflex_steps.into_iter().enumerate() {
+                                                    // A correction queued during
+                                                    // the previous step's execution
+                                                    // (or inference) fences the
+                                                    // rest of the batch: never show
+                                                    // consent for, or dispatch, a
+                                                    // step planned for the old goal.
+                                                    if peek_steer_fences(&mut steer_peek, &input) {
+                                                        all_ok = false;
+                                                        recovery_note = "[STEER FENCE]: The user changed the request during the reflex batch, so the remaining steps were not dispatched. Plan again from the current screen.".into();
+                                                        break;
+                                                    }
                                                     // Reflex steps get the same
                                                     // consent judgement as planner
                                                     // steps, judged even when the
@@ -3245,9 +3435,41 @@ impl AgentHarness {
                                                     let zero_retry = reflex_approval
                                                         .as_deref()
                                                         .is_some_and(crate::consent::is_zero_retry_label);
+                                                    let close = reflex_approval
+                                                        .as_deref()
+                                                        .is_some_and(crate::consent::is_close_label);
                                                     let mut consent_cleared =
                                                         (!sa.is_consequential && reflex_approval.is_none())
                                                             || !cfg.confirm_dialog_enabled;
+                                                    // Zero-retry / duplicate-close
+                                                    // pre-check before consent
+                                                    // (see planner path); dialog
+                                                    // off still needs the explicit
+                                                    // hold, not a generic re-plan loop.
+                                                    if let Some(reason) = exec_gate.duplicate_close_reason(
+                                                        &run_id, &sa.step.tool, &sa.step.args, close,
+                                                    ) {
+                                                        all_ok = false;
+                                                        recovery_note = format!(
+                                                            "[DUPLICATE-CLOSE HOLD]: {reason}"
+                                                        );
+                                                        break;
+                                                    }
+                                                    if zero_retry {
+                                                        if let Some(reason) = exec_gate.zero_retry_reason(
+                                                            &run_id,
+                                                            &sa.step.tool,
+                                                            &sa.step.args,
+                                                            None,
+                                                            last_snap.as_ref().map(|snap| snap.window.hwnd),
+                                                        ) {
+                                                            all_ok = false;
+                                                            recovery_note = format!(
+                                                                "[ZERO-RETRY HOLD]: {reason} Do NOT plan this action again; verify from the screen whether it landed and finish or ask."
+                                                            );
+                                                            break;
+                                                        }
+                                                    }
                                                     if (sa.is_consequential || reflex_approval.is_some())
                                                         && cfg.confirm_dialog_enabled
                                                     {
@@ -3278,6 +3500,16 @@ impl AgentHarness {
                                                         }
                                                         consent_cleared = true;
                                                     }
+                                                    // A correction spoken while
+                                                    // the consent dialog waited
+                                                    // fences this step before it
+                                                    // dispatches, exactly like the
+                                                    // planner consent fence.
+                                                    if peek_steer_fences(&mut steer_peek, &input) {
+                                                        all_ok = false;
+                                                        recovery_note = "[STEER FENCE]: The user changed the request while consent was waiting, so this step was not dispatched. Plan again from the current screen.".into();
+                                                        break;
+                                                    }
                                                     // Gate-commit before execution,
                                                     // exactly like a planner step:
                                                     // cancel/intent fencing, dedup,
@@ -3304,6 +3536,7 @@ impl AgentHarness {
                                                         reflex_win.as_ref(),
                                                         consent_cleared,
                                                         zero_retry,
+                                                        close,
                                                     );
                                                     if verdict != GateVerdict::Allow {
                                                         all_ok = false;
@@ -3327,12 +3560,7 @@ impl AgentHarness {
                                                         Ok(exec) => {
                                                             steps_taken += 1;
                                                             task_actions_taken += 1;
-                                                            if is_non_nav_interaction_tool(&sa.step.tool) {
-                                                                non_nav_actions_executed += 1;
-                                                            }
-                                                            if matches!(sa.step.tool.as_str(), "annotate_screen" | "highlight") {
-                                                                annotation_succeeded = true;
-                                                            }
+                                                            evidence.note_model_tool(&sa.step.tool);
                                                             self.traces.push_event(
                                                                 &run_id,
                                                                 TraceEvent::new(
@@ -3356,9 +3584,45 @@ impl AgentHarness {
                                                             last_out = exec.summary.clone();
                                                             push_recent_action(&mut recent_actions, format!("{} -> {}", sa.step.tool, exec.summary));
                                                             if let Some(ns) = exec.new_snapshot {
+                                                                // Same scene-change
+                                                                // postcondition as a
+                                                                // planner batch: an
+                                                                // unexpected window/
+                                                                // document/dialog change
+                                                                // halts the remaining
+                                                                // reflex steps instead
+                                                                // of clicking the old
+                                                                // scene's targets in
+                                                                // the new one. A reused
+                                                                // snapshot proves
+                                                                // nothing and must not
+                                                                // clear the barrier.
+                                                                let halt = if exec.snapshot_reused {
+                                                                    None
+                                                                } else {
+                                                                    match crate::plan_guard::verify_step_postcondition(
+                                                                        &sa.step,
+                                                                        last_snap.as_ref(),
+                                                                        &ns,
+                                                                        reflex_idx + 1 == reflex_len,
+                                                                    ) {
+                                                                        crate::plan_guard::PlanStepVerdict::Halt { reason } => Some(reason),
+                                                                        crate::plan_guard::PlanStepVerdict::Continue => None,
+                                                                    }
+                                                                };
                                                                 self.observer.record(ns.clone());
                                                                 last_snap = Some(ns);
-                                                                exec_gate.note_dom_refreshed();
+                                                                if !exec.snapshot_reused {
+                                                                    exec_gate.note_dom_refreshed();
+                                                                }
+                                                                if let Some(reason) = halt {
+                                                                    all_ok = false;
+                                                                    recovery_note = format!(
+                                                                        "[SCENE CHANGE]: Halted remaining reflex steps after '{}': {reason}. Inspect the current UI and continue cleanly.",
+                                                                        sa.step.tool
+                                                                    );
+                                                                    break;
+                                                                }
                                                             }
                                                         }
                                                         Err(err) => {
@@ -3384,11 +3648,33 @@ impl AgentHarness {
                                                     continue 'planning;
                                                 }
                                                 if all_ok {
-                                                    final_success = true;
-                                                    final_summary = done_summary.unwrap_or_else(|| {
+                                                    let summary = done_summary.unwrap_or_else(|| {
                                                         if last_out.is_empty() { "Done".into() } else { last_out }
                                                     });
-                                                    break;
+                                                    // Batch-inline done summary:
+                                                    // same guard as top-level.
+                                                    match done_reject(
+                                                        &mut evidence,
+                                                        &input.text,
+                                                        &summary,
+                                                        crate::plan_guard::goal_is_highlight_only(&input.text),
+                                                    ) {
+                                                        DoneVerdict::Reject(reason) => {
+                                                            last_action_report = summary;
+                                                            recovery_note = reason;
+                                                        }
+                                                        DoneVerdict::Exhausted(reason) => {
+                                                            final_success = false;
+                                                            verification_state = VerificationState::Uncertain;
+                                                            final_summary = reason;
+                                                            break;
+                                                        }
+                                                        DoneVerdict::Allow => {
+                                                            final_success = true;
+                                                            final_summary = summary;
+                                                            break;
+                                                        }
+                                                    }
                                                 }
                                             }
                                             buadive_providers::ReflexDecision::Confirm(sa) => {
@@ -3406,7 +3692,55 @@ impl AgentHarness {
                                                 let zero_retry = reflex_approval
                                                     .as_deref()
                                                     .is_some_and(crate::consent::is_zero_retry_label);
-                                                let approved = if cfg.confirm_dialog_enabled {
+                                                let close = reflex_approval
+                                                    .as_deref()
+                                                    .is_some_and(crate::consent::is_close_label);
+                                                // Zero-retry / duplicate-close
+                                                // pre-check before consent (see
+                                                // planner path): never ask
+                                                // approval for an action that
+                                                // can never dispatch. Confirm
+                                                // minted a fresh revision after
+                                                // consent with no duplicate-close
+                                                // check at all, so a second
+                                                // close escaped through it.
+                                                let duplicate_close_hold = exec_gate.duplicate_close_reason(
+                                                    &run_id, &sa.step.tool, &sa.step.args, close,
+                                                );
+                                                if let Some(reason) = duplicate_close_hold {
+                                                    recovery_note = format!(
+                                                        "[DUPLICATE-CLOSE HOLD]: {reason}"
+                                                    );
+                                                }
+                                                // A correction queued during
+                                                // inference fences the confirm
+                                                // before consent is shown.
+                                                let mut steer_fenced = peek_steer_fences(&mut steer_peek, &input);
+                                                if steer_fenced {
+                                                    recovery_note = "[STEER FENCE]: The user changed the request, so this step was not dispatched. Plan again from the current screen.".into();
+                                                }
+                                                let zero_retry_hold = if zero_retry {
+                                                    exec_gate.zero_retry_reason(
+                                                        &run_id,
+                                                        &sa.step.tool,
+                                                        &sa.step.args,
+                                                        None,
+                                                        last_snap.as_ref().map(|snap| snap.window.hwnd),
+                                                    )
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(reason) = zero_retry_hold {
+                                                    recovery_note = format!(
+                                                        "[ZERO-RETRY HOLD]: {reason} Do NOT plan this action again; verify from the screen whether it landed and finish or ask."
+                                                    );
+                                                }
+                                                let approved = if zero_retry_hold.is_some()
+                                                    || duplicate_close_hold.is_some()
+                                                    || steer_fenced
+                                                {
+                                                    false
+                                                } else if cfg.confirm_dialog_enabled {
                                                     let mut shown = sa.step.args.clone();
                                                     if let Some(label) = &reflex_approval {
                                                         shown["name"] = label.clone().into();
@@ -3427,6 +3761,14 @@ impl AgentHarness {
                                                 } else {
                                                     true
                                                 };
+                                                // A correction spoken while
+                                                // the consent dialog waited
+                                                // fences the approved step.
+                                                if approved && peek_steer_fences(&mut steer_peek, &input) {
+                                                    steer_fenced = true;
+                                                    recovery_note = "[STEER FENCE]: The user changed the request while consent was waiting, so this step was not dispatched. Plan again from the current screen.".into();
+                                                }
+                                                let approved = approved && !steer_fenced;
                                                 let reflex_win = last_snap.as_ref().map(|s| WindowBinding {
                                                     hwnd: s.window.hwnd,
                                                     process_name: s.window.process_name.clone(),
@@ -3449,6 +3791,7 @@ impl AgentHarness {
                                                         reflex_win.as_ref(),
                                                         true,
                                                         zero_retry,
+                                                        close,
                                                     )
                                                 } else {
                                                     GateVerdict::HoldAuthorizationRequired {
@@ -3469,6 +3812,7 @@ impl AgentHarness {
                                                         .await
                                                     {
                                                         steps_taken += 1;
+                                                        evidence.note_model_tool(&sa.step.tool);
                                                         if !input.is_final {
                                                             // Same partial-speech rule
                                                             // as the reflex batch: an
@@ -3490,6 +3834,13 @@ impl AgentHarness {
                                                         }
                                                         break;
                                                     }
+                                                } else if zero_retry_hold.is_some()
+                                                    || duplicate_close_hold.is_some()
+                                                    || steer_fenced
+                                                {
+                                                    // Recovery note already set;
+                                                    // fall through to the planner
+                                                    // without a dialog or dispatch.
                                                 } else if !approved {
                                                     final_summary = "Cancelled consequential action".into();
                                                     break;
@@ -3812,6 +4163,10 @@ impl AgentHarness {
             self.traces.update_attempt(&run_id, attempt_id, |s| {
                 AttemptSpan::record_earliest(&mut s.planner_request_ms, planner_req_ms);
             });
+            // A planner turn saw the current screen and dispatch
+            // report: it begins a fresh close epoch. Reflex/local
+            // dispatch revisions minted earlier do not.
+            exec_gate.begin_fresh_plan();
             let turn_plan_rev = exec_gate.next_plan_revision();
             let stream_enabled = cfg.streaming_execution
                 && ProviderEngine::capabilities(&cfg.provider).supports_streaming_actions;
@@ -4011,7 +4366,7 @@ impl AgentHarness {
             let mut last_streamed_sig: Option<u64> = None;
             const MAX_STREAMED_CHAIN: usize = 4;
             let mut streamed_in_turn = 0usize;
-            let mut stream_order_held = false;
+            let mut stream_order = StreamOrder::default();
             #[cfg(target_os = "linux")]
             let mut early = EarlySteps::default();
             let mut stream_guard = crate::plan_guard::WindowPinnedStreamGuard::new(
@@ -4059,7 +4414,7 @@ impl AgentHarness {
                         // Never execute a later step (`seq > held`) out of order during streaming
                         // once an earlier non-speculative step in the same batch has been held
                         // (e.g. holding `click("Account menu")` #1 must NOT let `scroll` #7 run first!).
-                        if s_act.seq != 9001 && stream_order_held {
+                        if !stream_order.allows(s_act.seq) {
                             continue;
                         }
                         #[cfg(target_os = "linux")]
@@ -4087,9 +4442,7 @@ impl AgentHarness {
                             // streaming and are only blocked afterwards.
                             || progress.repeat_block(&s_act.step).is_some()
                         {
-                            if s_act.seq != 9001 {
-                                stream_order_held = true;
-                            }
+                            stream_order.note_skipped(s_act.seq);
                             continue;
                         }
                         // Deduplicate identical consecutive streamed actions (e.g. duplicate switch_tab
@@ -4100,6 +4453,7 @@ impl AgentHarness {
                                 &s_act.step.args,
                             ) {
                                 if thought_nav_dedup.lock().as_deref() == Some(dk.as_str()) {
+                                    stream_order.note_skipped(s_act.seq);
                                     continue;
                                 }
                             }
@@ -4110,6 +4464,7 @@ impl AgentHarness {
                         // disguise a consecutive duplicate.
                         let s_sig = Progress::action_key(&s_act.step);
                         if !game_direction && last_streamed_sig == Some(s_sig) {
+                            stream_order.note_skipped(s_act.seq);
                             continue;
                         }
                         // Safe early streaming dispatch (DIVE2.md §3): executes validated complete
@@ -4124,9 +4479,13 @@ impl AgentHarness {
                         let (ready, bound, current) = if is_mutating_desktop_tool(&s_act.step.tool) {
                             if !model_ready || (cfg.confirm_dialog_enabled && self.executor
                                 .approval_label(&s_act.step.tool, &s_act.step.args, last_snap.as_ref()).is_some()) {
+                                stream_order.note_skipped(s_act.seq);
                                 continue;
                             }
-                            let Some(snap) = last_snap.as_ref() else { continue; };
+                            let Some(snap) = last_snap.as_ref() else {
+                                stream_order.note_skipped(s_act.seq);
+                                continue;
+                            };
                             let expected = WindowBinding {
                                 hwnd: snap.window.hwnd,
                                 process_name: snap.window.process_name.clone(),
@@ -4135,19 +4494,25 @@ impl AgentHarness {
                             if expected.hwnd == 0 || expected.hwnd != stream_guard.pinned_hwnd()
                                 || task_record.bound_target.as_ref().filter(|t| t.valid)
                                     .is_some_and(|t| !t.to_window_binding().matches(&expected)) {
+                                stream_order.note_skipped(s_act.seq);
                                 continue;
                             }
                             let Ok(Ok(w)) = tokio::time::timeout(
                                 Duration::from_millis(150), self.executor.uia.foreground_window_info()
-                            ).await else { continue; };
+                            ).await else {
+                                stream_order.note_skipped(s_act.seq);
+                                continue;
+                            };
                             if game_direction && (!directions.load(std::sync::atomic::Ordering::Acquire)
                                 || !crate::linux_gameplay::same_window(&snap.window, &w)
                                 || buadive_cursor::confirm_dialog_hwnd() != 0
                                 || self.hub.is_paused() || !steer_rx.is_empty()) {
+                                stream_order.note_skipped(s_act.seq);
                                 continue;
                             }
                             let live = WindowBinding { hwnd: w.hwnd, process_name: w.process_name, title: w.title };
                             if self.hub.is_cancelled() || live.hwnd == 0 || !expected.matches(&live) {
+                                stream_order.note_skipped(s_act.seq);
                                 continue;
                             }
                             (early_stream_provider_ready(true, model_ready), Some(expected), Some(live))
@@ -4169,12 +4534,23 @@ impl AgentHarness {
                             None,
                         );
                         // D4.1 §4: Re-check intent generation right before streamed native dispatch!
+                        // A correction queued while the model streamed
+                        // (or a prior streamed step executed) fences
+                        // this dispatch too: the select above prefers
+                        // streamed actions over the steer receiver, so
+                        // without the peek a stale step could win the
+                        // race repeatedly. The main receiver still
+                        // applies the steer after the turn.
+                        if peek_steer_fences(&mut steer_peek, &planned_for) {
+                            plan_revised = true;
+                        }
                         if plan_revised
                             || exec_gate.check_intent_generation(
                                 turn_intent_gen,
                                 self.hub.intent_generation(),
                             ) != GateVerdict::Allow
                         {
+                            stream_order.note_skipped(s_act.seq);
                             continue;
                         }
                         let verdict = exec_gate.check_and_commit(&DispatchCheck {
@@ -4262,14 +4638,8 @@ impl AgentHarness {
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     verification_state = if exec.observed_effect { VerificationState::Verified }
                                         else { VerificationState::Executed };
-                                    model_executed_actions += 1;
                                 }
-                                if is_non_nav_interaction_tool(&exec.tool) {
-                                    non_nav_actions_executed += 1;
-                                }
-                                if matches!(exec.tool.as_str(), "annotate_screen" | "highlight") {
-                                    annotation_succeeded = true;
-                                }
+                                evidence.note_model_tool(&exec.tool);
                                 if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
@@ -4300,6 +4670,10 @@ impl AgentHarness {
                                 streamed_batch_reports.push(format!("- {} failed: {err}. Refresh before retrying.", s_act.step.tool));
                                 plan_revised = true;
                             }
+                        } else {
+                            // Gate-held streamed step: later streamed
+                            // steps hold for the in-order final batch.
+                            stream_order.note_skipped(s_act.seq);
                         }
                     }
                     _ = &mut slow_turn, if !slow_shown => {
@@ -4322,6 +4696,9 @@ impl AgentHarness {
                     }
                     ev_res = steer_rx.recv() => {
                         if self.hub.is_cancelled() {
+                            // Ack at receipt, before the 800ms
+                            // provider-cancel await below.
+                            self.live_status.write().acknowledge_stop();
                             let _ = tokio::time::timeout(
                                 std::time::Duration::from_millis(800),
                                 providers.cancel_inflight(&cfg.provider),
@@ -4359,7 +4736,29 @@ impl AgentHarness {
                                 };
                                 let correction = !unchanged_end && is_explicit_correction(&ev.text);
                                 let same_session = ev.session.is_some() && ev.session == input.session;
+                                // Instant ack at steer receipt, routed
+                                // first (route is sync): publish BEFORE
+                                // any 800ms provider-cancel await, but
+                                // ack what the steer IS. A discard/drop
+                                // phrase acked as the new goal left the
+                                // notch showing "forget the previous
+                                // one" as the task during cancel drain.
                                 if let Some(change) = agenda::route(&input, &ev) {
+                                    if !unchanged_end {
+                                        let mut live = self.live_status.write();
+                                        match &change {
+                                            Change::Stop => live.acknowledge_stop(),
+                                            Change::Interrupt(_) | Change::Replace(_) => {
+                                                live.acknowledge_steer(&ev.text)
+                                            }
+                                            Change::Discard
+                                            | Change::DropPrevious
+                                            | Change::DropOriginal
+                                            | Change::Finished => {
+                                                live.acknowledge_heard(&ev.text)
+                                            }
+                                        }
+                                    }
                                     // D4.1 §4: Publish latest intent generation BEFORE awaiting provider cancel!
                                     self.hub.bump_intent_generation();
                                     transition = Some(change);
@@ -4376,6 +4775,11 @@ impl AgentHarness {
                                 // must never invalidate a usable answer or replay a tool.
                                 if !unchanged_end {
                                     self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    // Ack the cumulative goal, not the
+                                    // fragment: acking ev.text first
+                                    // left status/goal disagreeing.
+                                    // Still before any cancel await.
+                                    self.live_status.write().acknowledge_steer(&input.text);
                                     interrupted_by_steer = Some(input.clone());
                                 }
                                 // Streamed actions already ran, so keep this turn and its reports.
@@ -4692,11 +5096,11 @@ impl AgentHarness {
                     }
                     // Reject unverified "Highlighted ..." claims when the user asked to highlight/annotate
                     // and `annotate_screen` was NOT actually executed in this task!
-                    if !annotation_succeeded
-                        && !reminded_annotate
+                    if !evidence.annotation_succeeded
+                        && !evidence.reminded_annotate
                         && crate::plan_guard::goal_is_highlight_only(&input.text)
                     {
-                        reminded_annotate = true;
+                        evidence.reminded_annotate = true;
                         self.traces.push_event(
                             &run_id,
                             TraceEvent::new(
@@ -4907,72 +5311,46 @@ impl AgentHarness {
                             continue;
                         }
                     }
-                    if model_executed_actions == 0
-                        && unexecuted_done_rejects == 0
-                        && !self.hub.is_cancelled()
-                        && should_reject_unexecuted_done(&input.text, &summary)
-                    {
-                        unexecuted_done_rejects += 1;
-                        recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
-                        self.traces.push_event(
-                            &run_id,
-                            TraceEvent::new(
-                                step,
-                                TraceEventKind::LocalDecision,
-                                "Rejected 0-action hallucinated done",
-                                &recovery_note,
-                            ),
-                        );
-                        continue;
-                    }
-                    if non_nav_actions_executed == 0
-                        && (model_executed_actions > 0 || local_actions_count > 0)
-                        && premature_done_rejects == 0
-                        && !self.hub.is_cancelled()
-                        && should_reject_nav_only_done(&input.text, &summary)
-                    {
-                        premature_done_rejects += 1;
-                        recovery_note = "[PREMATURE DONE REJECTED]: You only navigated/opened the page so far — the remaining user actions (typing, clicking, scrolling, highlighting, drawing, or dragging) have NOT executed yet! Execute them on the live screen now before calling done.".into();
-                        self.traces.push_event(
-                            &run_id,
-                            TraceEvent::new(
-                                step,
-                                TraceEventKind::LocalDecision,
-                                "Rejected nav-only premature done",
-                                &recovery_note,
-                            ),
-                        );
-                        continue;
-                    }
-                    if !annotation_succeeded
-                        && premature_done_rejects < 2
-                        && !self.hub.is_cancelled()
-                        && should_reject_missing_highlight_done(&input.text, &summary)
-                    {
-                        premature_done_rejects += 1;
-                        recovery_note = "[HIGHLIGHT NOT DRAWN YET]: The user explicitly asked to highlight/annotate on screen, and no `annotate_screen` call has succeeded yet! Call `annotate_screen` with an actual UIA `id`/`name` or converted screen coordinates `(x,y,width,height)` inside `WIN` bounds now before calling done.".into();
-                        self.traces.push_event(
-                            &run_id,
-                            TraceEvent::new(
-                                step,
-                                TraceEventKind::LocalDecision,
-                                "Rejected done before successful annotate_screen",
-                                &recovery_note,
-                            ),
-                        );
-                        continue;
+                    if !self.hub.is_cancelled() {
+                        match done_reject(
+                            &mut evidence,
+                            &input.text,
+                            &summary,
+                            crate::plan_guard::goal_is_highlight_only(&input.text),
+                        ) {
+                            DoneVerdict::Reject(reason) => {
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        TraceEventKind::LocalDecision,
+                                        "Rejected premature done",
+                                        &reason,
+                                    ),
+                                );
+                                recovery_note = reason;
+                                continue;
+                            }
+                            DoneVerdict::Exhausted(reason) => {
+                                final_success = false;
+                                verification_state = VerificationState::Uncertain;
+                                final_summary = reason;
+                                break;
+                            }
+                            DoneVerdict::Allow => {}
+                        }
                     }
                     // Anti-false-"not on screen" check: before letting the model claim a requested
                     // document/file/control is missing when it only saw truncated UIA text, grab ONE
                     // fast 480p Set-of-Mark screenshot + deep 160-node UIA scan to verify visually!
-                    if missing_visual_checks == 0
+                    if evidence.missing_visual_checks == 0
                         && !text_only
                         && !saw_visual_on_last_turn
                         && pinned_hwnd.is_none()
                         && !self.hub.is_cancelled()
                         && should_visually_verify_missing_claim(&summary)
                     {
-                        missing_visual_checks += 1;
+                        evidence.missing_visual_checks += 1;
                         #[cfg(target_os = "linux")]
                         if let Some(c) = &self.executor.cursor { c.hide(); }
                         if let Ok(deep) = self.executor.uia.snapshot_foreground(160).await {
@@ -5183,21 +5561,23 @@ impl AgentHarness {
                     // instead of believing the whole plan landed. 256 is
                     // far above real batches (drawing sweeps included).
                     const MAX_BATCH_STEPS: usize = 256;
+                    let mut batch_dropped_steps = 0usize;
                     if batch_steps.len() > MAX_BATCH_STEPS {
                         let dropped = batch_steps.len() - MAX_BATCH_STEPS;
+                        batch_dropped_steps = dropped;
                         batch_steps.truncate(MAX_BATCH_STEPS);
                         deferred_premature_done = Some(format!(
                             "the plan had {dropped} step(s) beyond the {MAX_BATCH_STEPS}-step batch limit that were NOT run. Re-observe and emit only the remaining steps."
                         ));
                     }
-                    if premature_done_rejects < 2 {
+                    if evidence.strip_rejects < 2 {
                         if let Some(reason) = should_strip_premature_batch_done(
                             &batch_steps,
                             &input.text,
-                            non_nav_actions_executed > 0,
+                            &evidence,
                         ) {
                             batch_steps.pop();
-                            premature_done_rejects += 1;
+                            evidence.strip_rejects += 1;
                             self.traces.push_event(
                                 &run_id,
                                 TraceEvent::new(
@@ -5249,7 +5629,8 @@ impl AgentHarness {
                                 true
                             } else {
                                 let next = &batch_steps[i + 1];
-                                if next.tool == "done" && input.is_final {
+                                if next.tool == "done" && input.is_final
+                                    && !inline_done_has_unrun_remainder(i + 1, batch_len, batch_dropped_steps) {
                                     // Batch terminates immediately on the next step — never waste
                                     // 450–1950ms on a CV + UIA snapshot that gets discarded!
                                     return false;
@@ -5316,8 +5697,9 @@ impl AgentHarness {
                                 let curr_mutates = matches!(
                                     batch_steps[i].tool.as_str(),
                                     "click" | "click_number" | "hotkey" | "press" | "key"
+                                        | "press_key" | "keypress" | "hold_key" | "escape"
                                         | "type_text" | "toggle" | "select" | "expand"
-                                        | "drag_drop" | "scroll"
+                                        | "drag" | "drag_drop" | "scroll"
                                 );
                                 let next_coordinate_only = (next.args.get("x").is_some()
                                     || next.args.get("x1").is_some())
@@ -5345,7 +5727,7 @@ impl AgentHarness {
                                 let next_mutates = matches!(
                                     next.tool.as_str(),
                                     "click" | "click_number" | "hotkey" | "press" | "key"
-                                        | "press_key" | "keypress" | "hold_key" | "type_text"
+                                        | "press_key" | "keypress" | "hold_key" | "escape" | "type_text"
                                         | "toggle" | "select" | "expand" | "drag" | "drag_drop"
                                         | "scroll" | "clipboard_write" | "clipboard_copy_files"
                                 );
@@ -5516,6 +5898,23 @@ impl AgentHarness {
                             break;
                         }
                         if planned.tool == "done" {
+                            if inline_done_has_unrun_remainder(idx, batch_len, batch_dropped_steps) {
+                                // Steps after this done (or truncated
+                                // beyond the batch cap) have not run:
+                                // claiming success would silently drop
+                                // them. Skip the claim, execute the
+                                // remainder in order, and let the
+                                // planner finish from fresh state.
+                                let unrun = batch_len - idx - 1 + batch_dropped_steps;
+                                let reason = format!(
+                                    "inline done ignored: {unrun} planned step(s) had not run yet. Re-observe and finish the remaining steps before calling done."
+                                );
+                                deferred_premature_done = Some(match deferred_premature_done.take() {
+                                    Some(prev) => format!("{prev} Also: {reason}"),
+                                    None => reason,
+                                });
+                                continue;
+                            }
                             if continuous_mode && !self.hub.is_cancelled() {
                                 recovery_note = "Continuous mode is active until the user says stop — do NOT call done; call wait({\"ms\":15000,\"until_change\":true}) to watch for the next reply!".into();
                                 break;
@@ -5601,17 +6000,38 @@ impl AgentHarness {
                                 }
                                 break 'planning;
                             }
-                            // Reject hallucinated 0-action `done` on cheap low-reasoning models when
-                            // the user explicitly asked for interactive UI actions (click/scroll/type/
-                            // draw/paste/copy) and the model has executed ZERO desktop actions yet.
-                            if model_executed_actions == 0
-                                && unexecuted_done_rejects == 0
-                                && !self.hub.is_cancelled()
-                                && should_reject_unexecuted_done(&input.text, &final_summary)
-                            {
-                                unexecuted_done_rejects += 1;
-                                recovery_note = "You have NOT executed any UI actions yet (0 clicks/scrolls/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into();
-                                break;
+                            // Same guards as a top-level done: inline
+                            // done used to skip placeholder/highlight/
+                            // nav-only checks entirely.
+                            if !self.hub.is_cancelled() {
+                                match done_reject(
+                                    &mut evidence,
+                                    &input.text,
+                                    &final_summary,
+                                    crate::plan_guard::goal_is_highlight_only(&input.text),
+                                ) {
+                                    DoneVerdict::Reject(reason) => {
+                                        self.traces.push_event(
+                                            &run_id,
+                                            TraceEvent::new(
+                                                step,
+                                                TraceEventKind::LocalDecision,
+                                                "Rejected premature inline done",
+                                                &reason,
+                                            ),
+                                        );
+                                        recovery_note = reason;
+                                        break;
+                                    }
+                                    DoneVerdict::Exhausted(reason) => {
+                                        final_success = false;
+                                        verification_state = VerificationState::Uncertain;
+                                        final_summary = reason;
+                                        aborted = true;
+                                        break;
+                                    }
+                                    DoneVerdict::Allow => {}
+                                }
                             }
                             // If a canvas visual review admits an uncolored/unfinished part while we still
                             // have polish budget left, reject premature `done` and finish it cleanly!
@@ -5854,6 +6274,9 @@ impl AgentHarness {
                         let zero_retry = approval
                             .as_deref()
                             .is_some_and(crate::consent::is_zero_retry_label);
+                        let close = approval
+                            .as_deref()
+                            .is_some_and(crate::consent::is_close_label);
                         #[cfg(target_os = "linux")]
                         let zero_retry = zero_retry && !repeat_game;
                         // Consequential authorization for the gate below is
@@ -5862,6 +6285,56 @@ impl AgentHarness {
                         // never a default-true from an absent draft.
                         let mut consent_cleared =
                             approval.is_none() || !cfg.confirm_dialog_enabled;
+                        // Zero-retry / duplicate-close pre-check
+                        // BEFORE the consent dialog: a re-planned
+                        // send/delete the gate already dispatched
+                        // can never run again, so asking the user
+                        // to approve it loops consent -> hold ->
+                        // re-plan -> consent. Dialog off still gets
+                        // the explicit hold note, not a generic
+                        // gate reason the planner retries against.
+                        if let Some(reason) = exec_gate.duplicate_close_reason(
+                            &run_id, &planned.tool, &planned.args, close,
+                        ) {
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::LocalDecision,
+                                    "Duplicate-close hold before consent",
+                                    reason,
+                                ),
+                            );
+                            recovery_note = format!("[DUPLICATE-CLOSE HOLD]: {reason}");
+                            break;
+                        }
+                        if zero_retry {
+                            if let Some(reason) = exec_gate.zero_retry_reason(
+                                &run_id,
+                                &planned.tool,
+                                &planned.args,
+                                task_record
+                                    .bound_target
+                                    .as_ref()
+                                    .filter(|t| t.valid)
+                                    .map(|t| t.window_hwnd),
+                                last_snap.as_ref().map(|snap| snap.window.hwnd),
+                            ) {
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        TraceEventKind::LocalDecision,
+                                        "Zero-retry hold before consent",
+                                        reason,
+                                    ),
+                                );
+                                recovery_note = format!(
+                                    "[ZERO-RETRY HOLD]: {reason} Do NOT plan this action again; verify from the screen whether it landed and finish or ask."
+                                );
+                                break;
+                            }
+                        }
                         if let Some(label) = approval.filter(|_| cfg.confirm_dialog_enabled) {
                             {
                                 let mut shown = planned.args.clone();
@@ -6023,6 +6496,9 @@ impl AgentHarness {
                                     if zero_retry {
                                         exec_gate.mark_consequential_attempt(&dispatch);
                                     }
+                                    if close {
+                                        exec_gate.mark_close_attempt(&dispatch);
+                                    }
                                 }
                                 GateVerdict::RejectStaleGeneration { .. }
                                 | GateVerdict::RejectStaleIntentGeneration { .. } => {
@@ -6111,6 +6587,7 @@ impl AgentHarness {
                             match repeated {
                                 Some(Ok(n)) => {
                                     local_actions_count += n;
+                                    evidence.note_local(n);
                                     final_summary = format!("Stopped after {n} taps because the cookie count stopped changing.");
                                 }
                                 Some(Err(e)) => final_summary = format!("Stopped tapping. {e}"),
@@ -6242,14 +6719,8 @@ impl AgentHarness {
                                 if is_mutating_desktop_tool(&exec.tool) {
                                     verification_state = if exec.observed_effect { VerificationState::Verified }
                                         else { VerificationState::Executed };
-                                    model_executed_actions += 1;
                                 }
-                                if is_non_nav_interaction_tool(&exec.tool) {
-                                    non_nav_actions_executed += 1;
-                                }
-                                if matches!(exec.tool.as_str(), "annotate_screen" | "highlight") {
-                                    annotation_succeeded = true;
-                                }
+                                evidence.note_model_tool(&exec.tool);
                                 if exec.observed_effect && !first_effect_recorded {
                                     first_effect_recorded = true;
                                     let e_ms = started.elapsed().as_millis() as u64;
@@ -6614,7 +7085,7 @@ impl AgentHarness {
         // no mutating desktop action occurred, e.g. read-only answers / list_apps).
         if final_success
             && verification_state == VerificationState::Executed
-            && model_executed_actions == 0 && local_actions_count == 0
+            && evidence.model_actions == 0 && evidence.local_actions == 0
         {
             verification_state = VerificationState::Verified;
         }
@@ -6751,6 +7222,14 @@ impl AgentHarness {
             steps_taken,
             cancel_epoch,
             pending_tasks: if self.hub.is_cancelled() { Vec::new() } else { pending },
+            evidence: if self.hub.is_cancelled() {
+                agenda::DoneEvidence::default()
+            } else {
+                evidence
+            },
+            // Marks survive even a cancelled run: Stop after a Send
+            // dispatched does not un-send it.
+            consequential_marks: exec_gate.consequential_marks(),
             task_record: if self.hub.is_cancelled() { None } else { Some(task_record) },
             total_ms,
         })
@@ -6975,6 +7454,28 @@ fn steer_fences_reflex(input: &SteerEvent, ev: &SteerEvent) -> bool {
         || (ev.is_final && !incoming.starts_with(active))
 }
 
+/// Drain a peek receiver and report whether any queued steer
+/// fences work planned for `planned_for`. Used at every dispatch
+/// point that follows an await the steer could have arrived
+/// during — consent dialogs, reflex batch steps, streamed actions,
+/// local dispatch — so a correction spoken meanwhile never races
+/// a stale dispatch. The peek never steals from the main
+/// receiver, which still applies the steer on the next round; a
+/// lagged peek may have missed a correction, so it fences too.
+fn peek_steer_fences(
+    peek: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+    planned_for: &SteerEvent,
+) -> bool {
+    let mut fenced = false;
+    loop {
+        match peek.try_recv() {
+            Ok(ev) => fenced |= steer_fences_reflex(planned_for, &ev),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => return true,
+            Err(_) => return fenced,
+        }
+    }
+}
+
 enum ReflexRace<T> {
     Done(T),
     Cancelled,
@@ -6995,20 +7496,9 @@ async fn race_reflex_inference<F: std::future::Future>(
     input: &SteerEvent,
 ) -> ReflexRace<F::Output> {
     // A fencing steer queued before inference started (during prompt
-    // build) fences before any dispatch; a lagged peek may have
-    // missed one, so it fences too rather than guessing.
-    loop {
-        match peek.try_recv() {
-            Ok(ev) => {
-                if steer_fences_reflex(input, &ev) {
-                    return ReflexRace::Steer;
-                }
-            }
-            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
-                return ReflexRace::Steer;
-            }
-            Err(_) => break,
-        }
+    // build) fences before any dispatch.
+    if peek_steer_fences(peek, input) {
+        return ReflexRace::Steer;
     }
     tokio::pin!(fut);
     let mut steer_open = true;
@@ -7174,7 +7664,28 @@ fn is_explicit_correction(text: &str) -> bool {
     ]
     .iter()
     .any(|p| text.starts_with(p) || lower.starts_with(p))
-        || lower.split_whitespace().any(|w| matches!(w, "mat" | "मत"))
+        // Hindi prohibition shapes only (verb + mat, mat + verb,
+        // Devanagari), mirroring revises_plan: the English noun in
+        // "click the mat" is not a correction and must not fence
+        // or replace the active task.
+        || {
+            let toks: Vec<&str> = lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .collect();
+            const NEG: &[&str] = &["mat", "nahi", "nahin", "मत", "नहीं"];
+            const HINDI_VERB: &[&str] = &[
+                "karo", "kar", "bhejo", "bhejna", "kholo", "kholna", "dabao", "band",
+                "भेजो", "करो", "खोलो", "बंद", "दबाओ",
+            ];
+            toks.iter().any(|w| matches!(*w, "मत" | "नहीं"))
+                || toks.windows(2).any(|w| {
+                    (NEG.contains(&w[0])
+                        && (HINDI_VERB.contains(&w[1])
+                            || matches!(w[1], "click" | "send" | "open" | "close")))
+                        || (HINDI_VERB.contains(&w[0]) && NEG.contains(&w[1]))
+                })
+        }
 }
 
 fn merge_voice_clauses(existing: &str, addition: &str) -> String {
@@ -7894,6 +8405,37 @@ fn exact_duplicate_in_goal(snap: &UiSnapshot, goal: &str) -> Option<String> {
     None
 }
 
+/// Streamed-batch order fence: once any streamed step is skipped
+/// (held by a guard, deduplicated, gate-rejected), every later
+/// streamed step must hold too — executing seq 3 while seq 2 was
+/// held runs the plan out of order, and the final batch replay is
+/// the only in-order path for the remainder. The thought-speculative
+/// seq 9001 bypasses, as before.
+#[derive(Default)]
+struct StreamOrder {
+    held: bool,
+}
+
+impl StreamOrder {
+    fn allows(&self, seq: u64) -> bool {
+        seq == 9001 || !self.held
+    }
+
+    fn note_skipped(&mut self, seq: u64) {
+        if seq != 9001 {
+            self.held = true;
+        }
+    }
+}
+
+/// An inline `done` is terminal only when nothing planned remains
+/// unrun: steps after it in the batch, or steps the batch cap
+/// truncated away, would otherwise be silently dropped while the
+/// run claims success.
+fn inline_done_has_unrun_remainder(idx: usize, batch_len: usize, dropped: usize) -> bool {
+    idx + 1 < batch_len || dropped > 0
+}
+
 /// Bound idle planning, including alternation between the same few actions.
 /// A productive task can keep working across provider context rollovers.
 #[derive(Default)]
@@ -8101,6 +8643,11 @@ impl Progress {
             if self.passive_streak == Self::PASSIVE_BUDGET + 1 {
                 self.passive_escalation_pending = true;
             }
+        } else {
+            // An intervening action breaks the observation streak,
+            // proven or not: the budget counts consecutive passive
+            // turns, not passive turns since the last success.
+            self.passive_streak = 0;
         }
         if proven {
             self.unproven_repeat = 0;
@@ -8371,6 +8918,71 @@ fn hindi_corrections_and_action_goals_fence_like_english() {
     assert!(!is_explicit_correction("chrome kholo"));
     assert!(should_reject_unexecuted_done("tab band karo", "Tab band kar diya."));
     assert!(goal_requires_post_nav_action("youtube kholo aur scroll karo"));
+    // The English noun "mat" is not the Hindi prohibition: it must
+    // not fence/replace the active task like "bhejo mat" does.
+    assert!(!is_explicit_correction("click the mat"));
+    assert!(!is_explicit_correction("open the mat file"));
+    assert!(is_explicit_correction("click mat karo"));
+    assert!(is_explicit_correction("mat bhejo"));
+}
+
+#[test]
+fn passive_streak_counts_only_consecutive_observations() {
+    // An intervening (even unproven) action breaks the observation
+    // streak: inspect x3, click, inspect is not 4 passive turns in
+    // a row and must not escalate.
+    let inspect = PlannedStep { tool: "inspect".into(), args: serde_json::json!({}) };
+    let click = PlannedStep { tool: "click".into(), args: serde_json::json!({"id": "e1"}) };
+    let mut progress = Progress::default();
+    for _ in 0..Progress::PASSIVE_BUDGET {
+        progress.observe(&inspect, false);
+    }
+    progress.observe(&click, false);
+    progress.observe(&inspect, false);
+    assert!(!progress.take_passive_escalation());
+}
+
+#[test]
+fn local_game_actions_and_snippet_are_done_evidence() {
+    // Local gameplay/tap counts are real key/click interaction, not
+    // navigation: a finished game must not be rejected nav-only.
+    let mut ev = agenda::DoneEvidence::default();
+    ev.note_local(5);
+    assert_eq!(
+        done_reject(&mut ev, "Play Tetris and click start", "Played.", false),
+        DoneVerdict::Allow
+    );
+    // Snippet already counted post-nav; it must also count as an
+    // executed desktop action, not half-evidence.
+    let mut ev = agenda::DoneEvidence::default();
+    ev.note_model_tool("snippet");
+    assert_eq!(
+        done_reject(&mut ev, "Snippet the chart and click it", "Captured.", false),
+        DoneVerdict::Allow
+    );
+}
+
+#[test]
+fn inline_done_with_unrun_remainder_is_not_terminal() {
+    assert!(inline_done_has_unrun_remainder(1, 3, 0), "steps after done");
+    assert!(inline_done_has_unrun_remainder(255, 256, 10), "truncated steps");
+    assert!(!inline_done_has_unrun_remainder(2, 3, 0), "terminal done");
+    assert!(!inline_done_has_unrun_remainder(0, 1, 0), "done alone");
+}
+
+#[test]
+fn skipped_streamed_step_holds_later_streamed_steps() {
+    // A gate-held/deduplicated streamed step must hold every later
+    // streamed step (final batch replays in order); only the
+    // thought-speculative seq bypasses, as before.
+    let mut order = StreamOrder::default();
+    assert!(order.allows(2));
+    order.note_skipped(2);
+    assert!(!order.allows(3));
+    assert!(order.allows(9001));
+    let mut order = StreamOrder::default();
+    order.note_skipped(9001);
+    assert!(order.allows(1));
 }
 
 #[cfg(test)]
@@ -8814,37 +9426,37 @@ mod tests {
         let send = serde_json::json!({"id": "e5"});
         let rev = gate.next_plan_revision();
         assert_eq!(
-            commit_reflex_step(&mut gate, "r", rev, 1, 0, 0, 0, 0, "click", &send, Some(&win), true, true),
+            commit_reflex_step(&mut gate, "r", rev, 1, 0, 0, 0, 0, "click", &send, Some(&win), true, true, false),
             GateVerdict::Allow
         );
         // Re-planned by the planner (fresh seq/revision): held.
         let rev2 = gate.next_plan_revision();
         assert!(matches!(
-            commit_reflex_step(&mut gate, "r", rev2, 1, 0, 0, 0, 0, "click", &send, Some(&win), true, true),
+            commit_reflex_step(&mut gate, "r", rev2, 1, 0, 0, 0, 0, "click", &send, Some(&win), true, true, false),
             GateVerdict::HoldUncertainDelivery { .. }
         ));
         // A different control still runs; a cancel during reflex
         // inference fences dispatch entirely.
         let other = serde_json::json!({"id": "e6"});
         assert_eq!(
-            commit_reflex_step(&mut gate, "r", rev2, 2, 0, 0, 0, 0, "click", &other, Some(&win), true, false),
+            commit_reflex_step(&mut gate, "r", rev2, 2, 0, 0, 0, 0, "click", &other, Some(&win), true, false, false),
             GateVerdict::Allow
         );
         let third = serde_json::json!({"id": "e7"});
         assert!(matches!(
-            commit_reflex_step(&mut gate, "r", rev2, 3, 0, 1, 0, 0, "click", &third, Some(&win), true, false),
+            commit_reflex_step(&mut gate, "r", rev2, 3, 0, 1, 0, 0, "click", &third, Some(&win), true, false, false),
             GateVerdict::RejectStaleGeneration { .. }
         ));
         // A reflex navigation raises the barrier for later targeted
         // steps in the same batch, like a planner navigation.
         let nav = serde_json::json!({"url": "https://example.com"});
         assert_eq!(
-            commit_reflex_step(&mut gate, "r", rev2, 4, 0, 0, 0, 0, "open_url", &nav, Some(&win), true, false),
+            commit_reflex_step(&mut gate, "r", rev2, 4, 0, 0, 0, 0, "open_url", &nav, Some(&win), true, false, false),
             GateVerdict::Allow
         );
         let stale = serde_json::json!({"id": "e9"});
         assert!(matches!(
-            commit_reflex_step(&mut gate, "r", rev2, 5, 0, 0, 0, 0, "click", &stale, Some(&win), true, false),
+            commit_reflex_step(&mut gate, "r", rev2, 5, 0, 0, 0, 0, "click", &stale, Some(&win), true, false, false),
             GateVerdict::HoldNavigationBarrier { .. }
         ));
     }
@@ -9294,6 +9906,21 @@ mod tests {
         hub.send(SteerEvent::voice_final("open paint", 2));
         let raced = race_reflex_inference(async { 7 }, &hub, &mut peek, &input).await;
         assert!(matches!(raced, ReflexRace::Steer));
+
+        // Consent/batch fence: a correction queued while a consent
+        // dialog or a prior batch step was awaited fences the next
+        // dispatch, without stealing it from the main receiver; an
+        // additive partial does not.
+        let hub = SteeringHub::new();
+        let mut main_rx = hub.subscribe();
+        let mut peek = main_rx.resubscribe();
+        hub.send(SteerEvent::voice_partial("open calculator please", "please", 3));
+        assert!(!super::peek_steer_fences(&mut peek, &input));
+        hub.send(SteerEvent::voice_partial("no, open paint", "no, open paint", 3));
+        assert!(super::peek_steer_fences(&mut peek, &input));
+        let mut drained = Vec::new();
+        while let Ok(ev) = main_rx.try_recv() { drained.push(ev.text); }
+        assert_eq!(drained, ["open calculator please", "no, open paint"]);
 
         // No interruption: the inference result passes through.
         let hub = SteeringHub::new();
@@ -9753,7 +10380,7 @@ mod tests {
     }
 }
 
-fn is_mutating_desktop_tool(tool: &str) -> bool {
+pub(crate) fn is_mutating_desktop_tool(tool: &str) -> bool {
     !matches!(
         tool,
         "done"
@@ -9772,10 +10399,15 @@ fn is_mutating_desktop_tool(tool: &str) -> bool {
     )
 }
 
-fn is_non_nav_interaction_tool(tool: &str) -> bool {
+pub(crate) fn is_non_nav_interaction_tool(tool: &str) -> bool {
+    // Every spelling that really interacts past navigation:
+    // badge clicks, the whole key family, highlight (annotate's
+    // alias) and window close were missing, so a finished task
+    // was falsely rejected as nav-only.
     matches!(
         tool,
         "click"
+            | "click_number"
             | "type_text"
             | "clipboard_write"
             | "clipboard_copy_files"
@@ -9784,10 +10416,18 @@ fn is_non_nav_interaction_tool(tool: &str) -> bool {
             | "drag_drop"
             | "draw_strokes"
             | "hotkey"
+            | "press"
+            | "key"
+            | "press_key"
+            | "keypress"
+            | "hold_key"
+            | "escape"
             | "annotate_screen"
+            | "highlight"
             | "toggle"
             | "select"
             | "expand"
+            | "window_control"
             | "snippet"
     )
 }
@@ -9875,41 +10515,124 @@ fn should_reject_nav_only_done(goal: &str, summary: &str) -> bool {
     goal_requires_post_nav_action(goal)
 }
 
-/// Strips a premature inline `{"tool":"done"}` at the end of a `steps` batch when:
-/// 1. The batch ran an observation tool (`screenshot`/`inspect`/`list_files`/`read_file`/etc.)
-///    whose output the model hasn't even seen yet, OR
-/// 2. The batch ONLY navigated (`open_url`/`switch_tab`/`open_app`/...) while NO content/UI
-///    interaction has run yet and the user's goal explicitly requires post-navigation work!
+/// Verdict of the done-claim guard. `Reject` sends the planner
+/// back to work; `Exhausted` means a guard's bounded reject budget
+/// is spent and the claim is STILL unsupported — the run ends
+/// honestly incomplete instead of looping forever or, as before,
+/// soft-failing the false claim into a success.
+#[derive(Debug, PartialEq, Eq)]
+enum DoneVerdict {
+    Allow,
+    Reject(String),
+    Exhausted(String),
+}
+
+/// The one done-claim guard every completion path shares:
+/// top-level `{"done":...}`, batch-inline `{"tool":"done"}` and
+/// reflex done summaries. Inline/reflex done used to skip the
+/// placeholder, highlight and nav-only checks, so the same false
+/// claim was rejected or accepted depending on spelling. Budgets
+/// live in the task's evidence: each guard rejects a bounded
+/// number of times per task, then reports `Exhausted`.
+fn done_reject(
+    evidence: &mut agenda::DoneEvidence,
+    goal: &str,
+    summary: &str,
+    highlight_only: bool,
+) -> DoneVerdict {
+    if is_placeholder_done(summary) {
+        return DoneVerdict::Reject(format!(
+            "Invalid placeholder summary '{}'. Execute the remaining tool actions for goal \"{goal}\" and only return a real verified summary once ALL parts of the goal are finished.",
+            summary.trim()
+        ));
+    }
+    if highlight_only && !evidence.annotation_succeeded && !evidence.reminded_annotate {
+        evidence.reminded_annotate = true;
+        return DoneVerdict::Reject(format!(
+            "[VERIFY]: You have NOT called `annotate_screen` yet for \"{goal}\"! NEVER claim to have highlighted something without drawing it. Call `annotate_screen` on the matching UIA `id` right now."
+        ));
+    }
+    if evidence.model_actions == 0
+        && evidence.local_actions == 0
+        && should_reject_unexecuted_done(goal, summary)
+    {
+        if evidence.unexecuted_rejects == 0 {
+            evidence.unexecuted_rejects += 1;
+            return DoneVerdict::Reject("You have NOT executed any UI actions yet (0 clicks/scrolls/pastes/edits ran). NEVER claim actions were completed without calling the tools first — emit the actual tool calls for the user's goal now!".into());
+        }
+        return DoneVerdict::Exhausted(format!(
+            "I could not verify that \"{goal}\" was done — no desktop actions executed for it, so I am not claiming success."
+        ));
+    }
+    if evidence.non_nav_actions == 0
+        && (evidence.model_actions > 0 || evidence.local_actions > 0)
+        && should_reject_nav_only_done(goal, summary)
+    {
+        if evidence.premature_rejects == 0 {
+            evidence.premature_rejects += 1;
+            return DoneVerdict::Reject("[PREMATURE DONE REJECTED]: You only navigated/opened the page so far — the remaining user actions (typing, clicking, scrolling, highlighting, drawing, or dragging) have NOT executed yet! Execute them on the live screen now before calling done.".into());
+        }
+        return DoneVerdict::Exhausted(format!(
+            "I only navigated toward \"{goal}\" and could not verify the remaining actions happened, so I am not claiming success."
+        ));
+    }
+    if !evidence.annotation_succeeded
+        && should_reject_missing_highlight_done(goal, summary)
+    {
+        if evidence.highlight_rejects < 2 {
+            evidence.highlight_rejects += 1;
+            return DoneVerdict::Reject("[HIGHLIGHT NOT DRAWN YET]: The user explicitly asked to highlight/annotate on screen, and no `annotate_screen` call has succeeded yet! Call `annotate_screen` with an actual UIA `id`/`name` or converted screen coordinates `(x,y,width,height)` inside `WIN` bounds now before calling done.".into());
+        }
+        return DoneVerdict::Exhausted(format!(
+            "I could not draw the requested highlight for \"{goal}\", so I am not claiming it was highlighted."
+        ));
+    }
+    DoneVerdict::Allow
+}
+
+/// Strips a premature inline `{"tool":"done"}` at the end of a
+/// `steps` batch before it runs: an observation whose output the
+/// model has not seen, or any claim `done_reject` would reject
+/// once the preceding steps are counted as this task's evidence
+/// (0-action, nav-only, missing highlight, placeholder). The
+/// execution-time `done_reject` remains the authority when the
+/// strip budget is exhausted.
 fn should_strip_premature_batch_done(
     batch_steps: &[PlannedStep],
     goal: &str,
-    prior_non_nav_actions: bool,
+    evidence: &agenda::DoneEvidence,
 ) -> Option<String> {
-    if batch_steps.len() < 2 || batch_steps.last()?.tool != "done" {
+    let last = batch_steps.last()?;
+    if last.tool != "done" {
         return None;
     }
     let preceding = &batch_steps[..batch_steps.len() - 1];
-    let has_observation = preceding.iter().any(|s| {
-        matches!(s.tool.as_str(), "screenshot" | "inspect")
-    });
-    if has_observation {
+    if preceding
+        .iter()
+        .any(|s| matches!(s.tool.as_str(), "screenshot" | "inspect"))
+    {
         return Some(
             "Your batch included an observation tool (screenshot/inspect) before inline done — you must read its output first.".into(),
         );
     }
-    let has_nav = preceding.iter().any(|s| {
-        matches!(
-            s.tool.as_str(),
-            "open_url" | "switch_tab" | "open_app" | "open_path" | "window_control" | "focus_window"
-        )
-    });
-    let has_interaction = preceding.iter().any(|s| is_non_nav_interaction_tool(&s.tool));
-    if has_nav && !has_interaction && !prior_non_nav_actions && goal_requires_post_nav_action(goal) {
-        return Some(
-            "Your batch only navigated/opened the page and prematurely appended done before executing the remaining user actions.".into(),
-        );
+    let summary = last
+        .args
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Completed.");
+    let mut prospective = evidence.clone();
+    for step in preceding {
+        prospective.note_model_tool(&step.tool);
     }
-    None
+    match done_reject(
+        &mut prospective,
+        goal,
+        summary,
+        crate::plan_guard::goal_is_highlight_only(goal),
+    ) {
+        DoneVerdict::Allow => None,
+        DoneVerdict::Reject(reason) | DoneVerdict::Exhausted(reason) => Some(reason),
+    }
 }
 
 /// Detects when a low-reasoning model claims `done` with 0 executed desktop actions
@@ -9939,6 +10662,20 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         return false;
     }
     let low = goal.to_ascii_lowercase();
+    // A wh-question asks for information, not desktop action, even
+    // when it names an action verb ("What can you draw?"). An
+    // imperative clause joined to it ("...and click Issues") is
+    // still an action goal.
+    {
+        let first = low.split_whitespace().next().unwrap_or("");
+        let first = first.trim_matches(|c: char| !c.is_alphanumeric());
+        if matches!(first, "what" | "how" | "which" | "where" | "when" | "why" | "who")
+            && !low.contains(" and ")
+            && !low.contains(',')
+        {
+            return false;
+        }
+    }
     let reply_only_opt_out = [
         "no desktop action",
         "no actions needed",
@@ -9950,7 +10687,7 @@ fn should_reject_unexecuted_done(goal: &str, summary: &str) -> bool {
         "what's on",
         "what is open",
     ];
-    if reply_only_opt_out.iter().any(|p| low.contains(p)) {
+    if !low.contains(" and ") && reply_only_opt_out.iter().any(|p| low.contains(p)) {
         return false;
     }
     // Only let "without clicking" / "don't click" opt out when NO other visual/UI action
@@ -10077,7 +10814,7 @@ fn strips_premature_inline_done_after_navigation_or_observation() {
             mk("done", serde_json::json!({"summary": "Opened doc and wrote bullets."})),
         ],
         "Open a new Google Doc (docs.new) and write a 3-bullet summary of BUA Dive.",
-        false
+        &agenda::DoneEvidence::default()
     ).is_some());
 
     // Demo 2 failure: switch_tab("YouTube") + done when user asked to click avatar & scroll!
@@ -10087,7 +10824,7 @@ fn strips_premature_inline_done_after_navigation_or_observation() {
             mk("done", serde_json::json!({"summary": "Scrolled accounts list."})),
         ],
         "Open YouTube, click my profile avatar, open Switch account, and scroll through the accounts list.",
-        false
+        &agenda::DoneEvidence::default()
     ).is_some());
 
     // Demo 1 waste: observation tool (screenshot/inspect) followed by inline done!
@@ -10097,7 +10834,7 @@ fn strips_premature_inline_done_after_navigation_or_observation() {
             mk("done", serde_json::json!({"summary": "Done"})),
         ],
         "Highlight how many stars it has.",
-        true
+        &agenda::DoneEvidence::default()
     ).is_some());
 
     // Legit 1-shot navigation (no post-nav interaction asked): MUST NOT strip!
@@ -10107,7 +10844,7 @@ fn strips_premature_inline_done_after_navigation_or_observation() {
             mk("done", serde_json::json!({"summary": "Searched MrBeast on YouTube."})),
         ],
         "Open YouTube and search MrBeast",
-        false
+        &agenda::DoneEvidence::default()
     ).is_none());
 
     // Legit complete batch with actual typing + done: MUST NOT strip!
@@ -10117,7 +10854,7 @@ fn strips_premature_inline_done_after_navigation_or_observation() {
             mk("done", serde_json::json!({"summary": "Wrote 3 bullets."})),
         ],
         "Open docs.new and write a 3-bullet summary.",
-        false
+        &agenda::DoneEvidence::default()
     ).is_none());
 }
 
@@ -10142,6 +10879,17 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
     assert!(!should_reject_unexecuted_done(
         "What's on screen right now?",
         "GitHub is open."
+    ));
+    // Capability/information questions name action verbs without
+    // requesting the action; the soft-fail budget used to mask
+    // this misclassification by accepting the second done claim.
+    assert!(!should_reject_unexecuted_done(
+        "What can you draw?",
+        "I can draw houses, diagrams and charts."
+    ));
+    assert!(should_reject_unexecuted_done(
+        "What is open, and click Issues",
+        "Clicked Issues."
     ));
     assert!(!should_reject_unexecuted_done(
         "Open Paint",
@@ -10545,4 +11293,188 @@ fn standby_session_prewarm_waits_for_rollover_window() {
     for turn in 6..=10 {
         assert!(should_prewarm_standby_session(turn, 7));
     }
+}
+
+#[test]
+fn steer_ack_lands_at_receipt_not_after_cancel_await() {
+    // The notch must show the new goal the moment a steer is
+    // received, before the up-to-800ms provider-cancel await: the
+    // old goal/thinking caption sitting there reads as deafness.
+    let mut live = LiveStatus { running: true, ..Default::default() };
+    live.set_goal("open calculator");
+    live.activity = Activity::Thinking;
+    live.thinking_text = "Planning the next step…".into();
+    live.status_text = "Step 3 · Thinking".into();
+    live.acknowledge_steer("no, open paint token=supersecretvalue");
+    assert_eq!(live.activity, Activity::Reading);
+    assert!(live.goal.contains("open paint"), "{}", live.goal);
+    assert!(!live.goal.contains("supersecretvalue"), "{}", live.goal);
+    assert!(live.status_text.contains("Heard"), "{}", live.status_text);
+    assert!(!live.status_text.contains("supersecretvalue"), "{}", live.status_text);
+    assert!(live.thinking_text.is_empty());
+    live.acknowledge_stop();
+    assert!(live.status_text.contains("Stopping"), "{}", live.status_text);
+}
+
+#[test]
+fn done_evidence_is_task_owned_across_pause_and_replace() {
+    // Run-scoped counters killed the 0-action guard after the first
+    // task in a run: task 2 could claim done with zero actions.
+    // Evidence belongs to the task, rides in Paused, and a fresh
+    // task starts empty.
+    let mut first = agenda::DoneEvidence::default();
+    first.note_model_tool("click");
+    assert_eq!(done_reject(&mut first, "Click Issues", "Clicked Issues.", false), DoneVerdict::Allow);
+    // Pause task 1, run a detour with fresh evidence: its 0-action
+    // done is rejected even though task 1 acted.
+    let paused = std::mem::take(&mut first);
+    let mut detour = agenda::DoneEvidence::default();
+    assert!(matches!(done_reject(&mut detour, "Scroll down and click Issues", "Scrolled and clicked.", false), DoneVerdict::Reject(_)));
+    // The reject budget is the detour's own: a second claim is
+    // Exhausted (honest incomplete), never a soft-fail success.
+    assert!(matches!(done_reject(&mut detour, "Scroll down and click Issues", "Scrolled and clicked.", false), DoneVerdict::Exhausted(_)));
+    // Restoring task 1 restores its evidence, not the detour's.
+    let mut restored = paused;
+    assert_eq!(restored.model_actions, 1);
+    assert_eq!(done_reject(&mut restored, "Click Issues", "Clicked Issues.", false), DoneVerdict::Allow);
+}
+
+#[test]
+fn exhausted_done_evidence_budget_never_becomes_success() {
+    // Bounded reject budgets exist so the planner cannot loop
+    // forever, but exhausting one must not turn a false done claim
+    // into a success: the second 0-action claim is still not done.
+    let mut ev = agenda::DoneEvidence::default();
+    assert!(matches!(done_reject(&mut ev, "Scroll down and click Issues", "Scrolled and clicked.", false), DoneVerdict::Reject(_)));
+    assert!(matches!(done_reject(&mut ev, "Scroll down and click Issues", "Scrolled and clicked.", false), DoneVerdict::Exhausted(_)),
+        "budget exhaustion soft-failed into an accepted done");
+    // Nav-only and missing-highlight budgets behave the same.
+    let mut nav = agenda::DoneEvidence::default();
+    nav.note_model_tool("open_url");
+    assert!(matches!(done_reject(&mut nav, "Open YouTube and click my avatar and scroll", "Opened and scrolled.", false), DoneVerdict::Reject(_)));
+    assert!(matches!(done_reject(&mut nav, "Open YouTube and click my avatar and scroll", "Opened and scrolled.", false), DoneVerdict::Exhausted(_)));
+    let mut hl = agenda::DoneEvidence::default();
+    hl.note_model_tool("click");
+    for _ in 0..2 {
+        assert!(matches!(done_reject(&mut hl, "Highlight how many stars it has", "Highlighted it.", false), DoneVerdict::Reject(_)));
+    }
+    assert!(matches!(done_reject(&mut hl, "Highlight how many stars it has", "Highlighted it.", false), DoneVerdict::Exhausted(_)));
+}
+
+#[test]
+fn batch_inline_done_gets_the_top_level_guards() {
+    // Inline {"tool":"done"} used to skip placeholder, highlight
+    // and nav-only guards that top-level {"done":...} enforces.
+    let mk = |tool: &str, args: serde_json::Value| PlannedStep { tool: tool.into(), args };
+    let fresh = agenda::DoneEvidence::default();
+    // Lone inline done and wait+done are 0-action claims.
+    assert!(should_strip_premature_batch_done(
+        &[mk("done", serde_json::json!({"summary": "Clicked Issues."}))],
+        "Click Issues", &fresh).is_some());
+    assert!(should_strip_premature_batch_done(
+        &[mk("wait", serde_json::json!({"ms": 100})),
+          mk("done", serde_json::json!({"summary": "Clicked Issues."}))],
+        "Click Issues", &fresh).is_some());
+    // Placeholder summary never ends a batch.
+    assert!(should_strip_premature_batch_done(
+        &[mk("click", serde_json::json!({"name": "Issues"})),
+          mk("done", serde_json::json!({"summary": "..."}))],
+        "Click Issues", &fresh).is_some());
+    // Clicking is not highlighting; annotating is.
+    assert!(should_strip_premature_batch_done(
+        &[mk("click", serde_json::json!({"name": "Stars"})),
+          mk("done", serde_json::json!({"summary": "Highlighted the star count."}))],
+        "Highlight how many stars it has", &fresh).is_some());
+    assert!(should_strip_premature_batch_done(
+        &[mk("annotate_screen", serde_json::json!({"name": "Stars"})),
+          mk("done", serde_json::json!({"summary": "Highlighted the star count."}))],
+        "Highlight how many stars it has", &fresh).is_none());
+    // Execution-time guard (strip budget exhausted) still rejects
+    // nav-only and missing-highlight inline done.
+    let mut nav_only = agenda::DoneEvidence::default();
+    nav_only.note_model_tool("open_url");
+    assert!(matches!(done_reject(&mut nav_only,
+        "Open YouTube and click my avatar and scroll",
+        "Opened YouTube and scrolled.", false), DoneVerdict::Reject(_)));
+    let mut clicked = agenda::DoneEvidence::default();
+    clicked.note_model_tool("click");
+    assert!(matches!(done_reject(&mut clicked,
+        "Highlight how many stars it has",
+        "Highlighted the star count.", true), DoneVerdict::Reject(_)));
+    let mut placeholder = agenda::DoneEvidence::default();
+    placeholder.note_model_tool("click");
+    assert!(matches!(done_reject(&mut placeholder, "Click Issues", "...", false), DoneVerdict::Reject(_)));
+}
+
+#[test]
+fn steer_ack_clears_stale_tool_and_draft_and_heard_keeps_the_goal() {
+    // Ack cleared thinking/caption but left row-3 tool text and the
+    // old draft on the notch: the user heard "Heard" over a stale
+    // tool caption from the superseded goal. A discard/drop steer
+    // ("forget the previous one") must ack without becoming the goal.
+    let mut live = LiveStatus { running: true, ..Default::default() };
+    live.set_goal("open calculator");
+    live.tool_text = "Clicking Equals…".into();
+    live.draft_text = "The answer is".into();
+    live.acknowledge_heard("forget the previous one");
+    assert_eq!(live.goal, "open calculator");
+    assert!(live.status_text.contains("forget the previous one"), "{}", live.status_text);
+    assert!(live.tool_text.is_empty());
+    assert!(live.draft_text.is_empty());
+    live.tool_text = "Clicking Equals…".into();
+    live.draft_text = "The answer is".into();
+    live.acknowledge_steer("no, open paint");
+    assert!(live.tool_text.is_empty());
+    assert!(live.draft_text.is_empty());
+    live.tool_text = "Clicking Equals…".into();
+    live.draft_text = "The answer is".into();
+    live.acknowledge_stop();
+    assert!(live.tool_text.is_empty());
+    assert!(live.draft_text.is_empty());
+}
+
+#[test]
+fn done_evidence_counts_only_desktop_effect_and_strip_budget_is_separate() {
+    // Irrelevant denylist tools (memory_save, badge overlay, cursor
+    // move, clearing annotations) used to count as model actions and
+    // immunize a 0-action done claim for a click goal.
+    for tool in ["memory_save", "show_numbers", "hide_numbers", "relative_move",
+                 "clear_annotations", "inspect", "screenshot", "wait"] {
+        let mut ev = agenda::DoneEvidence::default();
+        ev.note_model_tool(tool);
+        assert_eq!(ev.model_actions, 0, "{tool} counted as done-evidence");
+        assert!(matches!(done_reject(&mut ev, "Click Issues", "Clicked Issues.", false), DoneVerdict::Reject(_)),
+            "{tool} immunized a 0-action done");
+    }
+    // Real post-nav tools the non-nav list missed must count, or a
+    // finished task is falsely rejected as nav-only.
+    for tool in ["click_number", "press_key", "key", "hold_key", "highlight", "window_control"] {
+        let mut ev = agenda::DoneEvidence::default();
+        ev.note_model_tool("open_url");
+        ev.note_model_tool(tool);
+        assert!(ev.non_nav_actions > 0, "{tool} not counted post-nav");
+        assert_eq!(done_reject(&mut ev,
+            "Open YouTube and click my avatar and scroll",
+            "Opened YouTube and clicked.", false), DoneVerdict::Allow, "{tool}");
+    }
+    // Local execution is evidence too: a local click satisfies the
+    // 0-action guard, a local navigation alone does not satisfy a
+    // post-nav goal.
+    let mut local_click = agenda::DoneEvidence::default();
+    local_click.note_local_tool("click_number");
+    assert_eq!(done_reject(&mut local_click, "Click Issues", "Clicked Issues.", false), DoneVerdict::Allow);
+    let mut local_nav = agenda::DoneEvidence::default();
+    local_nav.note_local_tool("open_url");
+    assert!(matches!(done_reject(&mut local_nav,
+        "Open YouTube and click my avatar and scroll",
+        "Opened YouTube and scrolled.", false), DoneVerdict::Reject(_)));
+    // Stripping a premature inline done must not burn the nav-only
+    // reject budget: [open_url, done] stripped twice, then a bare
+    // done claim is still nav-only and still rejected once.
+    let mut ev = agenda::DoneEvidence::default();
+    ev.note_model_tool("open_url");
+    ev.strip_rejects = 2;
+    assert!(matches!(done_reject(&mut ev,
+        "Open YouTube and click my avatar and scroll",
+        "Opened YouTube and scrolled.", false), DoneVerdict::Reject(_)));
 }
