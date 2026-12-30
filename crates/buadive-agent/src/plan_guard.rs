@@ -196,6 +196,47 @@ pub fn verify_step_postcondition(
         };
     }
 
+    // Unexpected scene change: a step that was not supposed to
+    // navigate switched the window/process/document anyway (a
+    // plain button that opened another app, a click that followed
+    // a redirect, the user switching tabs). Every remaining step
+    // was planned against the old scene — its ids, names and
+    // coordinates now point at whatever the new scene put there —
+    // so halt and re-plan from the live screen. Intentional
+    // navigation (open/switch/enter/link/tab/menu targets) may
+    // change the scene: its follow-ups were planned for the new one.
+    if !is_final_step {
+        if let Some(before) = before {
+            let doc_url = |snap: &UiSnapshot| {
+                snap.nodes.iter().find(|n| n.role == "doc")
+                    .and_then(|n| n.value.as_deref())
+                    .map(str::to_string)
+            };
+            let scene_changed = (before.window.hwnd != 0
+                && after.window.hwnd != 0
+                && before.window.hwnd != after.window.hwnd)
+                || (!before.window.process_name.is_empty()
+                    && !after.window.process_name.is_empty()
+                    && !before.window.process_name.eq_ignore_ascii_case(&after.window.process_name))
+                || matches!((doc_url(before), doc_url(after)), (Some(a), Some(b)) if a != b);
+            let expected_change = step_can_change_window(step)
+                || matches!(step.tool.as_str(),
+                    "click" | "click_number" | "toggle" | "select" | "expand")
+                    && before.find_node(
+                        step.args.get("id").and_then(|v| v.as_str()),
+                        step.args.get("name").and_then(|v| v.as_str()),
+                    ).is_some_and(|n| matches!(n.role.as_str(), "link" | "tab" | "menu" | "combo"));
+            if scene_changed && !expected_change {
+                return PlanStepVerdict::Halt {
+                    reason: format!(
+                        "the scene changed unexpectedly after {} (now '{}'); remaining planned steps targeted the previous screen",
+                        step.tool, after.window.title
+                    ),
+                };
+            }
+        }
+    }
+
     let exp = StepExpectation::from_step(step);
     if exp.is_empty() {
         return PlanStepVerdict::Continue;
@@ -208,9 +249,8 @@ pub fn verify_step_postcondition(
     }
 
     if let Some(ref win_q) = exp.expect_window {
-        let q = win_q.to_ascii_lowercase();
-        let matched = after.window.title.to_ascii_lowercase().contains(&q)
-            || after.window.process_name.to_ascii_lowercase().contains(&q);
+        let matched = contains_ci(&after.window.title, win_q)
+            || contains_ci(&after.window.process_name, win_q);
         if !matched {
             return PlanStepVerdict::Halt {
                 reason: format!(
@@ -222,12 +262,11 @@ pub fn verify_step_postcondition(
     }
 
     if let Some(ref focus_q) = exp.expect_focus {
-        let q = focus_q.to_ascii_lowercase();
         let matched = after.nodes.iter().any(|n| {
             n.has_focus
-                && (n.name.to_ascii_lowercase().contains(&q)
-                    || n.role.eq_ignore_ascii_case(&q)
-                    || n.id.eq_ignore_ascii_case(&q))
+                && (contains_ci(&n.name, focus_q)
+                    || n.role.eq_ignore_ascii_case(focus_q)
+                    || n.id.eq_ignore_ascii_case(focus_q))
         });
         if !matched {
             return PlanStepVerdict::Halt {
@@ -456,6 +495,9 @@ pub fn step_can_change_window(step: &PlannedStep) -> bool {
     match step.tool.as_str() {
         "open_app" | "open_url" | "open_path" | "focus_window" | "window_control"
         | "switch_tab" => true,
+        // The escape tool dispatches a bare Escape, closing the
+        // menu/dialog downstream targets were planned inside.
+        "escape" => true,
         "hotkey" | "press" | "key" | "press_key" | "keypress" | "hold_key" => {
             // Same extraction as the executor/consent/gate: the array
             // and combo spellings execute identically, so they must
@@ -474,16 +516,19 @@ pub fn step_can_change_window(step: &PlannedStep) -> bool {
             // closing a menu/dialog — leaves downstream planned targets
             // stale until re-observed, exactly like ctrl+w.
             (parts.len() == 1
-                && matches!(parts[0], "win" | "super" | "meta" | "f5" | "enter" | "return" | "escape" | "esc"))
-                || (alt && (has("tab") || has("f4") || has("left") || has("right")))
+                && matches!(parts[0], "win" | "super" | "meta" | "lwin" | "f5" | "enter" | "return" | "escape" | "esc"))
+                || (alt && (has("tab") || has("f4") || has("left") || has("right") || has("home")))
                 || (cmd && (has("tab") || has("w") || has("t") || has("q") || has("[") || has("]")
                     || has("n") || has("o") || has("p") || has("enter") || has("return")))
                 || (ctrl && (has("w") || has("t") || has("l") || has("r") || has("tab")
                     || has("pageup") || has("pagedown") || has("n") || has("o") || has("p")
-                    || has("enter") || has("return")))
-                // Win/Super combos open shell surfaces (Explorer, Run,
-                // desktop, lock, task view) — any of them replaces the scene.
-                || ((has("win") || has("super")) && parts.len() > 1)
+                    || has("enter") || has("return")
+                    // Ctrl+digit switches browser tabs.
+                    || parts.iter().any(|p| p.len() == 1 && p.as_bytes()[0].is_ascii_digit())))
+                // Win/Super/Meta combos open shell surfaces (Explorer,
+                // Run, desktop, lock, task view) — any of them replaces
+                // the scene, exactly as the gate's nav barrier judges.
+                || ((has("win") || has("super") || has("meta") || has("lwin")) && parts.len() > 1)
         }
         // Submitting a search/message form navigates or replaces content.
         "type_text" => {
@@ -1173,6 +1218,56 @@ mod tests {
     }
 
     #[test]
+    fn postcondition_halts_on_unexpected_scene_change_mid_batch() {
+        // A plain in-place click that unexpectedly switches window or
+        // document leaves every remaining planned target stale: the
+        // batch must halt and re-plan, not click the old scene's ids
+        // and coordinates in the new scene.
+        let before = mk_snap(vec![btn("e1", "Next", None)], "Page One");
+        let step = PlannedStep { tool: "click".into(), args: json!({"id": "e1"}) };
+        let mut other_window = mk_snap(vec![btn("e1", "Next", None)], "Other App");
+        other_window.window.hwnd = 99;
+        other_window.window.process_name = "other.exe".into();
+        assert!(matches!(
+            verify_step_postcondition(&step, Some(&before), &other_window, false),
+            PlanStepVerdict::Halt { .. }
+        ), "window switch mid-batch must halt");
+        // Same window, new document (tab switch / navigation the step
+        // did not ask for): also a scene change.
+        let doc = |url: &str| UiNode {
+            id: "doc".into(), role: "doc".into(), value: Some(url.into()),
+            is_enabled: true, ..Default::default()
+        };
+        let before_doc = mk_snap(vec![btn("e1", "Next", None), doc("https://a.example/")], "A");
+        let after_doc = mk_snap(vec![btn("e1", "Next", None), doc("https://b.example/")], "B");
+        assert!(matches!(
+            verify_step_postcondition(&step, Some(&before_doc), &after_doc, false),
+            PlanStepVerdict::Halt { .. }
+        ), "document change mid-batch must halt");
+        // An intentional navigation step may change the scene; its
+        // follow-ups were planned for the new scene.
+        let nav = PlannedStep { tool: "open_url".into(), args: json!({"url": "https://b.example/"}) };
+        assert_eq!(
+            verify_step_postcondition(&nav, Some(&before_doc), &after_doc, false),
+            PlanStepVerdict::Continue
+        );
+        // Final step: nothing remains to go stale.
+        assert_eq!(
+            verify_step_postcondition(&step, Some(&before), &other_window, true),
+            PlanStepVerdict::Continue
+        );
+        // The escape tool and tab-switch chords replace the scene
+        // exactly like their hotkey spellings.
+        for step in [
+            PlannedStep { tool: "escape".into(), args: json!({}) },
+            PlannedStep { tool: "hotkey".into(), args: json!({"keys": "ctrl+2"}) },
+            PlannedStep { tool: "hotkey".into(), args: json!({"keys": "alt+home"}) },
+        ] {
+            assert!(step_can_change_window(&step), "{} {}", step.tool, step.args);
+        }
+    }
+
+    #[test]
     fn quick_click_without_any_snapshot_is_blind_and_nav_keys_hold_the_stream() {
         // No snapshot at all is the extreme of "unobserved target": the
         // wave3 rule must not pipeline blind just because snap is None.
@@ -1222,5 +1317,24 @@ mod tests {
         assert!(!can_quick_click_next(&dbl, &nxt, Some(&snap)));
         assert!(!can_quick_click_next(&plain, &rgt, Some(&snap)));
         assert!(!can_quick_click_next(&plain, &close, Some(&snap)));
+    }
+
+    #[test]
+    fn meta_chords_change_scene_and_expectations_match_unicode_case() {
+        // Meta/Win chords open shell surfaces exactly like win+ chords;
+        // the stream guard must not lag the gate's barrier list.
+        for keys in ["meta+d", "meta+e", "lwin+e", "lwin"] {
+            let step = PlannedStep { tool: "hotkey".into(), args: json!({"keys": keys}) };
+            assert!(step_can_change_window(&step), "{keys}");
+        }
+        // Romanian diacritic case is case, not a different window/control.
+        let mut node = btn("e1", "\u{0218}terge", None);
+        node.has_focus = true;
+        let after = mk_snap(vec![node], "Set\u{0103}ri - App");
+        let step = PlannedStep {
+            tool: "click".into(),
+            args: json!({"id": "e1", "expect_window": "set\u{0103}ri", "expect_focus": "\u{0219}terge"}),
+        };
+        assert_eq!(verify_step_postcondition(&step, None, &after, true), PlanStepVerdict::Continue);
     }
 }
