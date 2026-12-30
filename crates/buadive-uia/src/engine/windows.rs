@@ -1,8 +1,9 @@
 //! Windows UI Automation backend. Lives on the engine's worker thread.
 use super::{
-    is_browser_process, is_document_or_download_node, is_self_window, is_worth_showing,
-    is_zero_uia_gpu_process, rect_intersects_viewport, score_browser_tab_match, BrowserTabsCache,
-    NegativeCache, NodeFilter, ProcessNameCache, UiaActionResult, MAX_OPEN_WINDOWS,
+    bind_element, is_browser_process, is_document_or_download_node, is_self_window,
+    is_worth_showing, is_zero_uia_gpu_process, rect_intersects_viewport, score_browser_tab_match,
+    BrowserTabsCache, NegativeCache, NodeFilter, ProcessNameCache, UiaActionResult,
+    MAX_OPEN_WINDOWS,
 };
 use crate::chromium::wake_chromium_accessibility;
 use crate::types::{
@@ -67,6 +68,10 @@ impl Drop for ComGuard {
 
 pub(super) struct Backend {
     element_cache: HashMap<String, (IUIAutomationElement, Rect)>,
+    /// Generation for query-result ids (`q3_1`, `l4_2`, ...). Reusing
+    /// `q1` for every query silently rebound an id a caller still held
+    /// to a different element; generations make stale ids miss instead.
+    query_seq: u64,
     woken_hwnds: HashSet<isize>,
     tabs_cache: BrowserTabsCache,
     composer_rescue_miss: NegativeCache,
@@ -97,6 +102,7 @@ impl Backend {
         let cache_req = build_cache_request(&automation)?;
         Ok(Self {
             element_cache: HashMap::new(),
+            query_seq: 0,
             woken_hwnds: HashSet::new(),
             tabs_cache: BrowserTabsCache::new(),
             composer_rescue_miss: NegativeCache::new(Duration::from_secs(2)),
@@ -149,23 +155,32 @@ impl Backend {
         )
     }
 
+    fn next_query_prefix(&mut self, kind: &str) -> String {
+        self.query_seq += 1;
+        format!("{kind}{}_", self.query_seq)
+    }
+
     pub fn query_focused(&mut self) -> Result<Option<UiNode>> {
-        query_focused_element(&self.automation, &self.cache_req, &mut self.element_cache)
+        let prefix = self.next_query_prefix("qf");
+        query_focused_element(&self.automation, &self.cache_req, &mut self.element_cache, &prefix)
     }
 
     /// `0` queries the foreground window.
     pub fn query_controls(&mut self, hwnd: isize, roles: &[String], name_hint: Option<&str>, limit: usize) -> Result<Vec<UiNode>> {
         let h = or_foreground(hwnd);
-        query_controls_targeted(&self.automation, &self.cache_req, h, roles, name_hint, limit, &mut self.element_cache)
+        let prefix = self.next_query_prefix("q");
+        query_controls_targeted(&self.automation, &self.cache_req, h, roles, name_hint, limit, &mut self.element_cache, &prefix)
     }
 
     pub fn query_region(&mut self, hwnd: isize, region: Rect, limit: usize) -> Result<Vec<UiNode>> {
         let h = or_foreground(hwnd);
-        query_region_elements(&self.automation, &self.cache_req, h, region, limit, &mut self.element_cache)
+        let prefix = self.next_query_prefix("l");
+        query_region_elements(&self.automation, &self.cache_req, h, region, limit, &mut self.element_cache, &prefix)
     }
 
     pub fn expand_subtree(&mut self, id: &str, limit: usize) -> Result<Vec<UiNode>> {
-        expand_element_subtree(&self.automation, &self.cache_req, id, limit, &mut self.element_cache)
+        let prefix = self.next_query_prefix("s");
+        expand_element_subtree(&self.automation, &self.cache_req, id, limit, &mut self.element_cache, &prefix)
     }
 
     pub fn list_browser_tabs(&mut self, hwnd: isize) -> Result<Vec<BrowserTab>> {
@@ -270,6 +285,12 @@ fn capture_window_snapshot(
     tabs_cache: &mut BrowserTabsCache,
     composer_rescue_miss: &mut NegativeCache,
 ) -> Result<UiSnapshot> {
+    // A bound snapshot replaces the bindings from its first moment:
+    // early returns below (no window, zero-UIA GPU app, root failure)
+    // must not leave the previous window's `e1..` ids invocable
+    // against a snapshot that no longer contains them. Observe-only
+    // passes a scratch map, so this never touches live bindings.
+    element_cache.clear();
     let start = Instant::now();
     let open_windows = enumerate_visible_windows();
     let win_info = window_info_from_hwnd(hwnd, true);
@@ -329,7 +350,6 @@ fn capture_window_snapshot(
     let all_elements = unsafe { root.FindAllBuildCache(TreeScope_Subtree, &cond, cache_req) };
 
     let mut nodes: Vec<UiNode> = Vec::new();
-    element_cache.clear();
 
     let mut idx = 1usize;
     let mut hit_scan_cap = false;
@@ -351,7 +371,7 @@ fn capture_window_snapshot(
                 if !filter.admit(&node, &nodes) {
                     continue;
                 }
-                element_cache.insert(node.id.clone(), (elem, rect));
+                bind_element(element_cache, node.id.clone(), elem, rect);
                 nodes.push(node);
                 idx += 1;
             }
@@ -367,7 +387,7 @@ fn capture_window_snapshot(
                     .iter()
                     .any(|n| n.role == fnode.role && n.rect == fnode.rect && n.name == fnode.name);
                 if !already {
-                    element_cache.insert(fnode.id.clone(), (focused, frect));
+                    bind_element(element_cache, fnode.id.clone(), focused, frect);
                     nodes.push(fnode);
                     idx += 1;
                 }
@@ -400,7 +420,7 @@ fn capture_window_snapshot(
                             n.role == node.role && n.rect == node.rect && n.name == node.name
                         });
                         if !dup {
-                            element_cache.insert(node.id.clone(), (elem, rect));
+                            bind_element(element_cache, node.id.clone(), elem, rect);
                             nodes.push(node);
                             idx += 1;
                         }
@@ -441,7 +461,7 @@ fn capture_window_snapshot(
                             n.role == node.role && n.rect == node.rect && n.name == node.name
                         });
                         if !dup {
-                            element_cache.insert(node.id.clone(), (elem, rect));
+                            bind_element(element_cache, node.id.clone(), elem, rect);
                             nodes.push(node);
                             idx += 1;
                             rescued += 1;
@@ -763,87 +783,97 @@ fn exec_invoke(
     let (elem, rect) = cache
         .get(id)
         .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
-    // Set when the InvokePattern attempt ended indeterminately (spawn failure
-    // or the invoke thread died mid-call). Fallback patterns may still prove
-    // activation; if none do, the result is Unknown, never NotInvoked.
-    let mut invoke_unknown: Option<String> = None;
+    // Every activating pattern is bounded: an unbounded fallback on the
+    // worker hangs it behind a modal until the executor's reply timeout,
+    // which then double-acts with a hardware click. An Unknown from any
+    // pattern stops the chain — no second activation is ever attempted.
+    // Toggle is only a fallback when Invoke is *absent*: toggling after
+    // an invoke that may have fired would flip the state back.
+    let mut invoke_present = false;
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_InvokePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
-                // Bounded modal-safe invoke (inspired by vercel-labs/agent-desktop):
-                // if a button opens a blocking modal dialog, return cleanly after 450ms!
-                struct SendInvoke(IUIAutomationInvokePattern);
-                unsafe impl Send for SendInvoke {}
-                let wrapped = SendInvoke(pat);
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                match std::thread::Builder::new()
-                    .name("buadive-uia-invoke".into())
-                    .spawn(move || {
-                        let w = wrapped;
-                        let _ = tx.send(w.0.Invoke());
-                    }) {
-                    Ok(_) => match rx.recv_timeout(Duration::from_millis(450)) {
-                        Ok(Ok(())) => {
-                            return Ok(UiaActionResult::invoked(
-                                format!("Invoked {} via UIA InvokePattern", id),
-                                Some(rect.center()),
-                            ));
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            // The invoke may still fire (or already opened a
-                            // modal): Unknown. Do not try fallback patterns —
-                            // a second activation could double-act.
-                            return Ok(UiaActionResult::unknown(
-                                format!("UIA InvokePattern timed out for {}", id),
-                                Some(rect.center()),
-                            ));
-                        }
-                        Ok(Err(_)) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            invoke_unknown =
-                                Some(format!("UIA InvokePattern thread died for {}", id));
-                        }
-                    },
-                    Err(e) => {
-                        invoke_unknown =
-                            Some(format!("could not spawn UIA invoke thread for {}: {e}", id));
+                invoke_present = true;
+                let wrapped = SendPattern(pat);
+                match bounded_call("invoke", id, move || {
+                    let w = wrapped;
+                    w.0.Invoke()
+                }) {
+                    Bounded::Done(()) => {
+                        return Ok(UiaActionResult::invoked(
+                            format!("Invoked {} via UIA InvokePattern", id),
+                            Some(rect.center()),
+                        ));
                     }
+                    Bounded::Unknown(message) => {
+                        return Ok(UiaActionResult::unknown(message, Some(rect.center())));
+                    }
+                    Bounded::Refused(_) => {}
                 }
             }
         }
         if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
-                if pat.Select().is_ok() {
-                    return Ok(UiaActionResult::invoked(
-                        format!("Selected {} via UIA SelectionItemPattern", id),
-                        Some(rect.center()),
-                    ));
+                let wrapped = SendPattern(pat);
+                match bounded_call("select", id, move || {
+                    let w = wrapped;
+                    w.0.Select()
+                }) {
+                    Bounded::Done(()) => {
+                        return Ok(UiaActionResult::invoked(
+                            format!("Selected {} via UIA SelectionItemPattern", id),
+                            Some(rect.center()),
+                        ));
+                    }
+                    Bounded::Unknown(message) => {
+                        return Ok(UiaActionResult::unknown(message, Some(rect.center())));
+                    }
+                    Bounded::Refused(_) => {}
                 }
             }
         }
-        if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
-            if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
-                if pat.Toggle().is_ok() {
-                    return Ok(UiaActionResult::invoked(
-                        format!("Toggled {} via UIA TogglePattern", id),
-                        Some(rect.center()),
-                    ));
+        if !invoke_present {
+            if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
+                if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
+                    let wrapped = SendPattern(pat);
+                    match bounded_call("toggle", id, move || {
+                        let w = wrapped;
+                        w.0.Toggle()
+                    }) {
+                        Bounded::Done(()) => {
+                            return Ok(UiaActionResult::invoked(
+                                format!("Toggled {} via UIA TogglePattern", id),
+                                Some(rect.center()),
+                            ));
+                        }
+                        Bounded::Unknown(message) => {
+                            return Ok(UiaActionResult::unknown(message, Some(rect.center())));
+                        }
+                        Bounded::Refused(_) => {}
+                    }
                 }
             }
         }
         if let Ok(unk) = elem.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>() {
-                if pat.DoDefaultAction().is_ok() {
-                    return Ok(UiaActionResult::invoked(
-                        format!("Activated {} via LegacyIAccessible.DoDefaultAction", id),
-                        Some(rect.center()),
-                    ));
+                let wrapped = SendPattern(pat);
+                match bounded_call("legacy", id, move || {
+                    let w = wrapped;
+                    w.0.DoDefaultAction()
+                }) {
+                    Bounded::Done(()) => {
+                        return Ok(UiaActionResult::invoked(
+                            format!("Activated {} via LegacyIAccessible.DoDefaultAction", id),
+                            Some(rect.center()),
+                        ));
+                    }
+                    Bounded::Unknown(message) => {
+                        return Ok(UiaActionResult::unknown(message, Some(rect.center())));
+                    }
+                    Bounded::Refused(_) => {}
                 }
             }
         }
-    }
-    if let Some(message) = invoke_unknown {
-        return Ok(UiaActionResult::unknown(message, Some(rect.center())));
     }
     Ok(UiaActionResult::not_invoked(
         format!("Element {} has no direct invoke pattern; use coordinate click", id),
@@ -859,21 +889,98 @@ fn exec_set_value(
     let (elem, rect) = cache
         .get(id)
         .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
-    unsafe {
-        let _ = elem.SetFocus();
-        if let Ok(unk) = elem.GetCurrentPattern(UIA_ValuePatternId) {
-            if let Ok(pat) = unk.cast::<IUIAutomationValuePattern>() {
-                let bstr = BSTR::from(value);
-                if pat.SetValue(&bstr).is_ok() {
-                    return Ok(UiaActionResult::invoked(format!("Set value on {} via UIA ValuePattern", id), Some(rect.center())));
-                }
-            }
+    // Bounded and read back: SetValue returning S_OK is not proof the
+    // field took the text (Chromium stubs do exactly that), and an
+    // unbounded call can hang the worker behind a modal. Only a
+    // verified value counts as success; anything else falls back to
+    // real typing instead of silently leaving the box blank.
+    let wrapped = SendPattern(elem.clone());
+    let value = value.to_string();
+    let outcome = bounded_call("set_value", id, move || {
+        let w = wrapped;
+        unsafe {
+            let _ = w.0.SetFocus();
+            let unk = w.0.GetCurrentPattern(UIA_ValuePatternId)?;
+            let pat = unk.cast::<IUIAutomationValuePattern>()?;
+            pat.SetValue(&BSTR::from(value.as_str()))?;
+            let read_back = pat.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+            Ok(read_back == value || read_back.trim() == value.trim())
         }
+    });
+    Ok(match outcome {
+        Bounded::Done(true) => UiaActionResult::invoked(
+            format!("Set value on {} via UIA ValuePattern (verified)", id),
+            Some(rect.center()),
+        ),
+        Bounded::Done(false) | Bounded::Refused(_) => UiaActionResult::not_invoked(
+            format!("Focused {} (ValuePattern unavailable or unverified; use keyboard typing)", id),
+            Some(rect.center()),
+        ),
+        Bounded::Unknown(message) => UiaActionResult::unknown(message, Some(rect.center())),
+    })
+}
+
+/// Outcome of one bounded activating-pattern call.
+enum Bounded<T> {
+    /// Pattern returned success (with its verified result, if any).
+    Done(T),
+    /// Pattern definitively refused/errored, or the call could not even
+    /// be dispatched: a hardware fallback is safe.
+    Refused(String),
+    /// Call timed out or its thread died: it may already have fired (or
+    /// opened a modal). Never fall back to a second activation.
+    Unknown(String),
+}
+
+/// Run an activating UIA pattern call on a side thread with a 450ms
+/// modal bound. Unbounded pattern calls hang the worker until the
+/// executor's reply timeout, which surfaced as a plain error and a
+/// double-acting hardware-click fallback.
+fn bounded_call<T, F>(op: &str, id: &str, call: F) -> Bounded<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> windows::core::Result<T> + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    match std::thread::Builder::new()
+        .name(format!("buadive-uia-{op}"))
+        .spawn(move || {
+            let _ = tx.send(call());
+        }) {
+        Ok(_) => match rx.recv_timeout(Duration::from_millis(450)) {
+            Ok(Ok(value)) => Bounded::Done(value),
+            Ok(Err(e)) => Bounded::Refused(format!("{op} pattern refused for {id}: {e}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                Bounded::Unknown(format!("UIA {op} pattern timed out for {id}"))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Bounded::Unknown(format!("UIA {op} pattern thread died for {id}"))
+            }
+        },
+        // Never dispatched, so definitively not fired.
+        Err(e) => Bounded::Refused(format!("could not spawn UIA {op} thread for {id}: {e}")),
     }
-    Ok(UiaActionResult::not_invoked(
-        format!("Focused {} (ValuePattern unavailable; use keyboard typing)", id),
-        Some(rect.center()),
-    ))
+}
+
+/// COM pattern interfaces are apartment-bound pointers; the bounded call
+/// above moves one to a side thread exactly like the invoke path does.
+struct SendPattern<T>(T);
+unsafe impl<T> Send for SendPattern<T> {}
+
+fn bounded_pattern_result(
+    outcome: Bounded<()>,
+    done_message: String,
+    unavailable_message: String,
+    center: (i32, i32),
+) -> UiaActionResult {
+    match outcome {
+        Bounded::Done(()) => UiaActionResult::invoked(done_message, Some(center)),
+        Bounded::Refused(reason) => UiaActionResult::not_invoked(
+            format!("{unavailable_message} ({reason})"),
+            Some(center),
+        ),
+        Bounded::Unknown(message) => UiaActionResult::unknown(message, Some(center)),
+    }
 }
 
 fn exec_toggle(
@@ -886,8 +993,17 @@ fn exec_toggle(
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_TogglePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
-                pat.Toggle()?;
-                return Ok(UiaActionResult::invoked(format!("Toggled {}", id), Some(rect.center())));
+                let wrapped = SendPattern(pat);
+                let outcome = bounded_call("toggle", id, move || {
+                    let w = wrapped;
+                    w.0.Toggle()
+                });
+                return Ok(bounded_pattern_result(
+                    outcome,
+                    format!("Toggled {}", id),
+                    format!("TogglePattern unavailable on {}", id),
+                    rect.center(),
+                ));
             }
         }
     }
@@ -904,8 +1020,26 @@ fn exec_select(
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
-                pat.Select()?;
-                return Ok(UiaActionResult::invoked(format!("Selected {}", id), Some(rect.center())));
+                let wrapped = SendPattern(pat);
+                // Verified: Select() S_OK without the item becoming
+                // selected is a stub, not a selection.
+                let outcome = bounded_call("select", id, move || {
+                    let w = wrapped;
+                    w.0.Select()?;
+                    Ok(w.0.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(true))
+                });
+                return Ok(match outcome {
+                    Bounded::Done(true) => {
+                        UiaActionResult::invoked(format!("Selected {}", id), Some(rect.center()))
+                    }
+                    Bounded::Done(false) | Bounded::Refused(_) => UiaActionResult::not_invoked(
+                        format!("SelectionItemPattern did not select {}", id),
+                        Some(rect.center()),
+                    ),
+                    Bounded::Unknown(message) => {
+                        UiaActionResult::unknown(message, Some(rect.center()))
+                    }
+                });
             }
         }
     }
@@ -923,12 +1057,17 @@ fn exec_expand(
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_ExpandCollapsePatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationExpandCollapsePattern>() {
-                if expand {
-                    pat.Expand()?;
-                } else {
-                    pat.Collapse()?;
-                }
-                return Ok(UiaActionResult::invoked(format!("{} {}", if expand { "Expanded" } else { "Collapsed" }, id), Some(rect.center())));
+                let wrapped = SendPattern(pat);
+                let outcome = bounded_call("expand", id, move || {
+                    let w = wrapped;
+                    if expand { w.0.Expand() } else { w.0.Collapse() }
+                });
+                return Ok(bounded_pattern_result(
+                    outcome,
+                    format!("{} {}", if expand { "Expanded" } else { "Collapsed" }, id),
+                    format!("ExpandCollapsePattern unavailable on {}", id),
+                    rect.center(),
+                ));
             }
         }
     }
@@ -942,10 +1081,26 @@ fn exec_focus(
     let (elem, rect) = cache
         .get(id)
         .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
-    unsafe {
-        elem.SetFocus().context("Could not focus typing target")?;
-    }
-    Ok(UiaActionResult::invoked(format!("Focused {}", id), Some(rect.center())))
+    // Bounded and verified: SetFocus S_OK while keyboard focus stays
+    // elsewhere sends the following typing into the wrong field.
+    let wrapped = SendPattern(elem.clone());
+    let outcome = bounded_call("focus", id, move || {
+        let w = wrapped;
+        unsafe {
+            w.0.SetFocus()?;
+            Ok(w.0.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false))
+        }
+    });
+    Ok(match outcome {
+        Bounded::Done(true) => {
+            UiaActionResult::invoked(format!("Focused {}", id), Some(rect.center()))
+        }
+        Bounded::Done(false) | Bounded::Refused(_) => UiaActionResult::not_invoked(
+            format!("Could not focus {} (keyboard focus did not move)", id),
+            Some(rect.center()),
+        ),
+        Bounded::Unknown(message) => UiaActionResult::unknown(message, Some(rect.center())),
+    })
 }
 
 fn exec_scroll(
@@ -956,18 +1111,57 @@ fn exec_scroll(
     let (elem, rect) = cache
         .get(id)
         .ok_or_else(|| anyhow!("element '{}' not in latest UIA snapshot", id))?;
-    let (h, v) = match direction.to_ascii_lowercase().as_str() {
-        "up" => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement),
-        "down" => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
-        "left" => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
-        "right" => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
-        _ => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+    // An unrecognised direction must never silently scroll down.
+    let (h, v, vertical) = match direction.trim().to_ascii_lowercase().as_str() {
+        "up" => (ScrollAmount_NoAmount, ScrollAmount_LargeDecrement, true),
+        "down" => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement, true),
+        "left" => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount, false),
+        "right" => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, false),
+        other => {
+            return Ok(UiaActionResult::not_invoked(
+                format!("Invalid scroll direction '{other}'"),
+                Some(rect.center()),
+            ));
+        }
     };
     unsafe {
         if let Ok(unk) = elem.GetCurrentPattern(UIA_ScrollPatternId) {
             if let Ok(pat) = unk.cast::<IUIAutomationScrollPattern>() {
-                pat.Scroll(h, v)?;
-                return Ok(UiaActionResult::invoked(format!("Scrolled {} {}", id, direction), Some(rect.center())));
+                let wrapped = SendPattern(pat);
+                // Verified movement: Scroll() at the limit returns S_OK
+                // without moving, which used to read as a successful
+                // scroll and stop the wheel fallback from ever firing.
+                let outcome = bounded_call("scroll", id, move || {
+                    let w = wrapped;
+                    let percent = |p: &IUIAutomationScrollPattern| {
+                        if vertical {
+                            p.CurrentVerticalScrollPercent()
+                        } else {
+                            p.CurrentHorizontalScrollPercent()
+                        }
+                        .unwrap_or(-1.0)
+                    };
+                    let before = percent(&w.0);
+                    if before < 0.0 {
+                        return Ok(false);
+                    }
+                    w.0.Scroll(h, v)?;
+                    let after = percent(&w.0);
+                    Ok(after >= 0.0 && (after - before).abs() > 0.01)
+                });
+                return Ok(match outcome {
+                    Bounded::Done(true) => UiaActionResult::invoked(
+                        format!("Scrolled {} {}", id, direction),
+                        Some(rect.center()),
+                    ),
+                    Bounded::Done(false) | Bounded::Refused(_) => UiaActionResult::not_invoked(
+                        format!("ScrollPattern did not move {} (at limit or not scrollable)", id),
+                        Some(rect.center()),
+                    ),
+                    Bounded::Unknown(message) => {
+                        UiaActionResult::unknown(message, Some(rect.center()))
+                    }
+                });
             }
         }
     }
@@ -1271,20 +1465,30 @@ fn activate_browser_tab_for_hwnd(
 ) -> Result<Option<BrowserTab>> {
     let tabs = collect_browser_tab_elements(automation, cache_req, hwnd, process_name)?;
     let mut best_match: Option<(usize, bool, BrowserTab, IUIAutomationElement)> = None;
+    let mut tied_title: Option<String> = None;
     for (tab, has_rect, elem) in tabs {
         let score = score_browser_tab_match(&tab.title, queries);
         if score == 0 {
             continue;
         }
-        let better = match &best_match {
-            None => true,
-            Some((best_score, best_rect, _, _)) => {
-                score > *best_score || (score == *best_score && has_rect && !*best_rect)
+        match &best_match {
+            None => best_match = Some((score, has_rect, tab, elem)),
+            Some((best_score, best_rect, best_tab, _)) => {
+                if score > *best_score || (score == *best_score && has_rect && !*best_rect) {
+                    tied_title = None;
+                    best_match = Some((score, has_rect, tab, elem));
+                } else if score == *best_score && has_rect == *best_rect {
+                    // Two indistinguishable tabs (same title, same
+                    // strip): activating either is a guess.
+                    tied_title = Some(best_tab.title.clone());
+                }
             }
-        };
-        if better {
-            best_match = Some((score, has_rect, tab, elem));
         }
+    }
+    if let Some(title) = tied_title {
+        return Err(anyhow!(
+            "Ambiguous browser tab '{title}': several tabs match equally; refusing to guess"
+        ));
     }
 
     let Some((_, _, tab, elem)) = best_match else {
@@ -1294,33 +1498,49 @@ fn activate_browser_tab_for_hwnd(
         return Ok(Some(tab));
     }
 
-    unsafe {
-        if let Ok(unk) = elem.GetCurrentPattern(UIA_SelectionItemPatternId) {
-            if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
-                if pat.Select().is_ok() {
-                    return Ok(Some(tab));
+    // Bounded and verified like every activating pattern: an unbounded
+    // Select/Invoke here hung the worker, and S_OK without the tab
+    // becoming selected was reported as a successful switch.
+    let wrapped = SendPattern(elem);
+    let outcome = bounded_call("activate_tab", &tab.title, move || {
+        let w = wrapped;
+        unsafe {
+            if let Ok(unk) = w.0.GetCurrentPattern(UIA_SelectionItemPatternId) {
+                if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
+                    if pat.Select().is_ok()
+                        && pat.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false)
+                    {
+                        return Ok(true);
+                    }
                 }
             }
-        }
-        if let Ok(unk) = elem.GetCurrentPattern(UIA_InvokePatternId) {
-            if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
-                if pat.Invoke().is_ok() {
-                    return Ok(Some(tab));
+            if let Ok(unk) = w.0.GetCurrentPattern(UIA_InvokePatternId) {
+                if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
+                    if pat.Invoke().is_ok() {
+                        return Ok(true);
+                    }
                 }
             }
-        }
-        if let Ok(unk) = elem.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) {
-            if let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>() {
-                if pat.DoDefaultAction().is_ok() {
-                    return Ok(Some(tab));
+            if let Ok(unk) = w.0.GetCurrentPattern(UIA_LegacyIAccessiblePatternId) {
+                if let Ok(pat) = unk.cast::<IUIAutomationLegacyIAccessiblePattern>() {
+                    if pat.DoDefaultAction().is_ok() {
+                        return Ok(true);
+                    }
                 }
             }
+            Ok(false)
         }
+    });
+    match outcome {
+        Bounded::Done(true) => Ok(Some(tab)),
+        Bounded::Done(false) | Bounded::Refused(_) => Err(anyhow!(
+            "Matched browser tab '{}' but none of SelectionItem/Invoke/LegacyIAccessible succeeded",
+            tab.title
+        )),
+        Bounded::Unknown(message) => Err(anyhow!(
+            "UNKNOWN (may have switched; verify the window title before retrying): {message}"
+        )),
     }
-    Err(anyhow!(
-        "Matched browser tab '{}' but none of SelectionItem/Invoke/LegacyIAccessible succeeded",
-        tab.title
-    ))
 }
 
 fn role_to_control_type_id(role: &str) -> Option<i32> {
@@ -1373,6 +1593,7 @@ fn query_focused_element(
     automation: &IUIAutomation,
     cache_req: &IUIAutomationCacheRequest,
     element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+    prefix: &str,
 ) -> Result<Option<UiNode>> {
     let Ok(elem) = (unsafe { automation.GetFocusedElementBuildCache(cache_req) }) else {
         return Ok(None);
@@ -1382,8 +1603,8 @@ fn query_focused_element(
     let Some((mut node, rect)) = extract_node(&elem, 0, &win_rect) else {
         return Ok(None);
     };
-    node.id = "qf0".to_string();
-    element_cache.insert(node.id.clone(), (elem, rect));
+    node.id = format!("{prefix}0");
+    bind_element(element_cache, node.id.clone(), elem, rect);
     Ok(Some(node))
 }
 
@@ -1395,6 +1616,7 @@ fn query_controls_targeted(
     name_hint: Option<&str>,
     limit: usize,
     element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+    prefix: &str,
 ) -> Result<Vec<UiNode>> {
     if hwnd.0.is_null() {
         return Ok(Vec::new());
@@ -1449,8 +1671,8 @@ fn query_controls_targeted(
                 continue;
             }
         }
-        node.id = format!("q{seq}");
-        element_cache.insert(node.id.clone(), (elem, rect));
+        node.id = format!("{prefix}{seq}");
+        bind_element(element_cache, node.id.clone(), elem, rect);
         out.push(node);
         seq += 1;
         if out.len() >= limit.max(1) {
@@ -1467,6 +1689,7 @@ fn query_region_elements(
     region: Rect,
     limit: usize,
     element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+    prefix: &str,
 ) -> Result<Vec<UiNode>> {
     if hwnd.0.is_null() || region.is_empty() {
         return Ok(Vec::new());
@@ -1510,8 +1733,8 @@ fn query_region_elements(
     matched.sort_by_key(|(area, node, _, _)| (!node.is_interactive(), *area));
     let mut out = Vec::new();
     for (idx, (_, mut node, elem, rect)) in matched.into_iter().take(limit.max(1)).enumerate() {
-        node.id = format!("l{}", idx + 1);
-        element_cache.insert(node.id.clone(), (elem, rect));
+        node.id = format!("{prefix}{}", idx + 1);
+        bind_element(element_cache, node.id.clone(), elem, rect);
         out.push(node);
     }
     Ok(out)
@@ -1523,6 +1746,7 @@ fn expand_element_subtree(
     element_id: &str,
     limit: usize,
     element_cache: &mut HashMap<String, (IUIAutomationElement, Rect)>,
+    prefix: &str,
 ) -> Result<Vec<UiNode>> {
     let (root, win_rect) = element_cache
         .get(element_id)
@@ -1540,8 +1764,8 @@ fn expand_element_subtree(
         let Some((mut node, rect)) = extract_node(&elem, seq, &win_rect) else {
             continue;
         };
-        node.id = format!("s{seq}");
-        element_cache.insert(node.id.clone(), (elem, rect));
+        node.id = format!("{prefix}{seq}");
+        bind_element(element_cache, node.id.clone(), elem, rect);
         out.push(node);
         seq += 1;
         if out.len() >= limit.max(1) {

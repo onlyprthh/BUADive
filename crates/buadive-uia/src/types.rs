@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rect {
@@ -11,11 +12,14 @@ pub struct Rect {
 
 impl Rect {
     pub fn width(&self) -> i32 {
-        (self.right - self.left).max(0)
+        // i64: offscreen/minimized UIA rects carry extreme coordinates
+        // whose i32 subtraction overflows (panic in debug, wrap in
+        // release, and a wrapped width reads as a real control).
+        (self.right as i64 - self.left as i64).clamp(0, i32::MAX as i64) as i32
     }
 
     pub fn height(&self) -> i32 {
-        (self.bottom - self.top).max(0)
+        (self.bottom as i64 - self.top as i64).clamp(0, i32::MAX as i64) as i32
     }
 
     pub fn is_empty(&self) -> bool {
@@ -23,24 +27,31 @@ impl Rect {
     }
 
     pub fn center(&self) -> (i32, i32) {
-        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+        (
+            ((self.left as i64 + self.right as i64) / 2) as i32,
+            ((self.top as i64 + self.bottom as i64) / 2) as i32,
+        )
     }
 
     pub fn area(&self) -> i64 {
         (self.width() as i64) * (self.height() as i64)
     }
 
+    /// Half-open, like every OS rect: the pixel at `right`/`bottom`
+    /// belongs to the neighbouring control/window, not this one.
+    /// Inclusive bounds let a point on a close button's right edge
+    /// read as "inside" it while the click landed next door.
     pub fn contains_point(&self, x: i32, y: i32) -> bool {
-        !self.is_empty() && x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+        !self.is_empty() && x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
     pub fn intersects(&self, other: &Rect) -> bool {
         !self.is_empty()
             && !other.is_empty()
-            && self.left <= other.right
-            && self.right >= other.left
-            && self.top <= other.bottom
-            && self.bottom >= other.top
+            && self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
     }
 }
 
@@ -146,23 +157,66 @@ pub fn verify_live_target(
     }
     let exp_n = expected_name.trim();
     let live_n = live_name.trim();
-    if !exp_n.is_empty() && !live_n.eq_ignore_ascii_case(exp_n) {
-        let low = live_n.to_ascii_lowercase();
-        let destructive = ["delete", "remove", "erase", "format", "send", "pay", "buy", "submit"]
-            .iter()
-            .any(|w| low.contains(w));
-        let suffix = if destructive { " (destructive label!)" } else { "" };
-        return TargetVerification::StaleTarget {
-            reason: format!("target label changed from '{}' to '{}'{}", exp_n, live_n, suffix),
-        };
+    if !live_n.eq_ignore_ascii_case(exp_n) {
+        // Allocation-free: this runs on every verified click.
+        // Close/cancel-class labels included: an unnamed icon that
+        // gained "Close"/"Discard"/"Sign out" is a different
+        // control from the one observed, and clicking it on the
+        // strength of geometry alone is the duplicate-X failure.
+        // A false stale here only costs a re-observe.
+        let destructive = [
+            "delete", "remove", "erase", "format", "send", "pay", "buy", "submit",
+            "close", "cancel", "discard", "quit", "exit", "uninstall", "sign out",
+            "log out", "shut down", "restart", "power off", "wipe",
+        ]
+        .iter()
+        // Word boundaries: "Sender"/"Enclose"/"Payment history"
+        // contain send/close/pay as substrings but are not the
+        // destructive control; substring matching made every such
+        // renamed icon a false stale (a re-observe per click).
+        .any(|w| contains_word_ci(live_n, w));
+        // An unnamed icon that gained a destructive label is a different
+        // control, however well its geometry matches.
+        if !exp_n.is_empty() || destructive {
+            let suffix = if destructive { " (destructive label!)" } else { "" };
+            return TargetVerification::StaleTarget {
+                reason: format!("target label changed from '{}' to '{}'{}", exp_n, live_n, suffix),
+            };
+        }
     }
     if !expected_rect.is_empty() {
         let (ex, ey) = expected_rect.center();
         let (lx, ly) = live_rect.center();
-        let dist_sq = (ex - lx) as i64 * (ex - lx) as i64 + (ey - ly) as i64 * (ey - ly) as i64;
-        if dist_sq > 64 * 64 {
+        let (dx, dy) = (ex as i64 - lx as i64, ey as i64 - ly as i64);
+        let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+        // The click lands on the live centre: if that point has left the
+        // observed rect (small control shifted one row), it now sits on
+        // a neighbour even when the shift is under the distance cap.
+        let inside_observed = lx as i64 >= expected_rect.left as i64 - 8
+            && lx as i64 <= expected_rect.right as i64 + 8
+            && ly as i64 >= expected_rect.top as i64 - 8
+            && ly as i64 <= expected_rect.bottom as i64 + 8;
+        if dist_sq > 64 * 64 || !inside_observed {
             return TargetVerification::StaleTarget {
                 reason: format!("target moved from ({},{}) to ({},{})", ex, ey, lx, ly),
+            };
+        }
+        // Same centre, different control: a rect that ballooned
+        // (card expanded over its neighbours) or shrank to a
+        // sliver keeps the click point but not the identity.
+        // 3x per axis is past any DPI/resize scaling between
+        // snapshot and click; beyond it, re-observe.
+        let (ew, eh) = (expected_rect.width() as i64, expected_rect.height() as i64);
+        let (lw, lh) = (live_rect.width() as i64, live_rect.height() as i64);
+        // Absolute slack for tiny controls: a 2px icon re-measured at
+        // 7px after a DPI/rounding change is >3x but the same icon;
+        // the ratio alone made small targets permanently stale.
+        let morphed = |expected: i64, live: i64| {
+            live > (expected * 3).max(expected + 8) || expected > (live * 3).max(live + 8)
+        };
+        if morphed(ew, lw) || morphed(eh, lh) {
+            return TargetVerification::StaleTarget {
+                reason: format!("target size changed from {ew}x{eh} to {lw}x{lh}"),
             };
         }
     }
@@ -255,158 +309,394 @@ pub struct UiSnapshot {
     pub is_excluded_window: bool,
 }
 
+/// Drops co-located duplicate elements: the same label at the same
+/// click point exposed two or three times (Chromium parent/child
+/// wrappers, a `text` twin of a `btn`, the same link in two subtrees).
+/// Keeping them all made identical controls look ambiguous — the
+/// planner refused, or guessed between indistinguishable ids — when
+/// the click point was never in doubt. The best representative wins:
+/// overlay layer first, then interactive/enabled/focused, then the
+/// smallest rect (the innermost real control). Same label at a
+/// *different* point is a genuine duplicate and is always kept, so
+/// duplicate-name refusal still protects tab-X vs window-X.
+pub fn dedup_colocated_nodes(nodes: Vec<UiNode>) -> Vec<UiNode> {
+    fn normalized(name: &str) -> String {
+        // One allocation: whitespace-collapsed, ASCII-lowercased.
+        // (Was collect::<Vec<_>>() + join + lowercase = 3 per node.)
+        let mut out = String::new();
+        for word in name.split_whitespace() {
+            if out.is_empty() {
+                out.reserve(name.len());
+            } else {
+                out.push(' ');
+            }
+            out.extend(word.chars().map(|c| c.to_ascii_lowercase()));
+        }
+        out
+    }
+    fn rank(n: &UiNode) -> (bool, u8, bool, bool, i64) {
+        let layer = match n.layer {
+            Some(UiLayer::Menu) => 0,
+            Some(UiLayer::Popover) => 1,
+            Some(UiLayer::Sheet) => 2,
+            Some(UiLayer::Dialog) => 3,
+            None => 4,
+        };
+        // Lower is better; booleans inverted so true sorts first.
+        // Interactive before layer: a non-interactive dialog/menu
+        // container sharing the button's name and centre must never
+        // evict the button itself — layer only breaks ties between
+        // two actionable twins (menu item over the page control).
+        (!n.is_interactive(), layer, !n.is_enabled, !n.has_focus, n.rect.area())
+    }
+    // Cap tree-supplied strings at this choke point (every snapshot
+    // and query passes through): a control whose name/value is a
+    // megabyte of text otherwise clones through coalesced waiters,
+    // diffing and IPC, while the prompt only ever shows ~120 chars.
+    // Caps are far past any real label/filename, so exact-name
+    // matching on displayed names is unaffected.
+    fn cap(s: &mut String, max_chars: usize) {
+        if s.chars().take(max_chars + 1).count() > max_chars {
+            *s = s.chars().take(max_chars).collect();
+        }
+    }
+    let mut nodes = nodes;
+    for node in &mut nodes {
+        cap(&mut node.name, 512);
+        cap(&mut node.automation_id, 256);
+        if let Some(value) = &mut node.value {
+            cap(value, 1024);
+        }
+        for field in [&mut node.help, &mut node.ancestor, &mut node.dialog_title, &mut node.state] {
+            if let Some(text) = field {
+                cap(text, 256);
+            }
+        }
+    }
+    let mut kept: Vec<UiNode> = Vec::with_capacity(nodes.len());
+    let mut kept_names: Vec<String> = Vec::with_capacity(nodes.len());
+    // Parallel centres + id set, so the per-node scan is not
+    // O(n^2) centre recomputation and id string compares. The id
+    // set tracks replacements exactly: a replaced node's id leaves
+    // the set, so a later node carrying it is not a duplicate.
+    let mut kept_centres: Vec<(i32, i32)> = Vec::with_capacity(nodes.len());
+    let mut kept_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(nodes.len());
+    for node in nodes {
+        // An empty id is no identity: distinct id-less controls must
+        // not collapse into the first one.
+        if !node.id.is_empty() && kept_ids.contains(&node.id) {
+            continue;
+        }
+        let name = normalized(&node.name);
+        let (cx, cy) = node.center();
+        let dup_at = kept.iter().enumerate().position(|(i, k)| {
+            let (kx, ky) = kept_centres[i];
+            if (kx as i64 - cx as i64).abs() > 4 || (ky as i64 - cy as i64).abs() > 4 {
+                return false;
+            }
+            if !name.is_empty() {
+                return kept_names[i] == name;
+            }
+            // Unnamed: only an exact twin (same role and rect, or the
+            // same automation id) is a duplicate, never a neighbour.
+            k.role == node.role
+                && (k.rect == node.rect
+                    || (!node.automation_id.is_empty()
+                        && k.automation_id.eq_ignore_ascii_case(&node.automation_id)))
+        });
+        match dup_at {
+            Some(i) => {
+                if rank(&node) < rank(&kept[i]) {
+                    if !kept[i].id.is_empty() {
+                        kept_ids.remove(&kept[i].id);
+                    }
+                    if !node.id.is_empty() {
+                        kept_ids.insert(node.id.clone());
+                    }
+                    kept_names[i] = name;
+                    kept_centres[i] = (cx, cy);
+                    kept[i] = node;
+                }
+            }
+            None => {
+                if !node.id.is_empty() {
+                    kept_ids.insert(node.id.clone());
+                }
+                kept_names.push(name);
+                kept_centres.push((cx, cy));
+                kept.push(node);
+            }
+        }
+    }
+    kept
+}
+
 impl UiSnapshot {
     /// Renders an ultra-compact, high-signal DOM representation (<500 tokens target).
     /// Active overlay layers (`menu`, `popover`, `sheet`, `dialog`) are emitted FIRST so
     /// low-reasoning models target popups instead of same-named controls behind them.
     pub fn to_compact_prompt(&self, max_nodes: usize) -> String {
+        self.to_compact_prompt_with(max_nodes, true)
+    }
+
+    /// Compact prompt; `offer_screenshot` is false for text-only models, so a
+    /// sparse tree never advertises a capture the model cannot receive.
+    pub fn to_compact_prompt_with(&self, max_nodes: usize, offer_screenshot: bool) -> String {
         if self.is_excluded_window {
             return "WIN: [EXCLUDED PRIVACY APP] — UIA reads and screenshots are blocked by privacy settings.\n".to_string();
         }
-        let mut out = String::with_capacity(2048);
+        // Pre-size for the rows actually shown (~96 B/row typical) so the
+        // render is one allocation, then write fragments straight into it —
+        // no per-fragment `format!`/`join` temporaries.
+        let shown_cap = self.nodes.len().min(max_nodes);
+        let mut out = String::with_capacity(384 + shown_cap.saturating_mul(96));
         let r = self.window.rect;
-        out.push_str(&format!(
-            "WIN: \"{}\" ({}) [{},{}..{},{}]\n",
-            truncate_str(&self.window.title, 70),
-            self.window.process_name,
-            r.left,
-            r.top,
-            r.right,
-            r.bottom
-        ));
+        out.push_str("WIN: \"");
+        write_truncated(&mut out, &self.window.title, 70);
+        let _ = write!(
+            out,
+            "\" ({}) [{},{}..{},{}]\n",
+            truncate_str(&self.window.process_name, 64), r.left, r.top, r.right, r.bottom
+        );
 
-        if !self.open_windows.is_empty() {
-            let titles: Vec<String> = self
-                .open_windows
-                .iter()
-                .filter(|w| !crate::engine::is_self_window(w))
-                .take(8)
-                .map(|w| {
-                    let proc_short = w
-                        .process_name
-                        .strip_suffix(".exe")
-                        .or_else(|| w.process_name.strip_suffix(".EXE"))
-                        .unwrap_or(&w.process_name);
-                    if !proc_short.is_empty()
-                        && !w
-                            .title
-                            .to_ascii_lowercase()
-                            .contains(&proc_short.to_ascii_lowercase())
-                    {
-                        format!("\"{} ({})\"", truncate_str(&w.title, 30), proc_short)
-                    } else {
-                        format!("\"{}\"", truncate_str(&w.title, 34))
-                    }
-                })
-                .collect();
-            if !titles.is_empty() {
-                out.push_str(&format!("OPEN: [{}]\n", titles.join(", ")));
+        // Truncation must be announced: a silently capped OPEN/TABS
+        // list reads as "that window/tab is not open" and the
+        // planner reopens it instead of switching to it.
+        let open_total = self
+            .open_windows
+            .iter()
+            .filter(|w| !crate::engine::is_self_window(w))
+            .count();
+        let mut open = self
+            .open_windows
+            .iter()
+            .filter(|w| !crate::engine::is_self_window(w))
+            .take(8)
+            .peekable();
+        if open.peek().is_some() {
+            out.push_str("OPEN: [");
+            for (i, w) in open.enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let proc_short = w
+                    .process_name
+                    .strip_suffix(".exe")
+                    .or_else(|| w.process_name.strip_suffix(".EXE"))
+                    .unwrap_or(&w.process_name);
+                out.push('"');
+                if !proc_short.is_empty() && !contains_ascii_ci(&w.title, proc_short) {
+                    write_truncated(&mut out, &w.title, 30);
+                    // Bounded like every other tree-supplied field: a
+                    // foreign/helper snapshot's process name must not
+                    // inject lines or blow the prompt budget.
+                    out.push_str(" (");
+                    write_truncated(&mut out, proc_short, 32);
+                    out.push(')');
+                } else {
+                    write_truncated(&mut out, &w.title, 34);
+                }
+                out.push('"');
             }
+            if open_total > 8 {
+                let _ = write!(out, ", +{} more", open_total - 8);
+            }
+            out.push_str("]\n");
         }
 
         if !self.browser_tabs.is_empty() {
-            let tab_labels: Vec<String> = self
-                .browser_tabs
-                .iter()
-                .take(12)
-                .map(|t| {
-                    if t.is_selected {
-                        format!("\"*ACTIVE* {}\"", truncate_str(&t.title, 34))
-                    } else {
-                        format!("\"{}\"", truncate_str(&t.title, 34))
-                    }
-                })
-                .collect();
-            out.push_str(&format!("TABS: [{}]\n", tab_labels.join(", ")));
+            out.push_str("TABS: [");
+            for (i, t) in self.browser_tabs.iter().take(12).enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('"');
+                if t.is_selected {
+                    out.push_str("*ACTIVE* ");
+                }
+                write_truncated(&mut out, &t.title, 34);
+                out.push('"');
+            }
+            if self.browser_tabs.len() > 12 {
+                let _ = write!(out, ", +{} more", self.browser_tabs.len() - 12);
+            }
+            out.push_str("]\n");
         }
 
         let interactive_count = self.nodes.iter().filter(|n| n.is_interactive()).count();
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "UI ({} nodes, {} interactive, {}ms):\n",
             self.nodes.len(),
             interactive_count,
             self.captured_ms
-        ));
+        );
 
-        let mut ordered: Vec<&UiNode> = self.nodes.iter().collect();
-        ordered.sort_by_key(|n| match n.layer {
+        // Layer-first order by bucketing, not sorting: stable within
+        // a layer exactly like the old stable sort, but only the
+        // shown rows are materialised — a huge snapshot rendered at
+        // max_nodes=90 no longer sorts/clones every node. Duplicate
+        // totals below still count the whole snapshot.
+        let layer_rank = |n: &UiNode| match n.layer {
             Some(UiLayer::Menu) => 0u8,
             Some(UiLayer::Popover) => 1,
             Some(UiLayer::Sheet) => 2,
             Some(UiLayer::Dialog) => 3,
             None => 4,
-        });
+        };
+        let mut ordered: Vec<&UiNode> = Vec::with_capacity(shown_cap);
+        for rank in 0..=4u8 {
+            for node in &self.nodes {
+                if ordered.len() >= max_nodes {
+                    break;
+                }
+                if layer_rank(node) == rank {
+                    ordered.push(node);
+                }
+            }
+            if ordered.len() >= max_nodes {
+                break;
+            }
+        }
+
+        // Duplicate (role, name) groups: every member carries its ancestor
+        // and `dup i/n` so the planner can tell identical labels apart and
+        // must target by id, never by the ambiguous name alone.
+        // Borrowed keys (role exact, name trimmed + ASCII-case-insensitive):
+        // grouping allocates only the maps, never a lowercased name or
+        // cloned role/id per node. Positions are counted by occurrence in
+        // render order, not looked up by id: id-less (or duplicate-id)
+        // twins would otherwise all render as `dup 1/n`.
+        let mut dup_totals: HashMap<(&str, CiStr<'_>), usize> =
+            HashMap::with_capacity(self.nodes.len().min(1024));
+        for node in &self.nodes {
+            let name = node.name.trim();
+            if !name.is_empty() {
+                *dup_totals.entry((node.role.as_str(), CiStr(name))).or_default() += 1;
+            }
+        }
+        let mut dup_seen: HashMap<(&str, CiStr<'_>), usize> =
+            HashMap::with_capacity(dup_totals.len());
+        let dup_positions: Vec<Option<(usize, usize)>> = ordered
+            .iter()
+            .map(|node| {
+                let name = node.name.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                let key = (node.role.as_str(), CiStr(name));
+                let total = dup_totals.get(&key).copied().unwrap_or(0);
+                if total < 2 {
+                    return None;
+                }
+                let seen = dup_seen.entry(key).or_default();
+                *seen += 1;
+                Some((*seen, total))
+            })
+            .collect();
 
         let mut shown = 0usize;
-        for node in ordered {
+        for (node, dup) in ordered.into_iter().zip(dup_positions) {
             if shown >= max_nodes {
                 let remaining = self.nodes.len().saturating_sub(shown);
                 if remaining > 0 {
-                    out.push_str(&format!("... (+{} more)\n", remaining));
+                    let _ = write!(out, "... (+{remaining} more)\n");
                 }
                 break;
             }
             let (cx, cy) = node.center();
-            let mut line = if let Some(layer) = node.layer {
-                format!("[{}] {} {} ", layer.tag(), node.id, node.role)
-            } else {
-                format!("{} {} ", node.id, node.role)
-            };
+            // Id/role are tree/helper-supplied: bound them like the
+            // name so a foreign snapshot cannot inject prompt lines
+            // or blow the budget through an untruncated field.
+            if let Some(layer) = node.layer {
+                let _ = write!(out, "[{}] ", layer.tag());
+            }
+            write_truncated(&mut out, &node.id, 24);
+            out.push(' ');
+            write_truncated(&mut out, &node.role, 16);
+            out.push(' ');
             let name_limit = if matches!(node.role.as_str(), "text" | "item" | "link" | "edit") {
                 120
             } else {
                 64
             };
             if !node.name.is_empty() {
-                line.push_str(&format!("\"{}\"", truncate_str(&node.name, name_limit)));
+                out.push('"');
+                write_truncated(&mut out, &node.name, name_limit);
+                out.push('"');
             } else if !node.automation_id.is_empty() {
-                line.push_str(&format!("#{}", truncate_str(&node.automation_id, 36)));
+                out.push('#');
+                write_truncated(&mut out, &node.automation_id, 36);
             } else {
-                line.push_str("\"\"");
+                out.push_str("\"\"");
             }
-            if node.name.is_empty() || node.name.chars().count() <= 2 {
+            if node.name.is_empty() || node.name.chars().take(3).count() <= 2 || dup.is_some() {
                 if let Some(help) = &node.help {
                     if !help.is_empty() && !help.eq_ignore_ascii_case(&node.name) {
-                        line.push_str(&format!(" help=\"{}\"", truncate_str(help, 48)));
+                        out.push_str(" help=\"");
+                        write_truncated(&mut out, help, 48);
+                        out.push('"');
                     }
                 }
                 if let Some(anc) = &node.ancestor {
                     if !anc.is_empty() {
-                        line.push_str(&format!(" in=\"{}\"", truncate_str(anc, 36)));
+                        out.push_str(" in=\"");
+                        write_truncated(&mut out, anc, 36);
+                        out.push('"');
                     }
                 }
             }
             if let Some(dlg) = &node.dialog_title {
                 if !dlg.is_empty() {
-                    line.push_str(&format!(" dlg=\"{}\"", truncate_str(dlg, 36)));
+                    out.push_str(" dlg=\"");
+                    write_truncated(&mut out, dlg, 36);
+                    out.push('"');
                 }
             }
             if node.is_protected {
-                line.push_str(" val=\"[PROTECTED]\"");
+                out.push_str(" val=\"[PROTECTED]\"");
             } else if let Some(val) = &node.value {
                 if !val.is_empty() && val != &node.name {
-                    line.push_str(&format!(" val=\"{}\"", truncate_str(val, 64)));
+                    out.push_str(" val=\"");
+                    write_truncated(&mut out, val, 64);
+                    out.push('"');
                 }
             }
             if let Some(st) = &node.state {
-                line.push_str(&format!(" ({})", st));
+                let _ = write!(out, " ({})", truncate_str(st, 64));
             }
             if node.has_focus {
-                line.push_str(" *FOCUS*");
+                out.push_str(" *FOCUS*");
             }
-            line.push_str(&format!(" @({},{})", cx, cy));
+            if let Some((i, n)) = dup {
+                let _ = write!(out, " dup {i}/{n}");
+            }
+            let _ = write!(out, " @({cx},{cy})");
             if !node.actions.is_empty() {
-                let tags: Vec<&str> = node.actions.iter().map(|a| a.short_tag()).collect();
-                line.push_str(&format!(" [{}]", tags.join(",")));
+                out.push_str(" [");
+                for (i, action) in node.actions.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(action.short_tag());
+                }
+                out.push(']');
             }
-            line.push('\n');
-            out.push_str(&line);
+            out.push('\n');
             shown += 1;
         }
+        if shown >= max_nodes && self.nodes.len() > shown {
+            let _ = write!(out, "... (+{} more)\n", self.nodes.len() - shown);
+        }
 
-        if self.is_sparse {
+        if self.is_sparse && offer_screenshot {
             out.push_str(
                 "[Note: UIA tree is sparse on this window; call screenshot(resolution=\"480p\") or \"720p\" if you need visual inspection.]\n",
+            );
+        } else if self.is_sparse {
+            out.push_str(
+                "[Note: UIA tree is sparse on this window; use the listed controls, scroll, or inspect to reveal more.]\n",
             );
         }
 
@@ -425,15 +715,32 @@ impl UiSnapshot {
             ));
         }
 
-        let prev_map: HashMap<String, &UiNode> =
-            prev.nodes.iter().map(|n| (n.fingerprint(), n)).collect();
-        let curr_set: HashSet<String> = self.nodes.iter().map(|n| n.fingerprint()).collect();
+        // Multiset by fingerprint: duplicate-labelled rows (two
+        // "Download" buttons, chat list items) must each consume one
+        // previous twin, or a second identical row appearing/vanishing
+        // diffs as no change at all.
+        let mut prev_map: HashMap<String, Vec<&UiNode>> = HashMap::new();
+        for n in &prev.nodes {
+            prev_map.entry(n.fingerprint()).or_default().push(n);
+        }
 
         let mut added = Vec::new();
         let mut changed = Vec::new();
         for node in &self.nodes {
             let fp = node.fingerprint();
-            if let Some(old) = prev_map.get(&fp) {
+            let old = prev_map.get_mut(&fp).and_then(|twins| {
+                if twins.is_empty() {
+                    None
+                } else {
+                    // Prefer the twin at the same point, else any twin.
+                    let at = twins
+                        .iter()
+                        .position(|t| t.rect == node.rect)
+                        .unwrap_or(0);
+                    Some(twins.remove(at))
+                }
+            });
+            if let Some(old) = old {
                 if !node.is_protected && node.value != old.value {
                     if let Some(v) = &node.value {
                         changed.push(format!(
@@ -472,11 +779,7 @@ impl UiSnapshot {
             }
         }
 
-        let removed_count = prev
-            .nodes
-            .iter()
-            .filter(|n| !curr_set.contains(&n.fingerprint()))
-            .count();
+        let removed_count: usize = prev_map.values().map(|twins| twins.len()).sum();
 
         for a in added.into_iter().take(6) {
             lines.push(a);
@@ -495,92 +798,330 @@ impl UiSnapshot {
         }
     }
 
+
+    /// Enabled interactive nodes whose name matches `name` exactly
+    /// (case-insensitive). A disabled twin cannot be clicked, so it
+    /// must not make the one enabled control look ambiguous.
+    pub fn exact_name_candidates(&self, name: &str) -> Vec<&UiNode> {
+        let q = name.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.nodes
+            .iter()
+            .filter(|n| n.is_interactive() && n.is_enabled && n.name.trim().eq_ignore_ascii_case(q))
+            .collect()
+    }
+
+    /// When `name` matches several interactive controls exactly, the error
+    /// the planner must see instead of a guess: every candidate with its
+    /// id, ancestor, `dup i/n` position and coordinates. `None` when the
+    /// name is unique or absent. Visual grounding must not resolve this —
+    /// identical labels are indistinguishable in pixels too.
+    pub fn ambiguous_name_error(&self, name: &str) -> Option<String> {
+        // Co-located twins are one click point, not an ambiguity.
+        let mut cands: Vec<&UiNode> = Vec::new();
+        for cand in self.exact_name_candidates(name) {
+            let (cx, cy) = cand.center();
+            if cand.rect.is_empty() || !cands.iter().any(|k: &&UiNode| {
+                let (kx, ky) = k.center();
+                (kx as i64 - cx as i64).abs() <= 4 && (ky as i64 - cy as i64).abs() <= 4
+            }) {
+                cands.push(cand);
+            }
+        }
+        if cands.len() < 2 {
+            return None;
+        }
+        let total = cands.len();
+        let mut out = String::with_capacity(160 + total.saturating_mul(96));
+        let _ = write!(
+            out,
+            "Ambiguous target \"{}\": {total} controls share this exact name. Do not click by name or by visual guess; pick the exact id using ancestor/position, or ask which one:",
+            name.trim()
+        );
+        for (i, n) in cands.iter().enumerate() {
+            let (cx, cy) = n.center();
+            let _ = write!(out, "\n- {} {} \"", n.id, n.role);
+            write_truncated(&mut out, &n.name, 48);
+            let _ = write!(out, "\" dup {}/{total}", i + 1);
+            if let Some(anc) = n.ancestor.as_deref().filter(|a| !a.is_empty()) {
+                out.push_str(" in=\"");
+                write_truncated(&mut out, anc, 36);
+                out.push('"');
+            }
+            if let Some(dlg) = n.dialog_title.as_deref().filter(|d| !d.is_empty()) {
+                out.push_str(" dlg=\"");
+                write_truncated(&mut out, dlg, 36);
+                out.push('"');
+            }
+            if let Some(layer) = n.layer {
+                let _ = write!(out, " [{}]", layer.tag());
+            }
+            let _ = write!(out, " @({cx},{cy})");
+        }
+        Some(out)
+    }
+
     pub fn find_node(&self, id: Option<&str>, name: Option<&str>) -> Option<&UiNode> {
-        if let Some(id) = id {
-            let id_trim = id.trim();
-            if let Some(node) = self.nodes.iter().find(|n| n.id.eq_ignore_ascii_case(id_trim)) {
-                // Models sometimes pair the right name with a neighbour's ID. Trust the name when
-                // it is exactly one other control's.
-                if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&node.name)) {
-                    let mut named = self.nodes.iter()
-                        .filter(|n| n.is_interactive() && n.name.eq_ignore_ascii_case(name));
-                    if let (Some(only), None) = (named.next(), named.next()) {
+        // Single allocation-free pass: every fallback candidate is recorded
+        // in node order, then the original priority order decides. All
+        // comparisons are `eq_ignore_ascii_case` / byte-window contains —
+        // no per-node `to_ascii_lowercase()` allocation, no re-scans.
+        // An empty id is no identity: it must never match an id-less
+        // control (the first one in the snapshot would be clicked).
+        let id_trim = id.map(str::trim).filter(|i| !i.is_empty());
+        let q = name.map(str::trim).filter(|n| !n.is_empty());
+        // Loose contains matching is only reachable with no stale ID and a
+        // query of at least 3 chars; skip its cost otherwise.
+        let loose_ok = q.is_some_and(|q| {
+            !id_trim.is_some_and(|i| !i.is_empty()) && q.chars().take(3).count() >= 3
+        });
+        let explorer = self.window.process_name.eq_ignore_ascii_case("explorer.exe");
+
+        let mut by_id: Option<&UiNode> = None;
+        // Exact interactive name matches: first, plus whether a second
+        // exists (duplicate refusal / no name-over-ID override).
+        let mut exact: Option<&UiNode> = None;
+        let mut exact_dup = false;
+        // Every fallback tier also tracks whether a second candidate at
+        // a different point exists: first-match luck in any tier can
+        // click the wrong control, so ambiguity refuses at every tier.
+        let mut exact_any: Option<&UiNode> = None;
+        let mut exact_any_dup = false;
+        let mut explorer_cell: Option<&UiNode> = None;
+        let mut explorer_dup = false;
+        let mut contains_interactive: Option<&UiNode> = None;
+        let mut contains_interactive_dup = false;
+        let mut contains_any: Option<&UiNode> = None;
+        let mut contains_any_dup = false;
+        let far = |a: &UiNode, b: &UiNode| {
+            // An empty rect is an unknown point, never the same point.
+            if a.rect.is_empty() || b.rect.is_empty() {
+                return true;
+            }
+            let (ax, ay) = a.center();
+            let (bx, by) = b.center();
+            (ax as i64 - bx as i64).abs() > 4 || (ay as i64 - by as i64).abs() > 4
+        };
+
+        for node in &self.nodes {
+            if by_id.is_none() {
+                if let Some(want) = id_trim {
+                    if node.id.eq_ignore_ascii_case(want) {
+                        by_id = Some(node);
+                        // No usable name, or the name already agrees with the
+                        // ID's node: the ID decides, nothing later can change it.
+                        match q {
+                            None => return by_id,
+                            Some(q) if q.eq_ignore_ascii_case(node.name.trim()) => return by_id,
+                            // Duplicate exact names already seen: the name
+                            // can never override this ID.
+                            Some(_) if exact_dup => return by_id,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let Some(q) = q else { continue };
+            // Enabled only: a disabled twin (greyed tab X beside the
+            // live window X) cannot be clicked and must not refuse
+            // the one actionable control as "ambiguous". A lone
+            // disabled match still surfaces via `exact_any` below,
+            // where press-time verification reports it disabled.
+            if node.is_interactive() && node.is_enabled && node.name.trim().eq_ignore_ascii_case(q) {
+                if exact.is_none() {
+                    exact = Some(node);
+                } else if far(exact.unwrap(), node) {
+                    // Co-located twins share one click point and are
+                    // not ambiguous; only a twin at a different point
+                    // (tab X vs window X) refuses.
+                    exact_dup = true;
+                    // Decided either way: with an ID hit the override needs a
+                    // unique name (refused), without any ID the duplicate
+                    // itself refuses. A not-yet-seen ID could still win, so
+                    // only stop when no ID can appear later.
+                    if by_id.is_some() {
+                        return by_id;
+                    }
+                    if id_trim.is_none() {
+                        return None;
+                    }
+                }
+            }
+            if node.name.trim().eq_ignore_ascii_case(q)
+                || node.automation_id.trim().eq_ignore_ascii_case(q)
+            {
+                match exact_any {
+                    None => exact_any = Some(node),
+                    Some(first) if far(first, node) => exact_any_dup = true,
+                    _ => {}
+                }
+            }
+            // Windows 11 File Explorer exposes filenames inside
+            // `edit "Name" val="TargetFolder"` cells rather than `node.name`.
+            if explorer
+                && node.role == "edit"
+                && node.name.trim().eq_ignore_ascii_case("Name")
+                && node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case(q))
+            {
+                match explorer_cell {
+                    None => explorer_cell = Some(node),
+                    Some(first) if far(first, node) => explorer_dup = true,
+                    _ => {}
+                }
+            }
+            if loose_ok && contains_ascii_ci(&node.name, q) {
+                match contains_any {
+                    None => contains_any = Some(node),
+                    Some(first) if far(first, node) => contains_any_dup = true,
+                    _ => {}
+                }
+                if node.is_interactive() {
+                    match contains_interactive {
+                        None => contains_interactive = Some(node),
+                        Some(first) if far(first, node) => contains_interactive_dup = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(node) = by_id {
+            // Models sometimes pair the right name with a neighbour's ID.
+            // Trust the name when it is exactly one other control's.
+            if let Some(q) = q {
+                if !q.eq_ignore_ascii_case(node.name.trim()) && !exact_dup {
+                    if let Some(only) = exact {
                         return Some(only);
                     }
                 }
-                return Some(node);
             }
+            return Some(node);
         }
-        if let Some(name) = name {
-            let q = name.trim().to_ascii_lowercase();
-            if q.is_empty() {
-                return None;
-            }
-            // Exact interactive match must be unique: duplicate names (tab X
-            // vs window X both "Close") refuse instead of first-match luck.
-            let mut exact = self
-                .nodes
-                .iter()
-                .filter(|n| n.is_interactive() && n.name.to_ascii_lowercase() == q);
-            match (exact.next(), exact.next()) {
-                (Some(n), None) => return Some(n),
-                (Some(_), Some(_)) => return None,
-                _ => {}
-            }
-            if let Some(n) = self
-                .nodes
-                .iter()
-                .find(|n| n.name.to_ascii_lowercase() == q || n.automation_id.to_ascii_lowercase() == q)
-            {
-                return Some(n);
-            }
-            // Windows 11 File Explorer exposes filenames inside `edit "Name" val="TargetFolder"`
-            // cells rather than `node.name` — resolve exact filename matches cleanly!
-            if self.window.process_name.eq_ignore_ascii_case("explorer.exe") {
-                if let Some(n) = self.nodes.iter().find(|n| {
-                    n.role == "edit"
-                        && n.name.eq_ignore_ascii_case("Name")
-                        && n.value
-                            .as_deref()
-                            .is_some_and(|v| v.trim().to_ascii_lowercase() == q)
-                }) {
-                    return Some(n);
-                }
-            }
-            // A stale ID means the window changed, and "1" is part of many names. Guessing in
-            // either case can click something in the wrong app.
-            if id.is_some_and(|id| !id.trim().is_empty()) || q.chars().count() < 3 {
-                return None;
-            }
-            if let Some(n) = self
-                .nodes
-                .iter()
-                .find(|n| n.is_interactive() && n.name.to_ascii_lowercase().contains(&q))
-            {
-                return Some(n);
-            }
-            return self
-                .nodes
-                .iter()
-                .find(|n| n.name.to_ascii_lowercase().contains(&q));
+        // Exact interactive match must be unique: duplicate names (tab X vs
+        // window X both "Close") refuse instead of first-match luck — even
+        // when a looser fallback below would have matched.
+        if exact_dup {
+            return None;
         }
-        None
+        if let Some(node) = exact {
+            return Some(node);
+        }
+        if q.is_none() {
+            return None;
+        }
+        if let Some(node) = exact_any {
+            return if exact_any_dup { None } else { Some(node) };
+        }
+        if let Some(node) = explorer_cell {
+            return if explorer_dup { None } else { Some(node) };
+        }
+        // A stale ID means the window changed, and "1" is part of many
+        // names. Guessing in either case can click something in the wrong
+        // app (`loose_ok` already gated the contains candidates). A
+        // loose query matching several controls ("Download" in both
+        // "Download PDF" and "Download DOCX") refuses the same way.
+        if contains_interactive.is_some() {
+            return if contains_interactive_dup {
+                None
+            } else {
+                contains_interactive
+            };
+        }
+        if contains_any_dup {
+            return None;
+        }
+        contains_any
+    }
+}
+
+/// Allocation-free ASCII-case-insensitive substring test, equivalent to
+/// `haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())`
+/// for valid UTF-8 inputs (ASCII bytes never occur inside a multi-byte
+/// char, and non-ASCII bytes compare exactly in both forms).
+pub(crate) fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// ASCII-case-insensitive whole-word/phrase search: the match must
+/// not be flanked by alphanumeric bytes, so "send" matches
+/// "Send now" and "Send…" but not "Sender". Allocation-free.
+pub(crate) fn contains_word_ci(haystack: &str, needle: &str) -> bool {
+    let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len()).enumerate().any(|(i, w)| {
+        w.eq_ignore_ascii_case(needle)
+            && (i == 0 || !hay[i - 1].is_ascii_alphanumeric())
+            && (i + needle.len() == hay.len()
+                || !hay[i + needle.len()].is_ascii_alphanumeric())
+    })
+}
+
+/// Borrowed map key hashed/compared ASCII-case-insensitively, so grouping
+/// by name needs no lowercased copy. Non-ASCII bytes hash/compare exactly,
+/// matching `to_ascii_lowercase` key semantics.
+#[derive(Clone, Copy)]
+struct CiStr<'a>(&'a str);
+
+impl PartialEq for CiStr<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+impl Eq for CiStr<'_> {}
+impl std::hash::Hash for CiStr<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Length first so e.g. "ab" and "a\0b"-style splits cannot collide
+        // into the same bucket stream as a different key.
+        state.write_usize(self.0.len());
+        let mut buf = [0u8; 32];
+        for chunk in self.0.as_bytes().chunks(buf.len()) {
+            for (dst, src) in buf.iter_mut().zip(chunk) {
+                *dst = src.to_ascii_lowercase();
+            }
+            state.write(&buf[..chunk.len()]);
+        }
+    }
+}
+
+/// Writes `truncate_str(s, max_chars)` straight into `out`, no temporary.
+fn write_truncated(out: &mut String, s: &str, max_chars: usize) {
+    // Original semantics: control chars become spaces, then trim, then cap
+    // at `max_chars` chars with a trailing ellipsis. Trimming the cleaned
+    // text removes exactly the leading/trailing control-or-whitespace
+    // chars of the original.
+    let trimmed = s.trim_matches(|c: char| c.is_control() || c.is_whitespace());
+    if trimmed.chars().take(max_chars.saturating_add(1)).count() <= max_chars {
+        out.extend(trimmed.chars().map(|c| if c.is_control() { ' ' } else { c }));
+    } else {
+        out.extend(
+            trimmed
+                .chars()
+                .take(max_chars.saturating_sub(1))
+                .map(|c| if c.is_control() { ' ' } else { c }),
+        );
+        out.push('…');
     }
 }
 
 pub fn truncate_str(s: &str, max_chars: usize) -> String {
-    let cleaned: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_string()
-    } else {
-        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
+    let mut out = String::with_capacity(s.len().min(max_chars.saturating_mul(4)));
+    write_truncated(&mut out, s, max_chars);
+    out
 }
 
 #[cfg(test)]
@@ -764,6 +1305,20 @@ mod tests {
     }
 
     #[test]
+    fn verify_live_target_extreme_rects_do_not_overflow() {
+        // Offscreen/minimized UIA rects carry extreme coordinates; the
+        // centre distance must widen before subtracting.
+        let far = Rect { left: i32::MIN, top: i32::MIN, right: i32::MIN + 80, bottom: i32::MIN + 40 };
+        let near = Rect { left: i32::MAX - 80, top: i32::MAX - 40, right: i32::MAX, bottom: i32::MAX };
+        assert!(matches!(
+            verify_live_target("btn", "Save", far, "btn", "Save", near, true, false, false),
+            TargetVerification::StaleTarget { .. }
+        ));
+        assert_eq!(far.width(), 80);
+        assert_eq!(near.center(), (i32::MAX - 40, i32::MAX - 20));
+    }
+
+    #[test]
     fn layer_first_prompt_prioritizes_overlays_and_redacts_protected_fields() {
         let snap = UiSnapshot {
             window: WindowInfo {
@@ -890,5 +1445,473 @@ mod tests {
             ..Default::default()
         };
         assert!(browser.find_node(None, Some("TargetFolder")).is_none());
+    }
+    #[test]
+    fn duplicates_carry_ancestor_and_dup_position_and_ambiguous_error_lists_candidates() {
+        let btn = |id: &str, anc: &str, x: i32| UiNode {
+            id: id.into(), role: "btn".into(), name: "Close".into(),
+            ancestor: Some(anc.into()),
+            rect: Rect { left: x, top: 0, right: x + 20, bottom: 20 },
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
+        };
+        let snap = UiSnapshot {
+            nodes: vec![btn("e1", "Tab strip", 0), btn("e2", "Window chrome", 100),
+                UiNode { id: "e3".into(), role: "btn".into(), name: "Save".into(),
+                    actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default() }],
+            is_sparse: true,
+            ..Default::default()
+        };
+        let prompt = snap.to_compact_prompt(10);
+        assert!(prompt.contains("e1 btn \"Close\" in=\"Tab strip\" dup 1/2"), "{prompt}");
+        assert!(prompt.contains("e2 btn \"Close\" in=\"Window chrome\" dup 2/2"), "{prompt}");
+        assert!(!prompt.contains("dup 1/1"), "{prompt}");
+        // Text-only variant never offers a screenshot.
+        let text_only = snap.to_compact_prompt_with(10, false);
+        assert!(!text_only.contains("screenshot"), "{text_only}");
+        assert!(prompt.contains("screenshot"), "{prompt}");
+
+        let err = snap.ambiguous_name_error("close").expect("duplicates are ambiguous");
+        assert!(err.contains("2 controls"), "{err}");
+        assert!(err.contains("e1") && err.contains("Tab strip") && err.contains("dup 1/2"), "{err}");
+        assert!(err.contains("e2") && err.contains("Window chrome") && err.contains("dup 2/2"), "{err}");
+        assert!(snap.ambiguous_name_error("Save").is_none());
+        assert!(snap.ambiguous_name_error("Missing").is_none());
+        assert!(snap.find_node(None, Some("Close")).is_none(), "never first-match luck");
+    }
+
+    #[test]
+    fn find_node_single_pass_keeps_priority_and_duplicate_refusal() {
+        let node = |id: &str, role: &str, name: &str, auto: &str, interactive: bool| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            automation_id: auto.into(),
+            actions: if interactive { vec![UiAction::Invoke] } else { vec![] },
+            is_enabled: true,
+            ..Default::default()
+        };
+        // Contains candidates precede the exact match; exact still wins.
+        // A non-interactive exact-name row precedes the interactive one;
+        // the interactive exact still wins over exact-any.
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "text", "Save document now", "", false),
+                node("e2", "text", "SAVE", "", false),
+                node("e3", "btn", "Save", "", true),
+                node("e4", "text", "Other", "saveButton", false),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(snap.find_node(None, Some(" save ")).map(|n| n.id.as_str()), Some("e3"));
+        // Automation-id exact (case-insensitive) beats loose contains.
+        assert_eq!(snap.find_node(None, Some("SAVEBUTTON")).map(|n| n.id.as_str()), Some("e4"));
+        // Loose contains prefers interactive over an earlier text row.
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "text", "Open settings page", "", false),
+                node("e2", "btn", "Settings", "", true),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(snap.find_node(None, Some("SETT")).map(|n| n.id.as_str()), Some("e2"));
+        // Duplicate exact interactive names refuse even though exact-any /
+        // contains fallbacks exist, and even when the ID hit comes last
+        // (then the ID, not a guessed duplicate, decides).
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "btn", "Close", "", true),
+                node("e2", "btn", "CLOSE", "", true),
+                node("e3", "text", "Close all", "", false),
+                node("e9", "btn", "Keep", "", true),
+            ],
+            ..Default::default()
+        };
+        assert!(snap.find_node(None, Some("close")).is_none());
+        assert_eq!(snap.find_node(Some("E9"), Some("close")).map(|n| n.id.as_str()), Some("e9"));
+        // Stale ID: exact name still resolves, loose contains does not.
+        assert_eq!(snap.find_node(Some("gone"), Some("Keep")).map(|n| n.id.as_str()), Some("e9"));
+        assert!(snap.find_node(Some("gone"), Some("Kee")).is_none());
+    }
+
+    #[test]
+    fn truncate_and_contains_match_lowercased_semantics() {
+        assert_eq!(truncate_str("  hello\tworld  ", 64), "hello world");
+        assert_eq!(truncate_str("\u{1}ab\u{2}", 64), "ab");
+        assert_eq!(truncate_str("abcdef", 4), "abc…");
+        assert_eq!(truncate_str("abcd", 4), "abcd");
+        assert_eq!(truncate_str("ab", 0), "…");
+        assert_eq!(truncate_str("  ", 0), "");
+        assert!(contains_ascii_ci("Main: YouTube - Dia", "youtube"));
+        assert!(contains_ascii_ci("Café MENU", "menu"));
+        assert!(!contains_ascii_ci("Café", "cafe"));
+        assert!(!contains_ascii_ci("ab", "abc"));
+        assert!(contains_ascii_ci("ab", ""));
+    }
+
+    #[test]
+    fn colocated_duplicates_collapse_but_real_duplicates_stay() {
+        let node = |id: &str, role: &str, name: &str, x: i32, w: i32, interactive: bool| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            rect: Rect { left: x, top: 0, right: x + w, bottom: 24 },
+            actions: if interactive { vec![UiAction::Invoke] } else { vec![] },
+            is_enabled: true,
+            ..Default::default()
+        };
+        // Chromium twin: wrapper btn + inner btn + text, same label/point.
+        let kept = dedup_colocated_nodes(vec![
+            node("e1", "btn", "Close", 100, 80, true),
+            node("e2", "btn", " close ", 120, 40, true),
+            node("e3", "text", "Close", 120, 40, false),
+            // Genuine duplicate at a different point: always kept.
+            node("e4", "btn", "Close", 900, 40, true),
+            // Duplicate id: dropped.
+            node("e4", "btn", "Other", 0, 40, true),
+        ]);
+        let ids: Vec<&str> = kept.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["e2", "e4"], "innermost interactive twin wins, far duplicate stays");
+    }
+
+    #[test]
+    fn dedup_replacement_frees_the_replaced_id() {
+        // e1 is replaced by its innermost twin e2; a later distinct
+        // control reusing id e1 (snapshot ids are positional) must
+        // not be dropped as a duplicate of a node no longer kept.
+        let node = |id: &str, name: &str, x: i32, w: i32| UiNode {
+            id: id.into(),
+            role: "btn".into(),
+            name: name.into(),
+            rect: Rect { left: x, top: 0, right: x + w, bottom: 24 },
+            actions: vec![UiAction::Invoke],
+            is_enabled: true,
+            ..Default::default()
+        };
+        let kept = dedup_colocated_nodes(vec![
+            node("e1", "Close", 100, 80),
+            node("e2", "Close", 120, 40),
+            node("e1", "Save", 900, 40),
+        ]);
+        let ids: Vec<&str> = kept.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["e2", "e1"]);
+    }
+
+    #[test]
+    fn every_fallback_tier_refuses_ambiguous_duplicates() {
+        let node = |id: &str, role: &str, name: &str, x: i32, interactive: bool| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            rect: Rect { left: x, top: 0, right: x + 80, bottom: 24 },
+            actions: if interactive { vec![UiAction::Invoke] } else { vec![] },
+            is_enabled: true,
+            ..Default::default()
+        };
+        // Loose contains matching two controls refuses.
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "btn", "Download PDF", 0, true),
+                node("e2", "btn", "Download DOCX", 200, true),
+            ],
+            ..Default::default()
+        };
+        assert!(snap.find_node(None, Some("Download")).is_none());
+        assert_eq!(snap.find_node(None, Some("Download PDF")).map(|n| n.id.as_str()), Some("e1"));
+        // Exact non-interactive duplicates refuse; whitespace twins of an
+        // exact interactive name are duplicates, not a first-match win.
+        let snap = UiSnapshot {
+            nodes: vec![
+                node("e1", "text", "Status", 0, false),
+                node("e2", "text", "Status", 200, false),
+                node("e3", "btn", "Close ", 400, true),
+                node("e4", "btn", "Close", 600, true),
+            ],
+            ..Default::default()
+        };
+        assert!(snap.find_node(None, Some("Status")).is_none());
+        assert!(snap.find_node(None, Some("close")).is_none());
+    }
+
+    #[test]
+    fn verify_live_target_rejects_morphed_icon_and_row_shift() {
+        let r = Rect { left: 100, top: 100, right: 140, bottom: 124 };
+        // Unnamed icon gained a destructive label at the same geometry.
+        assert!(matches!(
+            verify_live_target("btn", "", r, "btn", "Delete", r, true, false, false),
+            TargetVerification::StaleTarget { .. }
+        ));
+        // Small control shifted one row: centre left the observed rect
+        // even though the shift is under the 64px distance cap.
+        let shifted = Rect { left: 100, top: 140, right: 140, bottom: 164 };
+        assert!(matches!(
+            verify_live_target("btn", "Save", r, "btn", "Save", shifted, true, false, false),
+            TargetVerification::StaleTarget { .. }
+        ));
+        // Slight jitter inside the observed rect still matches.
+        let jitter = Rect { left: 104, top: 102, right: 144, bottom: 126 };
+        assert!(matches!(
+            verify_live_target("btn", "Save", r, "btn", "Save", jitter, true, false, false),
+            TargetVerification::Matched { .. }
+        ));
+    }
+
+    #[test]
+    fn verify_live_target_rejects_close_morph_and_size_morph_at_same_centre() {
+        let r = Rect { left: 100, top: 100, right: 140, bottom: 124 };
+        // Unnamed icon that gained a close/cancel-class label is a
+        // different control even though "close" is not in the old
+        // delete/send/pay vocabulary.
+        for label in ["Close", "Cancel", "Discard changes", "Sign out", "Uninstall"] {
+            assert!(
+                matches!(
+                    verify_live_target("btn", "", r, "btn", label, r, true, false, false),
+                    TargetVerification::StaleTarget { .. }
+                ),
+                "unnamed -> {label} must be stale"
+            );
+        }
+        // Same name/role/centre, but the rect ballooned 10x (a card
+        // expanded over its neighbours) or shrank to a sliver: the
+        // click point is the same, the control is not.
+        let ballooned = Rect { left: -80, top: -8, right: 320, bottom: 232 };
+        assert_eq!(ballooned.center(), r.center());
+        assert!(matches!(
+            verify_live_target("btn", "Save", r, "btn", "Save", ballooned, true, false, false),
+            TargetVerification::StaleTarget { .. }
+        ));
+        let sliver = Rect { left: 118, top: 110, right: 122, bottom: 114 };
+        assert_eq!(sliver.center(), r.center());
+        assert!(matches!(
+            verify_live_target("btn", "Save", r, "btn", "Save", sliver, true, false, false),
+            TargetVerification::StaleTarget { .. }
+        ));
+        // Ordinary resize / DPI-scale growth still matches.
+        let grown = Rect { left: 80, top: 88, right: 160, bottom: 136 };
+        assert!(matches!(
+            verify_live_target("btn", "Save", r, "btn", "Save", grown, true, false, false),
+            TargetVerification::Matched { .. }
+        ));
+    }
+
+    #[test]
+    fn diff_counts_duplicate_twins() {
+        let row = |id: &str, y: i32| UiNode {
+            id: id.into(),
+            role: "btn".into(),
+            name: "Download".into(),
+            rect: Rect { left: 0, top: y, right: 80, bottom: y + 24 },
+            actions: vec![UiAction::Invoke],
+            is_enabled: true,
+            ..Default::default()
+        };
+        let prev = UiSnapshot { nodes: vec![row("e1", 0)], ..Default::default() };
+        let curr = UiSnapshot { nodes: vec![row("e1", 0), row("e2", 40)], ..Default::default() };
+        let diff = curr.diff_from(&prev).expect("second twin is an addition");
+        assert!(diff.contains("+ e2"), "{diff}");
+    }
+
+    #[test]
+    fn empty_id_nodes_are_not_duplicates_and_extreme_rects_do_not_overflow() {
+        let node = |name: &str, x: i32| UiNode {
+            id: String::new(), role: "btn".into(), name: name.into(),
+            rect: Rect { left: x, top: 0, right: x + 40, bottom: 24 },
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
+        };
+        // Distinct controls that happen to carry no id must both survive:
+        // dropping by empty id hides clickable controls from the model.
+        assert_eq!(dedup_colocated_nodes(vec![node("Save", 0), node("Open", 200)]).len(), 2);
+        // Offscreen/minimized UIA rects can carry extreme coordinates.
+        let extreme = Rect { left: i32::MAX - 10, top: i32::MIN, right: i32::MAX, bottom: i32::MIN + 20 };
+        assert_eq!(extreme.width(), 10);
+        assert_eq!(extreme.center(), (i32::MAX - 5, i32::MIN + 10));
+        let inverted = Rect { left: i32::MAX, top: 0, right: i32::MIN, bottom: 10 };
+        assert!(inverted.is_empty());
+        assert_eq!(inverted.width(), 0);
+    }
+
+    #[test]
+    fn exact_name_twins_at_the_same_point_are_not_ambiguous() {
+        let btn = |id: &str, x: i32| UiNode {
+            id: id.into(), role: "btn".into(), name: "Close".into(),
+            rect: Rect { left: x, top: 0, right: x + 40, bottom: 24 },
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
+        };
+        // Same click point: the point is never in doubt.
+        let snap = UiSnapshot { nodes: vec![btn("e1", 900), btn("e2", 902)], ..Default::default() };
+        assert_eq!(snap.find_node(None, Some("Close")).map(|n| n.id.as_str()), Some("e1"));
+        // Genuine duplicates at different points still refuse.
+        let snap = UiSnapshot { nodes: vec![btn("e1", 100), btn("e2", 900)], ..Default::default() };
+        assert!(snap.find_node(None, Some("Close")).is_none());
+    }
+
+    #[test]
+    fn empty_id_is_no_id_and_never_matches_an_id_less_control() {
+        // An empty id is no identity (same rule as dedup/observe): a
+        // model passing element_id:"" must not resolve to the first
+        // id-less control in the snapshot and click it.
+        let btn = |id: &str, name: &str, x: i32| UiNode {
+            id: id.into(), role: "btn".into(), name: name.into(),
+            rect: Rect { left: x, top: 0, right: x + 40, bottom: 24 },
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
+        };
+        let snap = UiSnapshot {
+            nodes: vec![btn("", "Delete", 0), btn("e2", "Save", 200)],
+            ..Default::default()
+        };
+        assert!(snap.find_node(Some(""), None).is_none());
+        assert!(snap.find_node(Some("  "), None).is_none());
+        // With a name, empty id behaves as no id: the name decides.
+        assert_eq!(
+            snap.find_node(Some(""), Some("Save")).map(|n| n.id.as_str()),
+            Some("e2")
+        );
+    }
+
+    #[test]
+    fn id_less_duplicates_render_distinct_dup_positions() {
+        // Occurrence-counted, not id-looked-up: two id-less "Close"
+        // twins must not both render `dup 1/2`.
+        let btn = |x: i32| UiNode {
+            id: String::new(), role: "btn".into(), name: "Close".into(),
+            rect: Rect { left: x, top: 0, right: x + 40, bottom: 24 },
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
+        };
+        let snap = UiSnapshot { nodes: vec![btn(100), btn(900)], ..Default::default() };
+        let prompt = snap.to_compact_prompt(10);
+        assert!(prompt.contains("dup 1/2"), "{prompt}");
+        assert!(prompt.contains("dup 2/2"), "{prompt}");
+    }
+
+    #[test]
+    fn huge_tree_strings_are_capped_and_prompt_stays_bounded() {
+        let nodes: Vec<UiNode> = (0..5000)
+            .map(|i| UiNode {
+                id: format!("e{i}"),
+                role: "btn".into(),
+                name: "x".repeat(100_000),
+                value: Some("y".repeat(100_000)),
+                rect: Rect { left: i * 10, top: 0, right: i * 10 + 8, bottom: 20 },
+                actions: vec![UiAction::Invoke],
+                is_enabled: true,
+                ..Default::default()
+            })
+            .collect();
+        let kept = dedup_colocated_nodes(nodes);
+        assert!(kept.iter().all(|n| n.name.chars().count() <= 512));
+        assert!(kept.iter().all(|n| n.value.as_ref().unwrap().chars().count() <= 1024));
+        let snap = UiSnapshot { nodes: kept, ..Default::default() };
+        let started = std::time::Instant::now();
+        let prompt = snap.to_compact_prompt(90);
+        assert!(prompt.lines().count() < 100, "{}", prompt.lines().count());
+        assert!(prompt.contains("more)"), "{prompt}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn rect_bounds_are_half_open_and_disabled_twins_do_not_refuse_the_live_one() {
+        let r = Rect { left: 100, top: 100, right: 140, bottom: 124 };
+        assert!(r.contains_point(139, 123));
+        assert!(!r.contains_point(140, 110), "right edge is the neighbour");
+        assert!(!r.contains_point(110, 124), "bottom edge is the neighbour");
+        let touching = Rect { left: 140, top: 100, right: 180, bottom: 124 };
+        assert!(!r.intersects(&touching), "sharing an edge is not overlap");
+
+        let btn = |id: &str, x: i32, enabled: bool| UiNode {
+            id: id.into(), role: "btn".into(), name: "Close".into(),
+            rect: Rect { left: x, top: 0, right: x + 40, bottom: 24 },
+            actions: vec![UiAction::Invoke], is_enabled: enabled, ..Default::default()
+        };
+        // Greyed tab X + live window X: only one is clickable.
+        let snap = UiSnapshot { nodes: vec![btn("e1", 100, false), btn("e2", 900, true)], ..Default::default() };
+        assert_eq!(snap.find_node(None, Some("Close")).map(|n| n.id.as_str()), Some("e2"));
+        assert!(snap.ambiguous_name_error("Close").is_none());
+        // Both live: still refuses.
+        let snap = UiSnapshot { nodes: vec![btn("e1", 100, true), btn("e2", 900, true)], ..Default::default() };
+        assert!(snap.find_node(None, Some("Close")).is_none());
+    }
+
+    #[test]
+    fn destructive_morph_check_uses_word_boundaries_and_tiny_controls_get_slack() {
+        let r = Rect { left: 100, top: 100, right: 180, bottom: 140 };
+        // Unnamed icon that gained a benign label containing a
+        // destructive substring is the same control, not a morph.
+        for benign in ["Sender", "Enclose", "Payment history", "Buyers"] {
+            assert!(
+                matches!(
+                    verify_live_target("btn", "", r, "btn", benign, r, true, false, false),
+                    TargetVerification::Matched { .. }
+                ),
+                "{benign} must not read as destructive"
+            );
+        }
+        for destructive in ["Send", "Close tab", "Sign out", "Delete…"] {
+            assert!(
+                matches!(
+                    verify_live_target("btn", "", r, "btn", destructive, r, true, false, false),
+                    TargetVerification::StaleTarget { .. }
+                ),
+                "{destructive} is a morph"
+            );
+        }
+        // 2px icon re-measured at 7px (DPI rounding): same centre,
+        // same label — not a size morph. A real balloon still is.
+        let tiny = Rect { left: 139, top: 119, right: 141, bottom: 121 };
+        let grown = Rect { left: 136, top: 116, right: 143, bottom: 123 };
+        assert!(matches!(
+            verify_live_target("btn", "Save", tiny, "btn", "Save", grown, true, false, false),
+            TargetVerification::Matched { .. }
+        ));
+        let balloon = Rect { left: 0, top: 0, right: 280, bottom: 240 };
+        assert!(matches!(
+            verify_live_target("btn", "Save", r, "btn", "Save", balloon, true, false, false),
+            TargetVerification::StaleTarget { .. }
+        ));
+    }
+
+    #[test]
+    fn dedup_never_lets_a_container_evict_the_button_it_wraps() {
+        let container = UiNode {
+            id: "e1".into(), role: "group".into(), name: "Close".into(),
+            rect: Rect { left: 880, top: 0, right: 940, bottom: 40 },
+            layer: Some(UiLayer::Dialog), is_enabled: true, ..Default::default()
+        };
+        let button = UiNode {
+            id: "e2".into(), role: "btn".into(), name: "Close".into(),
+            rect: Rect { left: 890, top: 5, right: 930, bottom: 35 },
+            actions: vec![UiAction::Invoke], is_enabled: true, ..Default::default()
+        };
+        let kept = dedup_colocated_nodes(vec![container, button]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "e2", "the actionable twin survives");
+    }
+
+    #[test]
+    fn prompt_announces_open_and_tab_truncation_and_bounds_raw_fields() {
+        // OPEN shows 8 and TABS 12: silently dropping the rest reads
+        // as "that window/tab is not open" and the planner reopens it.
+        // Raw id/role/process fields from a foreign/helper snapshot
+        // must not inject lines or blow the prompt budget either.
+        let snap = UiSnapshot {
+            window: WindowInfo { hwnd: 1, title: "Main".into(), process_name: "app".into(), ..Default::default() },
+            open_windows: (0..20).map(|i| WindowInfo {
+                hwnd: 100 + i, title: format!("Win {i}"),
+                process_name: format!("proc{i}\nINJECTED {}", "x".repeat(500)),
+                ..Default::default()
+            }).collect(),
+            browser_tabs: (0..20).map(|i| BrowserTab {
+                title: format!("Tab {i}"), ..Default::default()
+            }).collect(),
+            nodes: vec![UiNode {
+                id: format!("e1\nINJECTED {}", "y".repeat(500)),
+                role: format!("btn\nINJECTED {}", "z".repeat(500)),
+                name: "Go".into(), ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let prompt = snap.to_compact_prompt(50);
+        assert!(prompt.contains("+12 more"), "{prompt}");
+        assert!(prompt.contains("+8 more"), "{prompt}");
+        assert!(!prompt.contains("\nINJECTED"), "{prompt}");
+        assert!(prompt.len() < 4000, "prompt {} bytes", prompt.len());
     }
 }

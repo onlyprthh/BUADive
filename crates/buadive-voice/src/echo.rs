@@ -7,7 +7,7 @@ use coreaudio::audio_unit::render_callback::{self, data};
 use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
-use std::sync::mpsc;
+use crate::capture::{pcm_channel, PcmReceiver, PCM_CAPACITY_SAMPLES};
 
 const RATE: u32 = 48_000;
 
@@ -27,19 +27,18 @@ struct Ducking {
 /// it 0.1 s, so it is kept between sessions to catch the first word.
 pub(crate) struct QuietMic {
     unit: AudioUnit,
-    audio: mpsc::Receiver<Vec<f32>>,
+    audio: PcmReceiver,
     devices: (String, Option<u32>),
 }
 
 impl QuietMic {
     pub(crate) fn new(microphone: &str) -> Result<Self> {
-        let (tx, audio) = mpsc::sync_channel(1024);
+        let (tx, audio) = pcm_channel(PCM_CAPACITY_SAMPLES);
         let mut resampler = Resampler16k::new(RATE, 1);
+        let mut mono: Vec<f32> = Vec::new();
         let unit = open(microphone, move |samples| {
-            let samples = resampler.push_interleaved(samples);
-            if !samples.is_empty() {
-                let _ = tx.try_send(samples);
-            }
+            resampler.push_interleaved_into(samples, &mut mono);
+            tx.send_slice(&mono);
         })?;
         Ok(Self { unit, audio, devices: (microphone.to_owned(), get_default_device_id(false)) })
     }
@@ -64,7 +63,7 @@ impl QuietMic {
 pub(crate) struct Listening<'a>(&'a mut QuietMic);
 
 impl Listening<'_> {
-    pub(crate) fn audio(&self) -> &mpsc::Receiver<Vec<f32>> {
+    pub(crate) fn audio(&self) -> &PcmReceiver {
         &self.0.audio
     }
 

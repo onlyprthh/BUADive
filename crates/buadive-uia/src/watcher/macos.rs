@@ -2,7 +2,7 @@
 use super::RawWinSignal;
 use crate::ax;
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -10,17 +10,27 @@ pub(super) fn disarm() {}
 
 pub(super) fn spawn(
     active: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
-    sig_tx: mpsc::Sender<RawWinSignal>,
+    sig_tx: mpsc::SyncSender<RawWinSignal>,
 ) -> Result<()> {
     std::thread::Builder::new()
         .name("buadive-focus-watcher".into())
         .spawn(move || {
             let mut last_window = None;
             let mut last_focus = None;
+            let mut seen_generation = generation.load(Ordering::Acquire);
             while !shutdown.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(120));
                 if !active.load(Ordering::Relaxed) || !ax::trusted() {
+                    (last_window, last_focus) = (None, None);
+                    continue;
+                }
+                // New task generation: reset the baseline instead
+                // of diffing this task against the previous one's.
+                let task_gen = generation.load(Ordering::Acquire);
+                if task_gen != seen_generation {
+                    seen_generation = task_gen;
                     (last_window, last_focus) = (None, None);
                     continue;
                 }
@@ -31,16 +41,19 @@ pub(super) fn spawn(
                 let window = ax::element(&app, "AXFocusedWindow").and_then(|w| ax::window_id(&w));
                 let focus = ax::element(&app, "AXFocusedUIElement");
                 let signal = if last_window.is_some_and(|w| w != (pid, window)) {
-                    Some(RawWinSignal::ForegroundChanged)
+                    Some(RawWinSignal::foreground(task_gen))
                 } else if last_window.is_some() && last_focus != focus {
-                    Some(RawWinSignal::FocusChanged)
+                    Some(RawWinSignal::focus(task_gen))
                 } else {
                     None
                 };
                 last_window = Some((pid, window));
                 last_focus = focus;
-                if signal.is_some_and(|s| sig_tx.send(s).is_err()) {
-                    break;
+                if let Some(s) = signal {
+                    match sig_tx.try_send(s) {
+                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    }
                 }
             }
         })?;

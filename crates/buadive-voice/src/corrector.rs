@@ -1,7 +1,7 @@
 use parking_lot::RwLock;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CorrectionContext {
     pub active_window_title: String,
     pub visible_labels: Vec<String>,
@@ -29,7 +29,79 @@ impl CorrectionOutcome {
 /// messages, recipients, or credentials.
 #[derive(Clone, Default)]
 pub struct ContextSpeechCorrector {
-    ctx: Arc<RwLock<CorrectionContext>>,
+    state: Arc<RwLock<CorrectorState>>,
+}
+
+/// Context plus everything derived from it, rebuilt only when the
+/// context changes -- never per partial. The old path rebuilt the
+/// capped vocabulary (with an O(n^2) dedupe), re-lowercased every
+/// candidate, and rescanned every app/label for Dia/Paint on every
+/// partial decode.
+#[derive(Default)]
+struct CorrectorState {
+    ctx: CorrectionContext,
+    /// Single-word fuzzy candidates: (display, lowercase).
+    single_vocab: Vec<(String, String)>,
+    has_dia: bool,
+    has_paint: bool,
+    #[cfg(test)]
+    refreshes: usize,
+}
+
+impl CorrectorState {
+    fn refresh(&mut self) {
+        #[cfg(test)]
+        {
+            self.refreshes += 1;
+        }
+        let vocab = build_context_vocabulary(&self.ctx);
+        self.single_vocab = vocab
+            .into_iter()
+            .filter(|v| !v.contains(char::is_whitespace) && v.len() >= 6)
+            .map(|v| {
+                let low = v.to_ascii_lowercase();
+                (v, low)
+            })
+            .collect();
+        // Whole-word only: "Media Player" contains "dia" as a substring
+        // and must not turn "open dr" into Dia; "Paintball" is not Paint.
+        let names = |word: &str| {
+            self.ctx
+                .installed_apps
+                .iter()
+                .chain(self.ctx.visible_labels.iter())
+                .any(|s| names_word(s, word))
+                || names_word(&self.ctx.active_window_title, word)
+        };
+        let has_dia = names("dia");
+        let has_paint = names("paint");
+        self.has_dia = has_dia;
+        self.has_paint = has_paint;
+    }
+}
+
+/// Word/phrase-boundary containment: "footpath" contains "otp" and
+/// "secretary" contains "secret", but neither is a credential marker.
+fn contains_word_phrase(low: &str, phrase: &str) -> bool {
+    let mut offset = 0usize;
+    while let Some(rel) = low[offset..].find(phrase) {
+        let start = offset + rel;
+        let end = start + phrase.len();
+        let left_ok = start == 0
+            || !low[..start].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+        let right_ok = end >= low.len()
+            || !low[end..].chars().next().is_some_and(|c| c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = start + phrase.len();
+    }
+    false
+}
+
+fn names_word(s: &str, word: &str) -> bool {
+    s.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w.eq_ignore_ascii_case(word))
 }
 
 const BUILTIN_HOMOPHONES: &[(&str, &str)] = &[
@@ -77,17 +149,36 @@ impl ContextSpeechCorrector {
     }
 
     pub fn update_context(&self, ctx: CorrectionContext) {
-        *self.ctx.write() = ctx;
+        let mut guard = self.state.write();
+        if guard.ctx == ctx {
+            return;
+        }
+        guard.ctx = ctx;
+        guard.refresh();
     }
 
     pub fn set_visible_labels(&self, window_title: impl Into<String>, labels: Vec<String>) {
-        let mut guard = self.ctx.write();
-        guard.active_window_title = window_title.into();
-        guard.visible_labels = labels;
+        // Context sync fires on every observer refresh, usually with
+        // the same title/labels: rebuilding the derived vocabulary
+        // then would tax the write lock (blocking partial correction)
+        // for no change.
+        let window_title = window_title.into();
+        let mut guard = self.state.write();
+        if guard.ctx.active_window_title == window_title && guard.ctx.visible_labels == labels {
+            return;
+        }
+        guard.ctx.active_window_title = window_title;
+        guard.ctx.visible_labels = labels;
+        guard.refresh();
     }
 
     pub fn set_installed_apps(&self, apps: Vec<String>) {
-        self.ctx.write().installed_apps = apps;
+        let mut guard = self.state.write();
+        if guard.ctx.installed_apps == apps {
+            return;
+        }
+        guard.ctx.installed_apps = apps;
+        guard.refresh();
     }
 
     pub fn correct(&self, raw: &str) -> CorrectionOutcome {
@@ -107,15 +198,17 @@ impl ContextSpeechCorrector {
 
         // Never touch anything containing credential markers.
         let low_full = original.to_ascii_lowercase();
-        if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code"]
+        if ["password", "passcode", "api key", "secret", "otp", "pin code", "verification code", "kata sandi", "kode verifikasi"]
             .iter()
-            .any(|kw| low_full.contains(kw))
-            || ["пароль", "пин-код", "код подтверждения", "секретный код", "kata sandi", "kode verifikasi"]
-                .iter()
-                .any(|kw| original.to_lowercase().contains(kw))
-            || ["كلمة السر", "كلمه السر", "كلمة المرور", "كلمه المرور", "رمز التحقق", "الرقم السري"]
-                .iter()
-                .any(|kw| buadive_core::arabic::normalize(&original).contains(kw))
+            .any(|kw| contains_word_phrase(&low_full, kw))
+            || (original.chars().any(|c| !c.is_ascii())
+                && ["пароль", "пин-код", "код подтверждения", "секретный код", "पासवर्ड", "गुप्त कोड"]
+                    .iter()
+                    .any(|kw| original.to_lowercase().contains(kw)))
+            || (original.chars().any(|c| matches!(c, '\u{0600}'..='\u{06FF}'))
+                && ["كلمة السر", "كلمه السر", "كلمة المرور", "كلمه المرور", "رمز التحقق", "الرقم السري"]
+                    .iter()
+                    .any(|kw| buadive_core::arabic::normalize(&original).contains(kw)))
         {
             return CorrectionOutcome {
                 raw_transcript: original.clone(),
@@ -138,25 +231,33 @@ impl ContextSpeechCorrector {
             applied.push(("stuck_space".into(), "split_verb_brand".into()));
         }
 
-        // 1. Approved technical/brand homophone normalization on word boundaries
+        // 1. Approved technical/brand homophone normalization on word boundaries.
+        // One lowercase pass gates the table: absent needles (almost all,
+        // on almost every partial) cost a substring scan, not a fresh
+        // lowercase allocation each.
+        let mut working_low = working.to_ascii_lowercase();
         for &(from, to) in BUILTIN_HOMOPHONES {
+            if !working_low.contains(from) {
+                continue;
+            }
             if let Some(updated) = replace_phrase_ci(&working, from, to) {
                 applied.push((from.to_string(), to.to_string()));
                 working = updated;
+                working_low = working.to_ascii_lowercase();
             }
         }
 
         // 2. Context-aware fuzzy matching against visible UIA labels / active window / custom vocab
-        let ctx_snapshot = self.ctx.read().clone();
+        // Borrow the context under its read lock instead of cloning every
+        // label/app string on every partial.
+        let ctx_snapshot = self.state.read();
         // Contextual phonetic repairs for common Cohere ASR mishears against installed/open apps:
         // e.g. "open dr" -> "open Dia" when Dia is installed/open, "close pen" -> "close Paint".
-        let has_dia = ctx_snapshot
-            .installed_apps
-            .iter()
-            .chain(ctx_snapshot.visible_labels.iter())
-            .any(|s| s.eq_ignore_ascii_case("dia") || s.to_ascii_lowercase().contains("(dia)"))
-            || ctx_snapshot.active_window_title.to_ascii_lowercase().contains("dia");
-        if has_dia {
+        // Presence is precomputed on context change; the trigger phrase
+        // gates even the replacement scan on ordinary partials.
+        if ctx_snapshot.has_dia
+            && (working_low.contains("open dr") || working_low.contains("launch dr"))
+        {
             for &(from, to) in &[("open dr", "open Dia"), ("launch dr", "launch Dia")] {
                 if let Some(updated) = replace_phrase_ci(&working, from, to) {
                     applied.push((from.to_string(), to.to_string()));
@@ -164,13 +265,9 @@ impl ContextSpeechCorrector {
                 }
             }
         }
-        let has_paint = ctx_snapshot
-            .installed_apps
-            .iter()
-            .chain(ctx_snapshot.visible_labels.iter())
-            .any(|s| s.to_ascii_lowercase().contains("paint"))
-            || ctx_snapshot.active_window_title.to_ascii_lowercase().contains("paint");
-        if has_paint {
+        if ctx_snapshot.has_paint
+            && (working_low.contains("close pen") || working_low.contains("open pen"))
+        {
             for &(from, to) in &[("close pen", "close Paint"), ("open pen", "open Paint")] {
                 if let Some(updated) = replace_phrase_ci(&working, from, to) {
                     applied.push((from.to_string(), to.to_string()));
@@ -178,9 +275,8 @@ impl ContextSpeechCorrector {
                 }
             }
         }
-        let candidates = build_context_vocabulary(&ctx_snapshot);
-        if fuzzy_names && !candidates.is_empty() {
-            working = apply_context_vocab(&working, &candidates, &mut applied);
+        if fuzzy_names && !ctx_snapshot.single_vocab.is_empty() {
+            working = apply_context_vocab(&working, &ctx_snapshot.single_vocab, &mut applied);
         }
 
         // 3. Surgical unquoted ASR phonetic repairs in diagram/label tails (never inside quotes!)
@@ -200,7 +296,7 @@ impl ContextSpeechCorrector {
                     tail = updated;
                 }
             }
-            let win_low = ctx_snapshot.active_window_title.to_ascii_lowercase();
+            let win_low = ctx_snapshot.ctx.active_window_title.to_ascii_lowercase();
             let is_canvas = ["excalidraw", "paint", "figma", "miro", "whiteboard", "tldraw"]
                 .iter()
                 .any(|w| win_low.contains(w))
@@ -252,10 +348,20 @@ fn split_stuck_verb_brand(s: &str) -> String {
     let mut in_quote = false;
     let mut out = Vec::new();
     for tok in s.split_whitespace() {
-        if tok.contains('"') || tok.starts_with('\'') || tok.starts_with('“') {
+        // Quote state is evaluated for the whole token before it can
+        // toggle: the closing token of a quote ("sayOpenAI\"") is still
+        // quoted text, and toggling first rewrote inside the quote.
+        let quoted = in_quote || tok.starts_with(['"', '\'', '“', '‘']);
+        if tok.matches('"').count() % 2 == 1 {
             in_quote = !in_quote;
         }
-        if !in_quote {
+        if tok.contains('“') {
+            in_quote = true;
+        }
+        if tok.contains('”') {
+            in_quote = false;
+        }
+        if !quoted {
             if let Some(split) = ["say", "write", "type", "open", "draw"].iter().find_map(|v| {
                 tok.strip_prefix(v).and_then(|rest| {
                     rest.chars()
@@ -278,18 +384,23 @@ fn split_stuck_verb_brand(s: &str) -> String {
 fn protected_payload_start(s: &str) -> usize {
     let mut earliest = s.len();
 
-    // Protect from the first quote onward
-    for q in ['"', '\'', '“', '‘'] {
-        if let Some(pos) = s.find(q) {
-            // Skip apostrophes inside contractions like "don't" or "MrBeast's"
-            if q == '\'' {
-                let before_alnum = s[..pos].chars().next_back().is_some_and(|c| c.is_alphanumeric());
-                let after_alnum = s[pos + 1..].chars().next().is_some_and(|c| c.is_alphanumeric());
-                if before_alnum && after_alnum {
-                    continue;
+    // Protect from the first quote onward. Every quote is scanned: the
+    // old first-occurrence search stopped at a contraction apostrophe
+    // ("don't open 'get hub'") and left the quoted text editable.
+    for (pos, q) in s.char_indices() {
+        match q {
+            '"' | '“' | '‘' => earliest = earliest.min(pos),
+            '\'' => {
+                // Skip apostrophes inside contractions like "don't"
+                let before_alnum =
+                    s[..pos].chars().next_back().is_some_and(|c| c.is_alphanumeric());
+                let after_alnum =
+                    s[pos + 1..].chars().next().is_some_and(|c| c.is_alphanumeric());
+                if !(before_alnum && after_alnum) {
+                    earliest = earliest.min(pos);
                 }
             }
-            earliest = earliest.min(pos);
+            _ => {}
         }
     }
 
@@ -329,6 +440,26 @@ fn protected_payload_start(s: &str) -> usize {
         "tulis ",
         "balas ",
         "katakan ",
+        // Hindi/Hinglish dictation: the payload after these is the
+        // message itself, never a command to normalize.
+        "likho ",
+        "likh do ",
+        "bhejo ",
+        "bhej do ",
+        "bolo ",
+        "kaho ",
+        "message karo ",
+        "comment karo ",
+        "type karo ",
+        "type kar do ",
+        "लिखो ",
+        "लिख दो ",
+        "भेजो ",
+        "भेज दो ",
+        "बोलो ",
+        "कहो ",
+        "टाइप करो ",
+        "मैसेज करो ",
     ] {
         if let Some(pos) = find_word_boundary_marker(&low, marker) {
             earliest = earliest.min(pos + marker.len());
@@ -399,16 +530,24 @@ fn replace_phrase_ci(text: &str, needle_low: &str, replacement: &str) -> Option<
 }
 
 fn build_context_vocabulary(ctx: &CorrectionContext) -> Vec<String> {
-    let mut vocab = Vec::new();
+    // Custom vocabulary first, then visible labels (what is on screen
+    // now), then installed apps; capped so a huge UIA label tree or
+    // app list cannot make every partial scan thousands of names, and
+    // a long app list cannot starve the labels out of the cap.
+    let mut vocab: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for src in ctx
         .custom_vocabulary
         .iter()
-        .chain(ctx.installed_apps.iter())
         .chain(ctx.visible_labels.iter())
+        .chain(ctx.installed_apps.iter())
     {
+        if vocab.len() >= 512 {
+            break;
+        }
         let clean = src.trim();
         if clean.len() >= 5 && clean.len() <= 32 && clean.split_whitespace().count() <= 2 {
-            if !vocab.iter().any(|v: &String| v.eq_ignore_ascii_case(clean)) {
+            if seen.insert(clean.to_ascii_lowercase()) {
                 vocab.push(clean.to_string());
             }
         }
@@ -418,16 +557,12 @@ fn build_context_vocabulary(ctx: &CorrectionContext) -> Vec<String> {
 
 fn apply_context_vocab(
     text: &str,
-    vocab: &[String],
+    single_vocab: &[(String, String)],
     applied: &mut Vec<(String, String)>,
 ) -> String {
     // Only consider single-word fuzzy replacements for tokens >= 6 chars with edit distance == 1
     // (tight precision so normal English verbs/nouns are never corrupted!).
-    let single_vocab: Vec<&str> = vocab
-        .iter()
-        .map(String::as_str)
-        .filter(|v| !v.contains(char::is_whitespace) && v.len() >= 6)
-        .collect();
+    // Candidates arrive precomputed from the context-change refresh.
     if single_vocab.is_empty() {
         return text.to_string();
     }
@@ -445,21 +580,21 @@ fn apply_context_vocab(
         }
         let mut best: Option<(&str, usize)> = None;
         let mut ambiguous = false;
-        for &cand in &single_vocab {
-            let clow = cand.to_ascii_lowercase();
-            if clow == low {
+        for (cand, clow) in single_vocab {
+            if *clow == low {
                 best = None;
                 break;
             }
-            if clow.as_bytes().first() != low.as_bytes().first() {
+            if clow.as_bytes().first() != low.as_bytes().first()
+                || clow.len().abs_diff(low.len()) > 1
+            {
                 continue;
             }
-            let d = levenshtein(&low, &clow);
-            if d == 1 {
+            if within_one_edit(&low, clow) {
                 if best.is_some() {
                     ambiguous = true;
                 } else {
-                    best = Some((cand, d));
+                    best = Some((cand.as_str(), 1));
                 }
             }
         }
@@ -485,6 +620,27 @@ fn is_common_english_word(w: &str) -> bool {
             | "please" | "second" | "minute" | "folder" | "before" | "change" | "switch" | "return"
             | "delete" | "remove" | "cancel" | "finish" | "upload" | "create" | "making" | "trying"
     )
+}
+
+/// Edit distance exactly 1, allocation-free for ASCII (the token side
+/// always is; a non-ASCII candidate falls back to the full DP).
+fn within_one_edit(a: &str, b: &str) -> bool {
+    if !b.is_ascii() {
+        return levenshtein(a, b) == 1;
+    }
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() == b.len() {
+        return a.iter().zip(b).filter(|(x, y)| x != y).count() == 1;
+    }
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    if long.len() - short.len() != 1 {
+        return false;
+    }
+    let mut i = 0;
+    while i < short.len() && short[i] == long[i] {
+        i += 1;
+    }
+    short[i..] == long[i + 1..]
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
@@ -575,12 +731,67 @@ mod tests {
     }
 
     #[test]
+    fn quoted_text_after_a_contraction_stays_verbatim() {
+        let corr = ContextSpeechCorrector::new();
+        assert_eq!(
+            corr.correct("don't open 'get hub'").corrected,
+            "don't open 'get hub'"
+        );
+        // Hindi dictation payloads are the message, not a command.
+        assert_eq!(
+            corr.correct("whats app par likho get hub code x").corrected,
+            "WhatsApp par likho get hub code x"
+        );
+        assert_eq!(
+            corr.correct("mera password get hub hai").corrected,
+            "mera password get hub hai"
+        );
+    }
+
+    #[test]
+    fn hindi_dictation_verbs_and_quoted_brands_stay_verbatim() {
+        let corr = ContextSpeechCorrector::new();
+        for text in [
+            "whats app par Rahul ko bolo get hub code x",
+            "whats app par likh do get hub code x",
+            "व्हाट्सएप पर बोलो get hub code x",
+            "व्हाट्सएप पर लिख दो get hub code x",
+            "व्हाट्सएप पर टाइप करो get hub code x",
+        ] {
+            let out = corr.correct(text).corrected;
+            assert!(out.ends_with("get hub code x"), "{text} -> {out}");
+        }
+        // A quoted stuck brand at the end of a quote is still quoted
+        // (everything from the first quote onward stays verbatim).
+        assert_eq!(
+            corr.correct("\"hello sayOpenAI\" open get hub").corrected,
+            "\"hello sayOpenAI\" open get hub"
+        );
+        // "Media" contains "dia" but is not the Dia browser.
+        corr.set_visible_labels("Media Player", vec![]);
+        assert_eq!(corr.correct("Open DR please.").corrected, "Open DR please.");
+    }
+
+    #[test]
     fn uses_live_context_vocabulary_for_tight_single_edit_typos() {
         let corr = ContextSpeechCorrector::new();
         corr.set_installed_apps(vec!["Blender".into(), "Audacity".into(), "Spotless".into()]);
         let out = corr.correct("Open Blendar");
         assert_eq!(out.corrected, "Open Blender");
         assert_eq!(out.raw_transcript, "Open Blendar");
+    }
+
+    #[test]
+    fn visible_labels_are_not_starved_by_a_huge_installed_app_list() {
+        let corr = ContextSpeechCorrector::new();
+        let apps: Vec<String> = (0..600).map(|i| format!("FillerApp{i}")).collect();
+        corr.update_context(CorrectionContext {
+            active_window_title: String::new(),
+            visible_labels: vec!["Blender".into()],
+            installed_apps: apps,
+            custom_vocabulary: Vec::new(),
+        });
+        assert_eq!(corr.correct("Open Blendar").corrected, "Open Blender");
     }
 
     #[test]
@@ -615,5 +826,61 @@ mod tests {
             corr.correct("Okay, can you close pen?").corrected,
             "Okay, can you close Paint?"
         );
+        // Derived context refreshes on change, not per partial: removing
+        // the apps removes the repairs again. "Paintball" is not Paint.
+        corr.set_installed_apps(vec!["Paintball".into()]);
+        assert_eq!(corr.correct("Open DR please.").corrected, "Open DR please.");
+        assert_eq!(corr.correct("Okay, can you close pen?").corrected, "Okay, can you close pen?");
+    }
+
+    #[test]
+    fn unchanged_context_does_not_rebuild_derived_vocabulary() {
+        let corr = ContextSpeechCorrector::new();
+        corr.set_visible_labels("Chrome", vec!["YouTube".into()]);
+        corr.set_visible_labels("Chrome", vec!["YouTube".into()]);
+        corr.set_installed_apps(vec!["Dia".into()]);
+        corr.set_installed_apps(vec!["Dia".into()]);
+        assert_eq!(corr.state.read().refreshes, 2);
+        corr.set_visible_labels("Chrome", vec!["GitHub".into()]);
+        assert_eq!(corr.state.read().refreshes, 3);
+    }
+
+    #[test]
+    fn correction_with_a_huge_context_stays_far_below_one_audio_frame() {
+        // Vocabulary/presence are precomputed on context change; a
+        // partial must not rebuild them (512-cap dedupe was O(n^2)).
+        let corr = ContextSpeechCorrector::new();
+        let apps: Vec<String> = (0..600).map(|i| format!("FillerApp{i}")).collect();
+        let labels: Vec<String> = (0..600).map(|i| format!("VisibleLabel{i}")).collect();
+        corr.update_context(CorrectionContext {
+            active_window_title: "Some Window".into(),
+            visible_labels: labels,
+            installed_apps: apps,
+            custom_vocabulary: Vec::new(),
+        });
+        let start = std::time::Instant::now();
+        for _ in 0..200 {
+            assert_eq!(
+                corr.correct(std::hint::black_box("youtube kholo aur mrbeast search karo"))
+                    .corrected,
+                "youtube kholo aur mrbeast search karo"
+            );
+        }
+        let each = start.elapsed() / 200;
+        assert!(each < std::time::Duration::from_millis(1), "{each:?}");
+    }
+
+    #[test]
+    fn credential_markers_match_words_not_substrings() {
+        // "footpath" contains "otp" and "secretary" contains "secret":
+        // substring matching disabled all correction for such speech.
+        let corr = ContextSpeechCorrector::new();
+        let out = corr.correct("open you tube near the footpath");
+        assert!(out.corrected.contains("YouTube"), "{}", out.corrected);
+        let out = corr.correct("open you tube secretary");
+        assert!(out.corrected.contains("YouTube"), "{}", out.corrected);
+        // The real markers still protect the whole transcript.
+        let out = corr.correct("my otp is you tube");
+        assert_eq!(out.corrected, "my otp is you tube");
     }
 }

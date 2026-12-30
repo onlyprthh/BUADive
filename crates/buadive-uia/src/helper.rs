@@ -8,17 +8,42 @@ use crate::engine::UiaEngine;
 use crate::types::UiSnapshot;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
 use std::time::Duration;
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
 pub const UIA_HELPER_TIMEOUT: Duration = Duration::from_millis(1500);
+/// One protocol line, bounded both directions: an unbounded
+/// `read_line` let a wedged/compromised peer grow memory without
+/// limit before the timeout ever fired. A capped snapshot
+/// (<=512 nodes, capped fields) serialises far below this.
+const MAX_HELPER_LINE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_HELPER_REQUEST_BYTES: u64 = 64 * 1024;
+
+/// Read one newline-terminated line with a hard byte bound.
+/// `Err` on an over-long line: the stream is desynchronised and
+/// the caller must kill the peer, never parse a truncated prefix.
+fn read_bounded_line(reader: &mut impl BufRead, max_bytes: u64) -> std::io::Result<Option<String>> {
+    let mut line = String::new();
+    let read = reader.by_ref().take(max_bytes + 1).read_line(&mut line)?;
+    if read == 0 {
+        return Ok(None);
+    }
+    if line.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("helper protocol line exceeds {max_bytes} bytes"),
+        ));
+    }
+    Ok(Some(line))
+}
 #[cfg(windows)]
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
 #[cfg(windows)]
@@ -173,8 +198,11 @@ pub async fn run_uia_helper_stdio() -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
 
-    for line in stdin.lock().lines() {
-        let line = line?;
+    let mut stdin = stdin.lock();
+    loop {
+        let Some(line) = read_bounded_line(&mut stdin, MAX_HELPER_REQUEST_BYTES)? else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -208,11 +236,19 @@ pub async fn run_uia_helper_stdio() -> Result<()> {
 }
 
 /// Parent-side supervisor managing a single Job-Object-bound `buadive uia-helper` child.
+///
+/// The request deadline is real, not decorative: a hung helper (the
+/// exact failure this process boundary exists for) used to block
+/// `read_line` forever, freezing the caller the timeout was meant to
+/// protect. Replies are read on a side thread; on timeout the child
+/// is killed and the helper is dead — a late reply can never be
+/// mistaken for the next request's answer.
 pub struct SupervisedUiaHelper {
     job: KillOnCloseJob,
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    replies: mpsc::Receiver<std::io::Result<String>>,
+    dead: bool,
 }
 
 impl SupervisedUiaHelper {
@@ -228,27 +264,122 @@ impl SupervisedUiaHelper {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn UIA helper {}", exe.display()))?;
-        let _ = job.assign_child(&child);
-        let stdin = child.stdin.take().context("Missing helper stdin")?;
-        let stdout = BufReader::new(child.stdout.take().context("Missing helper stdout")?);
-        Ok(Self {
-            job,
-            child,
-            stdin,
-            stdout,
-        })
+        // No silent orphan guarantee: if the job cannot own the child,
+        // kill it rather than claim kill-on-close protection we lack.
+        if let Err(e) = job.assign_child(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e.context("UIA helper could not be bound to its kill-on-close job"));
+        }
+        let (stdin, stdout) = match (child.stdin.take(), child.stdout.take()) {
+            (Some(stdin), Some(stdout)) => (stdin, stdout),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("Missing helper stdio pipes"));
+            }
+        };
+        // Bounded: a spewing helper must not grow an unbounded
+        // queue of up-to-8MiB lines in the reader thread while the
+        // caller is between requests. Capacity 1 + the line the
+        // reader is holding bounds it; the reader blocks on send
+        // until the next request reads or the helper is dropped.
+        let (tx, replies) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("buadive-uia-helper-reader".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    match read_bounded_line(&mut reader, MAX_HELPER_LINE_BYTES) {
+                        Ok(None) => break,
+                        Ok(Some(line)) => {
+                            if tx.send(Ok(line)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("Failed to spawn UIA helper reader thread")?;
+        Ok(Self { job, child, stdin, replies, dead: false })
     }
 
     pub fn request(&mut self, req: &HelperRequest) -> Result<HelperResponse> {
+        self.request_within(req, UIA_HELPER_TIMEOUT)
+    }
+
+    fn request_within(&mut self, req: &HelperRequest, limit: Duration) -> Result<HelperResponse> {
         let _ = &self.job;
-        writeln!(self.stdin, "{}", serde_json::to_string(req)?)?;
-        self.stdin.flush()?;
-        let mut line = String::new();
-        let n = self.stdout.read_line(&mut line)?;
-        if n == 0 {
-            return Err(anyhow!("UIA helper closed stdout unexpectedly"));
+        if self.dead {
+            return Err(anyhow!("UIA helper is dead (killed after a timeout); respawn it"));
         }
-        serde_json::from_str(line.trim()).context("Malformed UIA helper JSON response")
+        // A failed write/flush leaves the request half-delivered:
+        // the helper may still answer it, and that late reply
+        // would be served as the next request's answer. Kill.
+        if let Err(e) = writeln!(self.stdin, "{}", serde_json::to_string(req)?)
+            .and_then(|()| self.stdin.flush())
+        {
+            self.kill();
+            return Err(e).context("UIA helper stdin failed; helper killed");
+        }
+        match self.replies.recv_timeout(limit) {
+            Ok(Ok(line)) => match serde_json::from_str(line.trim()) {
+                Ok(resp) if response_matches(req, &resp) => Ok(resp),
+                Ok(_) => {
+                    // A Pong answering a snapshot request (or vice
+                    // versa) means the stream is desynchronised:
+                    // this reply belongs to another request, and
+                    // the real one is still queued behind it.
+                    self.kill();
+                    Err(anyhow!(
+                        "UIA helper reply does not match the request; helper killed"
+                    ))
+                }
+                Err(e) => {
+                    // One stray log line desynchronises the whole
+                    // stream: the real reply is still queued and
+                    // must never answer the next request.
+                    self.kill();
+                    Err(e).context("Malformed UIA helper JSON response; helper killed")
+                }
+            },
+            Ok(Err(e)) => {
+                self.kill();
+                Err(e).context("UIA helper stdout failed")
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.kill();
+                Err(anyhow!(
+                    "UIA helper timed out after {}ms and was killed",
+                    limit.as_millis()
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.kill();
+                Err(anyhow!("UIA helper closed stdout unexpectedly"))
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        self.dead = true;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn response_matches(req: &HelperRequest, resp: &HelperResponse) -> bool {
+    match (req, resp) {
+        (HelperRequest::Ping, HelperResponse::Pong) => true,
+        (HelperRequest::SnapshotForeground { .. }, HelperResponse::Snapshot { .. }) => true,
+        (HelperRequest::SnapshotWindow { .. }, HelperResponse::Snapshot { .. }) => true,
+        // An error reply is valid for any request.
+        (_, HelperResponse::Error { .. }) => true,
+        _ => false,
     }
 }
 
@@ -276,5 +407,80 @@ mod tests {
         let resp = HelperResponse::Pong;
         let raw_r = serde_json::to_string(&resp).unwrap();
         assert!(raw_r.contains("\"pong\""));
+    }
+
+    #[test]
+    fn helper_protocol_lines_are_bounded() {
+        let mut ok = std::io::Cursor::new(b"{\"op\":\"ping\"}\n".to_vec());
+        assert_eq!(
+            read_bounded_line(&mut ok, MAX_HELPER_REQUEST_BYTES).unwrap().unwrap().trim(),
+            "{\"op\":\"ping\"}"
+        );
+        let mut huge = std::io::Cursor::new(vec![b'x'; (MAX_HELPER_REQUEST_BYTES + 10) as usize]);
+        assert!(read_bounded_line(&mut huge, MAX_HELPER_REQUEST_BYTES).is_err());
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(read_bounded_line(&mut empty, 16).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hung_helper_times_out_is_killed_and_stays_dead() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("buadive-helper-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("hung-helper.sh");
+        std::fs::write(&script, "#!/bin/sh\n# never replies\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut helper = SupervisedUiaHelper::spawn(&script).unwrap();
+        let err = helper
+            .request_within(&HelperRequest::Ping, Duration::from_millis(120))
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        // A late reply must never answer the next request: it stays dead.
+        let err = helper
+            .request_within(&HelperRequest::Ping, Duration::from_millis(120))
+            .unwrap_err();
+        assert!(err.to_string().contains("dead"), "{err}");
+        drop(helper);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_reply_must_match_the_request_kind() {
+        assert!(response_matches(&HelperRequest::Ping, &HelperResponse::Pong));
+        assert!(!response_matches(
+            &HelperRequest::SnapshotForeground { max_nodes: 10 },
+            &HelperResponse::Pong
+        ));
+        assert!(response_matches(
+            &HelperRequest::Ping,
+            &HelperResponse::Error { message: "x".into() }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_helper_reply_desyncs_and_stays_dead() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("buadive-helper-garbage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("garbage-helper.sh");
+        // A stray log line before the real reply: the stream is
+        // desynchronised, so the queued Pong must never be served
+        // as the *next* request's answer.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nread line\necho 'startup log, not protocol'\necho '{\"status\":\"pong\"}'\nread line\necho '{\"status\":\"pong\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut helper = SupervisedUiaHelper::spawn(&script).unwrap();
+        assert!(helper.request_within(&HelperRequest::Ping, Duration::from_secs(2)).is_err());
+        let err = helper
+            .request_within(&HelperRequest::Ping, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(err.to_string().contains("dead"), "{err}");
+        drop(helper);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

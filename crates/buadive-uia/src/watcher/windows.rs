@@ -1,7 +1,7 @@
 //! WinEvent hooks, installed only while a task runs.
 use super::RawWinSignal;
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
@@ -11,10 +11,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
-static HOOK_TX: OnceLock<parking_lot::Mutex<Option<mpsc::Sender<RawWinSignal>>>> = OnceLock::new();
+/// Sender + task-generation counter in one slot, replaced on every
+/// spawn: the callback stamps each event with the generation active
+/// when it fired, under the same try_lock as the send.
+type HookSlot = Option<(mpsc::SyncSender<RawWinSignal>, Arc<AtomicU64>)>;
+static HOOK_TX: OnceLock<parking_lot::Mutex<HookSlot>> = OnceLock::new();
 static HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-fn hook_tx_slot() -> &'static parking_lot::Mutex<Option<mpsc::Sender<RawWinSignal>>> {
+fn hook_tx_slot() -> &'static parking_lot::Mutex<HookSlot> {
     HOOK_TX.get_or_init(|| parking_lot::Mutex::new(None))
 }
 
@@ -33,16 +37,20 @@ unsafe extern "system" fn win_event_proc(
     if !HOOK_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let sig = if event == EVENT_SYSTEM_FOREGROUND {
-        RawWinSignal::ForegroundChanged
-    } else if event == EVENT_OBJECT_FOCUS {
-        RawWinSignal::FocusChanged
-    } else {
+    if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_OBJECT_FOCUS {
         return;
-    };
+    }
     if let Some(guard) = hook_tx_slot().try_lock() {
-        if let Some(ref tx) = *guard {
-            let _ = tx.send(sig);
+        if let Some((tx, generation)) = &*guard {
+            let task_gen = generation.load(Ordering::Acquire);
+            let sig = if event == EVENT_SYSTEM_FOREGROUND {
+                RawWinSignal::foreground(task_gen)
+            } else {
+                RawWinSignal::focus(task_gen)
+            };
+            // try_send: the callback must never block, and a full
+            // queue already means "changed" is pending.
+            let _ = tx.try_send(sig);
         }
     }
 }
@@ -53,10 +61,11 @@ pub(super) fn disarm() {
 
 pub(super) fn spawn(
     active_hook: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
     shutdown_hook: Arc<AtomicBool>,
-    sig_tx: mpsc::Sender<RawWinSignal>,
+    sig_tx: mpsc::SyncSender<RawWinSignal>,
 ) -> Result<()> {
-    *hook_tx_slot().lock() = Some(sig_tx);
+    *hook_tx_slot().lock() = Some((sig_tx, generation));
 
     // Lightweight WinEvent hook thread. Installs out-of-context hooks ONLY when
     // `active_task` is true, pumps its own message queue, and immediately unhooks on idle!

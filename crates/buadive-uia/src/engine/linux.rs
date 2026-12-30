@@ -109,8 +109,10 @@ impl Backend {
     }
     pub fn query_region(&self, h: isize, r: Rect, limit: usize) -> Result<Vec<UiNode>> {
         let mut nodes: Vec<UiNode> = self.worker.call(json!(["nodes", h, 1000, "region", r]))?;
-        nodes.sort_by_key(|n| n.rect.area());
-        nodes.truncate(limit);
+        // Innermost interactive control first, like the other backends:
+        // a small text label inside a button must not win the region.
+        nodes.sort_by_key(|n| (!n.is_interactive(), n.rect.area()));
+        nodes.truncate(limit.max(1));
         Ok(nodes)
     }
     pub fn expand_subtree(&self, id: &str, limit: usize) -> Result<Vec<UiNode>> {
@@ -141,17 +143,50 @@ impl Backend {
     }
     pub fn activate_browser_tab(&mut self, h: isize, q: &[String]) -> Result<Option<BrowserTab>> {
         self.tabs_cache.invalidate(h);
-        let best = self
-            .tab_nodes(h)?
-            .into_iter()
-            .filter_map(|(tab, id)| {
-                let score = score_browser_tab_match(&tab.title, q);
-                (score > 0).then_some((score, tab, id))
-            })
-            .max_by_key(|p| p.0);
+        let mut best: Option<(usize, BrowserTab, String)> = None;
+        let mut tied_title: Option<String> = None;
+        for (tab, id) in self.tab_nodes(h)? {
+            let score = score_browser_tab_match(&tab.title, q);
+            if score == 0 {
+                continue;
+            }
+            match &best {
+                None => best = Some((score, tab, id)),
+                Some((best_score, _, _)) if score > *best_score => {
+                    tied_title = None;
+                    best = Some((score, tab, id));
+                }
+                Some((best_score, best_tab, _)) if score == *best_score => {
+                    tied_title = Some(best_tab.title.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some(title) = tied_title {
+            return Err(anyhow!(
+                "Ambiguous browser tab '{title}': several tabs match equally; refusing to guess"
+            ));
+        }
         if let Some((_, tab, id)) = best {
             if !tab.is_selected {
-                self.select(&id)?;
+                // The select result decides: ignoring a refusal/unknown
+                // reported a tab switch that never happened.
+                let result = self.select(&id)?;
+                match result.outcome {
+                    super::InvokeOutcome::Invoked => {}
+                    super::InvokeOutcome::Unknown => {
+                        return Err(anyhow!(
+                            "UNKNOWN (may have switched; verify the window title before retrying): {}",
+                            result.message
+                        ));
+                    }
+                    super::InvokeOutcome::NotInvoked => {
+                        return Err(anyhow!(
+                            "Matched browser tab '{}' but could not activate it",
+                            tab.title
+                        ));
+                    }
+                }
             }
             return Ok(Some(tab));
         }
@@ -164,49 +199,65 @@ impl Backend {
             Some(node.center()),
         ))
     }
-    pub fn invoke(&self, id: &str) -> Result<UiaActionResult> {
-        match self.act(id, "invoke", "") {
+    /// Activating AT-SPI action: a worker read timeout means the action
+    /// may already have been dispatched; report Unknown instead of a
+    /// plain error so the caller does not blindly retry with a hardware
+    /// click and double-act. Applies to toggle/select/expand exactly as
+    /// to invoke.
+    fn act_activating(&self, id: &str, action: &str) -> Result<UiaActionResult> {
+        self.act_activating_value(id, action, "")
+    }
+
+    fn act_activating_value(
+        &self,
+        id: &str,
+        action: &str,
+        value: &str,
+    ) -> Result<UiaActionResult> {
+        match self.act(id, action, value) {
             Ok(result) => Ok(result),
-            // A worker read timeout means the AT-SPI action may already have
-            // been dispatched; report Unknown instead of a plain error so the
-            // caller does not blindly retry with a hardware click.
-            Err(e)
-                if e.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| {
-                            matches!(
-                                io.kind(),
-                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                            )
-                        })
-                }) =>
-            {
-                Ok(UiaActionResult::unknown(
-                    format!("AT-SPI invoke timed out for {id}"),
-                    None,
-                ))
-            }
+            Err(e) if is_worker_timeout(&e) => Ok(UiaActionResult::unknown(
+                format!("AT-SPI {action} timed out for {id}"),
+                None,
+            )),
             Err(e) => Err(e),
         }
     }
+
+    /// set_value/focus timeouts fail closed as errors (a fallback
+    /// retype would duplicate text that may have landed), but the
+    /// error says the outcome is unknown, not "did not happen".
+    fn act_strict(&self, id: &str, action: &str, value: &str) -> Result<UiaActionResult> {
+        match self.act(id, action, value) {
+            Ok(result) => Ok(result),
+            Err(e) if is_worker_timeout(&e) => Err(anyhow!(
+                "UNKNOWN (may have fired; verify before retrying): AT-SPI {action} timed out for {id}"
+            )),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn invoke(&self, id: &str) -> Result<UiaActionResult> {
+        self.act_activating(id, "invoke")
+    }
     pub fn toggle(&self, id: &str) -> Result<UiaActionResult> {
-        self.act(id, "toggle", "")
+        self.act_activating(id, "toggle")
     }
     pub fn select(&self, id: &str) -> Result<UiaActionResult> {
-        self.act(id, "select", "")
+        self.act_activating(id, "select")
     }
     pub fn focus(&self, id: &str) -> Result<UiaActionResult> {
-        self.act(id, "focus", "")
+        self.act_strict(id, "focus", "")
     }
     pub fn expand(&self, id: &str, expand: bool) -> Result<UiaActionResult> {
-        self.act(id, if expand { "expand" } else { "collapse" }, "")
+        self.act_activating(id, if expand { "expand" } else { "collapse" })
     }
     pub fn scroll(&self, id: &str, d: &str) -> Result<UiaActionResult> {
-        self.act(id, "scroll", d)
+        // Unknown on timeout, never a plain error a wheel fallback
+        // would double-scroll from. Direction rides in the value slot.
+        self.act_activating_value(id, "scroll", d)
     }
     pub fn set_value(&self, id: &str, v: &str) -> Result<UiaActionResult> {
-        self.act(id, "value", v)
+        self.act_strict(id, "value", v)
     }
     pub fn verify_target(
         &self,
@@ -240,6 +291,19 @@ fn tabs(w: &WindowInfo, nodes: &[UiNode]) -> Vec<BrowserTab> {
             is_selected: n.state.as_deref() == Some("selected"),
         })
         .collect()
+}
+
+fn is_worker_timeout(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+    })
 }
 
 pub(crate) const SCRIPT: &str = concat!(

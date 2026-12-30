@@ -1,8 +1,9 @@
 //! macOS Accessibility backend. Lives on the engine's worker thread.
 //! `hwnd` is a CGWindowID and every coordinate is a global point with a top-left origin.
 use super::{
-    is_browser_process, is_worth_showing, is_zero_uia_gpu_process, rect_intersects_viewport,
-    score_browser_tab_match, BrowserTabsCache, NodeFilter, UiaActionResult,
+    bind_element, is_browser_process, is_worth_showing, is_zero_uia_gpu_process,
+    rect_intersects_viewport, score_browser_tab_match, BrowserTabsCache, NodeFilter,
+    UiaActionResult,
 };
 use crate::ax::{self, Element};
 use crate::types::{
@@ -74,7 +75,7 @@ fn parse_window(w: &CFDictionary<CFString, CFType>) -> Option<ScreenWindow> {
         layer: int("kCGWindowLayer").unwrap_or(0) as i32,
         owner: string("kCGWindowOwnerName"),
         title: string("kCGWindowName"),
-        rect: Rect { left: x, top: y, right: x + side("Width")?, bottom: y + side("Height")? },
+        rect: Rect { left: x, top: y, right: x.saturating_add(side("Width")?), bottom: y.saturating_add(side("Height")?) },
     })
 }
 
@@ -185,6 +186,9 @@ pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
 
 pub(super) struct Backend {
     elements: HashMap<String, (Element, Rect)>,
+    /// Generation for query-result ids, so a reused `q1` never silently
+    /// rebinds an id a caller still holds to a different element.
+    query_seq: u64,
     woken: HashSet<i32>,
     tabs_cache: BrowserTabsCache,
     attributes: CFRetained<CFArray>,
@@ -462,7 +466,7 @@ impl Walk<'_> {
                 };
             leaf |= node.role == "edit";
             if is_worth_showing(&node) && self.admit(&node) {
-                self.elements.insert(node.id.clone(), (el.clone(), rect));
+                bind_element(&mut *self.elements, node.id.clone(), el.clone(), rect);
                 self.nodes.push(node);
             }
             if matches!(raw.role.as_str(), "AXScrollArea" | "AXWebArea") && !clip.is_empty() {
@@ -502,7 +506,7 @@ impl Walk<'_> {
         let Some(rect) = raw.rect.filter(|r| !r.is_empty()) else { return };
         let (node, _) = describe(&item, &raw, self.nodes.len() + 1);
         if !node.name.is_empty() && self.admit(&node) {
-            self.elements.insert(node.id.clone(), (item, rect));
+            bind_element(&mut *self.elements, node.id.clone(), item, rect);
             self.nodes.push(node);
         }
     }
@@ -523,6 +527,7 @@ impl Backend {
         let names = CFArray::<CFString>::from_retained_objects(&names);
         Ok(Self {
             elements: HashMap::new(),
+            query_seq: 0,
             woken: HashSet::new(),
             tabs_cache: BrowserTabsCache::new(),
             attributes: unsafe { CFRetained::cast_unchecked(names) },
@@ -554,6 +559,12 @@ impl Backend {
         observe_only: bool,
         goal: Option<&str>,
     ) -> Result<UiSnapshot> {
+        // Bound snapshots replace bindings from the first moment, so
+        // early returns (no target, zero-UIA app, untrusted AX) never
+        // leave the previous window's ids invocable.
+        if !observe_only {
+            self.elements.clear();
+        }
         let start = Instant::now();
         if !ax::trusted() {
             bail!(ax::ACCESS_HELP);
@@ -638,8 +649,9 @@ impl Backend {
         if node.rect.is_empty() {
             return Ok(None);
         }
-        node.id = "qf0".into();
-        self.elements.insert(node.id.clone(), (el, node.rect));
+        self.query_seq += 1;
+        node.id = format!("qf{}_0", self.query_seq);
+        bind_element(&mut self.elements, node.id.clone(), el, node.rect);
         Ok(Some(node))
     }
 
@@ -680,12 +692,15 @@ impl Backend {
             .collect()
     }
 
-    /// Gives query results their own IDs, so they never replace the snapshot's.
+    /// Gives query results generation-scoped IDs, so they never replace
+    /// the snapshot's or a previous query's bindings.
     fn bind(&mut self, prefix: &str, found: Vec<(UiNode, Element)>, limit: usize) -> Vec<UiNode> {
+        self.query_seq += 1;
+        let generation = self.query_seq;
         let mut out = Vec::new();
         for (mut node, el) in found.into_iter().take(limit.max(1)) {
-            node.id = format!("{prefix}{}", out.len() + 1);
-            self.elements.insert(node.id.clone(), (el, node.rect));
+            node.id = format!("{prefix}{generation}_{}", out.len() + 1);
+            bind_element(&mut self.elements, node.id.clone(), el, node.rect);
             out.push(node);
         }
         out
@@ -776,17 +791,43 @@ impl Backend {
     pub fn activate_browser_tab(&mut self, hwnd: isize, queries: &[String]) -> Result<Option<BrowserTab>> {
         self.tabs_cache.invalidate(hwnd);
         let mut best: Option<(usize, BrowserTab, Element)> = None;
+        let mut tied_title: Option<String> = None;
         for (tab, el) in self.tabs_of(hwnd)? {
             let score = score_browser_tab_match(&tab.title, queries);
-            if score > best.as_ref().map_or(0, |b| b.0) {
-                best = Some((score, tab, el));
+            if score == 0 {
+                continue;
+            }
+            match &best {
+                None => best = Some((score, tab, el)),
+                Some((best_score, best_tab, _)) if score > *best_score => {
+                    tied_title = None;
+                    best = Some((score, tab, el));
+                }
+                Some((best_score, best_tab, _)) if score == *best_score => {
+                    tied_title = Some(best_tab.title.clone());
+                }
+                _ => {}
             }
         }
+        if let Some(title) = tied_title {
+            return Err(anyhow!(
+                "Ambiguous browser tab '{title}': several tabs match equally; refusing to guess"
+            ));
+        }
         let Some((_, tab, el)) = best else { return Ok(None) };
-        if tab.is_selected || pressed(&el) {
+        if tab.is_selected {
             return Ok(Some(tab));
         }
-        Err(anyhow!("Matched browser tab '{}' but could not activate it", tab.title))
+        match press(&el) {
+            Press::Done => Ok(Some(tab)),
+            Press::Unknown => Err(anyhow!(
+                "UNKNOWN (may have switched; verify the window title before retrying): AXPress did not complete for tab '{}'",
+                tab.title
+            )),
+            Press::Refused => {
+                Err(anyhow!("Matched browser tab '{}' but could not activate it", tab.title))
+            }
+        }
     }
 
     pub fn invoke(&self, id: &str) -> Result<UiaActionResult> {
@@ -800,7 +841,11 @@ impl Backend {
                 format!("AXPress did not complete for {id} (dialog/async)"),
                 Some(center),
             ),
-            _ if ax::set_flag(el, "AXSelected", true) => done(true, format!("Selected {id}"), center),
+            _ if ax::set_flag(el, "AXSelected", true)
+                && ax::flag(el, "AXSelected") == Some(true) =>
+            {
+                done(true, format!("Selected {id}"), center)
+            }
             _ => done(false, format!("Element {id} has no press action; use coordinate click"), center),
         })
     }
@@ -809,8 +854,11 @@ impl Backend {
         let (el, center) = self.cached(id)?;
         ax::set_flag(el, "AXFocused", true);
         // Some fields accept the call and ignore it, so read the value back.
-        let set = ax::set(el, "AXValue", &CFString::from_str(value))
-            && ax::text(el, "AXValue").unwrap_or_default() == value.trim();
+        let read_back = ax::set(el, "AXValue", &CFString::from_str(value))
+            .then(|| ax::text(el, "AXValue").unwrap_or_default());
+        let set = read_back
+            .as_deref()
+            .is_some_and(|text| text == value || text == value.trim());
         Ok(if set {
             done(true, format!("Set value on {id} via AXValue"), center)
         } else {
@@ -820,17 +868,30 @@ impl Backend {
 
     pub fn toggle(&self, id: &str) -> Result<UiaActionResult> {
         let (el, center) = self.cached(id)?;
-        Ok(match pressed(el) {
-            true => done(true, format!("Toggled {id}"), center),
-            false => done(false, format!("Toggle unavailable on {id}"), center),
+        Ok(match press(el) {
+            Press::Done => done(true, format!("Toggled {id}"), center),
+            // CannotComplete may already have flipped the state; a
+            // hardware-click fallback would flip it back.
+            Press::Unknown => UiaActionResult::unknown(
+                format!("AXPress did not complete for {id} (dialog/async)"),
+                Some(center),
+            ),
+            Press::Refused => done(false, format!("Toggle unavailable on {id}"), center),
         })
     }
 
     pub fn select(&self, id: &str) -> Result<UiaActionResult> {
         let (el, center) = self.cached(id)?;
-        Ok(match ax::set_flag(el, "AXSelected", true) || pressed(el) {
-            true => done(true, format!("Selected {id}"), center),
-            false => done(false, format!("Selection unavailable on {id}"), center),
+        if ax::set_flag(el, "AXSelected", true) && ax::flag(el, "AXSelected") == Some(true) {
+            return Ok(done(true, format!("Selected {id}"), center));
+        }
+        Ok(match press(el) {
+            Press::Done => done(true, format!("Selected {id}"), center),
+            Press::Unknown => UiaActionResult::unknown(
+                format!("AXPress did not complete for {id} (dialog/async)"),
+                Some(center),
+            ),
+            Press::Refused => done(false, format!("Selection unavailable on {id}"), center),
         })
     }
 
@@ -840,20 +901,31 @@ impl Backend {
             let value = ax::get(el, "AXValue")?;
             Some(value.downcast_ref::<CFNumber>()?.as_i64()? != 0)
         });
-        let ok = open == Some(expand) || ax::set_flag(el, "AXExpanded", expand) || pressed(el);
         let verb = if expand { "Expanded" } else { "Collapsed" };
-        Ok(match ok {
-            true => done(true, format!("{verb} {id}"), center),
-            false => done(false, format!("Expand unavailable on {id}"), center),
+        if open == Some(expand) {
+            return Ok(done(true, format!("{verb} {id}"), center));
+        }
+        if ax::set_flag(el, "AXExpanded", expand) && ax::flag(el, "AXExpanded") == Some(expand) {
+            return Ok(done(true, format!("{verb} {id}"), center));
+        }
+        Ok(match press(el) {
+            Press::Done => done(true, format!("{verb} {id}"), center),
+            Press::Unknown => UiaActionResult::unknown(
+                format!("AXPress did not complete for {id} (dialog/async)"),
+                Some(center),
+            ),
+            Press::Refused => done(false, format!("Expand unavailable on {id}"), center),
         })
     }
 
     pub fn focus(&self, id: &str) -> Result<UiaActionResult> {
         let (el, center) = self.cached(id)?;
-        if !ax::set_flag(el, "AXFocused", true) {
-            bail!("Could not focus typing target");
+        // Verified: AXFocused accepted while focus stays elsewhere
+        // sends the following typing into the wrong field.
+        if ax::set_flag(el, "AXFocused", true) && ax::flag(el, "AXFocused") == Some(true) {
+            return Ok(done(true, format!("Focused {id}"), center));
         }
-        Ok(done(true, format!("Focused {id}"), center))
+        Ok(done(false, format!("Could not focus {id} (keyboard focus did not move)"), center))
     }
 
     /// Accessibility has no page scroll. The caller falls back to the wheel.
@@ -908,8 +980,21 @@ fn done(used_pattern: bool, message: String, center: (i32, i32)) -> UiaActionRes
     UiaActionResult::from_used_pattern(used_pattern, message, Some(center))
 }
 
-fn pressed(el: &AXUIElement) -> bool {
-    matches!(ax::perform(el, "AXPress"), AXError::Success | AXError::CannotComplete)
+enum Press {
+    Done,
+    /// CannotComplete: the press may already have fired (modal/async).
+    /// Treating it as success — or as failure a click can retry — are
+    /// both wrong; it is Unknown.
+    Unknown,
+    Refused,
+}
+
+fn press(el: &AXUIElement) -> Press {
+    match ax::perform(el, "AXPress") {
+        AXError::Success => Press::Done,
+        AXError::CannotComplete => Press::Unknown,
+        _ => Press::Refused,
+    }
 }
 
 /// Tab strip only: page content is skipped, so this stays fast on large pages.

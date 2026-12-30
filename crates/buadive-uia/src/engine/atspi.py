@@ -465,29 +465,69 @@ def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
 
 
 def perform(obj, op, arg):
+    # Every branch verifies the resulting state: a provider returning
+    # True without acting (or clamped at a limit) is false success,
+    # and the caller would skip the real input that would have worked.
     if op == "focus":
-        return obj.grab_focus()
+        if not obj.grab_focus():
+            return False
+        obj.clear_cache()
+        return obj.get_state_set().contains(S.FOCUSED)
     if op == "value":
-        return "EditableText" in obj.get_interfaces() and obj.set_text_contents(arg)
-    if op == "select" and "Selection" in obj.get_parent().get_interfaces():
-        return obj.get_parent().select_child(obj.get_index_in_parent())
-    if op in ("expand", "collapse") and obj.get_state_set().contains(S.EXPANDED) == (
-        op == "expand"
-    ):
+        if "EditableText" not in obj.get_interfaces() or not obj.set_text_contents(arg):
+            return False
+        if "Text" in obj.get_interfaces():
+            text = A.Text.get_text(obj, 0, obj.get_character_count())
+            return text == arg or text.strip() == arg.strip()
         return True
+    if op == "select":
+        parent = obj.get_parent()
+        if parent and "Selection" in parent.get_interfaces():
+            if not parent.select_child(obj.get_index_in_parent()):
+                return False
+            obj.clear_cache()
+            return obj.get_state_set().contains(S.SELECTED)
+        # No generic click fallback: clicking a row opens it, which is
+        # not selecting it. Only an action actually named select counts.
+        return do_named_action(obj, ("select",))
+    if op in ("expand", "collapse"):
+        want = op == "expand"
+        if obj.get_state_set().contains(S.EXPANDED) == want:
+            return True
+        if not do_named_action(obj, (op, "expand or collapse", "toggle")):
+            return False
+        obj.clear_cache()
+        return obj.get_state_set().contains(S.EXPANDED) == want
     if op == "scroll":
+        if arg not in ("up", "down", "left", "right"):
+            return False
         if "Value" not in obj.get_interfaces():
             return False
-        step = max(
-            obj.get_minimum_increment(), (obj.get_maximum_value() - obj.get_minimum_value()) / 10
+        lo, hi, current = (
+            obj.get_minimum_value(),
+            obj.get_maximum_value(),
+            obj.get_current_value(),
         )
-        return obj.set_current_value(
-            obj.get_current_value() + (-step if arg in ("left", "up") else step)
-        )
-    if "Action" in obj.get_interfaces():
-        for i in range(obj.get_n_actions()):
-            if obj.get_action_name(i).lower() in (op, "press", "activate", "click", "toggle"):
-                return obj.do_action(i)
+        step = max(obj.get_minimum_increment(), (hi - lo) / 10)
+        target = min(hi, max(lo, current + (-step if arg in ("left", "up") else step)))
+        if target == current:
+            return False  # already at the limit: nothing scrolled
+        if not obj.set_current_value(target):
+            return False
+        return obj.get_current_value() != current
+    if op == "toggle":
+        return do_named_action(obj, ("toggle", "press", "click", "activate"))
+    if op == "invoke":
+        return do_named_action(obj, ("press", "activate", "click", "invoke"))
+    return False
+
+
+def do_named_action(obj, names):
+    if "Action" not in obj.get_interfaces():
+        return False
+    for i in range(obj.get_n_actions()):
+        if obj.get_action_name(i).lower() in names:
+            return obj.do_action(i)
     return False
 
 

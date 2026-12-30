@@ -2,12 +2,29 @@
 //! While a task is running, both partial and final transcripts need evidence of
 //! a request. Unrelated speech must never reach the interruption queue.
 fn words(raw: &str) -> String {
-    raw.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('’', "'")
+    // Keep the Devanagari block whole: vowel signs are not alphanumeric and
+    // splitting on them would shred Hindi words ("यूट्यूब" -> fragments).
+    // One pass, one allocation: this normalization runs several times per
+    // partial across the audience gates.
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_alphanumeric()
+            || matches!(c, '\'' | '’')
+            || (matches!(c, '\u{0900}'..='\u{097F}') && !matches!(c, '\u{0964}' | '\u{0965}'))
+        {
+            if c == '’' {
+                out.push('\'');
+            } else {
+                out.extend(c.to_lowercase());
+            }
+        } else if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 pub fn addressed(raw: &str) -> bool {
@@ -15,8 +32,11 @@ pub fn addressed(raw: &str) -> bool {
 }
 
 pub fn follow_up(raw: &str) -> bool {
-    let line = words(raw);
-    if !instruction(&line) {
+    follow_up_line(&words(raw))
+}
+
+fn follow_up_line(line: &str) -> bool {
+    if !instruction(line) {
         return false;
     }
     [
@@ -38,6 +58,16 @@ pub fn follow_up(raw: &str) -> bool {
         "one more thing ",
         "make it ",
         "make that ",
+        // Hindi correction / dependency openings.
+        "nahi ",
+        "nahin ",
+        "ek minute ",
+        "zara ruko ",
+        "mera matlab ",
+        "uske baad ",
+        "dusra wala ",
+        "नहीं ",
+        "एक मिनट ",
         "change it ",
         "use ",
         "add ",
@@ -63,30 +93,61 @@ pub fn can_steer_early(raw: &str, active: bool) -> bool {
         return request.split_whitespace().count() >= 2;
     }
     let eligible = if active { instruction(&line) } else { site_clause(&line).is_some() };
-    eligible && !side_conversation(raw)
+    eligible && !side_conversation_line(&line, raw)
 }
 
 // Display an intended request even when its destination is incomplete or
 // the action must wait for final speech. Never display a bystander's aside.
 pub(crate) fn show_partial(raw: &str, active: bool, user_activated: bool) -> bool {
-    addressed(raw) || ((active || user_activated) && instruction(&words(raw)) && !side_conversation(raw))
+    let line = words(raw);
+    payload(&line).is_some()
+        || ((active || user_activated)
+            && instruction(&line)
+            && !side_conversation_line(&line, raw))
 }
 
 /// Check the final text independently. A rejected partial can otherwise
 /// interrupt a task as soon as the recognizer finishes the same sentence.
 pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
+    let line = words(raw);
     if !active {
-        return !side_conversation(raw);
+        return !side_conversation_line(&line, raw);
     }
-    if addressed(raw) || buadive_core::app_command::parse(raw).is_some()
+    if payload(&line).is_some() || buadive_core::app_command::parse(raw).is_some()
         || buadive_core::to_english(raw).is_some()
     {
         return true;
     }
-    !side_conversation(raw) && instruction(&words(raw))
+    !side_conversation_line(&line, raw) && instruction(&line)
 }
 
 fn instruction(mut line: &str) -> bool {
+    // A complete Hindi/Hinglish command ("youtube kholo", "tab band karo",
+    // "ruko") is an instruction, as is a Hindi correction/hold opening
+    // ("nahi dusra wala …", "ek minute …"). A bare dependency lead
+    // ("phir milte hain") is not.
+    if buadive_core::hindi::command(line).is_some() {
+        return true;
+    }
+    // A site clause with its next clause attached ("youtube kholo aur
+    // mrbeast search karo") is an instruction even though the whole
+    // sentence is not a complete Hindi command phrase.
+    if site_clause(line).is_some() {
+        return true;
+    }
+    if let Some(translated) = buadive_core::hindi::lead(line) {
+        if ["no", "wait", "i meant", "i mean", "scratch that", "never mind", "the other one"]
+            .iter()
+            .any(|prefix| {
+                translated == *prefix
+                    || translated
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with([' ', ',']))
+            })
+        {
+            return true;
+        }
+    }
     // A connective only joins clauses. "And he tried..." needs to stay
     // silent, whereas "and then open the browser" has its own instruction.
     while let Some(rest) = [
@@ -153,14 +214,34 @@ fn imperative(line: &str) -> bool {
 /// A clear imperative can stream the first planned action. Ambiguous speech
 /// waits for the full audience decision, even during a conversation.
 pub fn direct_request(raw: &str) -> bool {
-    imperative(&words(raw)) && !side_conversation(raw)
+    let line = words(raw);
+    if side_conversation_line(&line, raw) {
+        return false;
+    }
+    if imperative(&line) {
+        return true;
+    }
+    // Verb-final Hindi imperative: "youtube kholo" / "tab band karo".
+    buadive_core::hindi::command(raw).is_some_and(|english| imperative(&english))
 }
 
 // Two-word, fixed destinations only. In particular, "Open YouTube" alone
 // may still become "Open YouTube Music". Never stream the search terms.
 fn site_clause(line: &str) -> Option<&str> {
-    let (head, rest) = line.split_once(" and").or_else(|| line.split_once(" then"))?;
-    if !matches!(head, "open youtube" | "launch youtube" | "open github" | "launch github") {
+    // The earliest separator in the line, not the first separator type
+    // that matches anywhere: "youtube kholo aur … and …" breaks at
+    // "aur", and searching for " and" first hid the Hindi clause.
+    let (pos, sep_len) = [" and", " then", " aur", " phir", " और", " फिर"]
+        .iter()
+        .filter_map(|sep| line.find(sep).map(|pos| (pos, sep.len())))
+        .min_by_key(|(pos, _)| *pos)?;
+    let head = &line[..pos];
+    let rest = &line[pos + sep_len..];
+    if !matches!(
+        head,
+        "open youtube" | "launch youtube" | "open github" | "launch github"
+            | "youtube kholo" | "github kholo" | "यूट्यूब खोलो" | "गिटहब खोलो"
+    ) {
         return None;
     }
     if rest.is_empty() {
@@ -168,7 +249,30 @@ fn site_clause(line: &str) -> Option<&str> {
     }
     let tail = rest.strip_prefix(' ')?;
     let tail = tail.strip_prefix("then ").unwrap_or(tail);
-    matches!(tail.split_whitespace().next(), Some("search" | "find" | "show")).then_some(head)
+    // Only the clause immediately after the head decides: a search verb
+    // in a later clause ("aur delete karo and search karo") does not
+    // make the next clause a search, and the head must not dispatch
+    // before that clause is understood.
+    let clause_end = [" and ", " then ", " aur ", " phir "]
+        .iter()
+        .filter_map(|joiner| tail.find(joiner))
+        .min()
+        .unwrap_or(tail.len());
+    let clause = &tail[..clause_end];
+    // Hindi puts the search verb last: "aur mrbeast search karo". The
+    // verb must be a whole word, not a suffix ("research karo" is not a
+    // search clause).
+    let verb_final = ["search karo", "khojo", "dhoondho"].iter().any(|verb| {
+        clause == *verb
+            || clause
+                .strip_suffix(verb)
+                .is_some_and(|before| before.ends_with(' '))
+    });
+    (matches!(
+        tail.split_whitespace().next(),
+        Some("search" | "find" | "show" | "khojo" | "dhoondho")
+    ) || verb_final)
+        .then_some(head)
 }
 
 /// Require agreement across distinct recognizer updates and an explicit
@@ -219,11 +323,14 @@ fn payload(clean: &str) -> Option<&str> {
 }
 
 pub fn side_conversation(raw: &str) -> bool {
-    if addressed(raw) {
+    side_conversation_line(&words(raw), raw)
+}
+
+fn side_conversation_line(text: &str, raw: &str) -> bool {
+    if payload(text).is_some() {
         return false;
     }
-    let text = words(raw);
-    let mut line = text.as_str();
+    let mut line = text;
     while let Some(tail) = [
         "uh ",
         "um ",
@@ -303,7 +410,7 @@ pub fn side_conversation(raw: &str) -> bool {
     {
         return true;
     }
-    if follow_up(raw) {
+    if follow_up_line(text) {
         return false;
     }
     // Do not mistake a noun in dictated text or a search string for an addressee.
@@ -391,6 +498,55 @@ pub fn side_conversation(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hindi_commands_and_corrections_are_instructions() {
+        for text in ["YouTube kholo", "Tab band karo", "Neeche scroll karo", "Ruko",
+                     "यूट्यूब खोलो", "Nahi dusra wala kholo", "Ek minute chrome kholo"] {
+            assert!(instruction(&words(text)), "{text}");
+            assert!(accept_final(text, true), "{text}");
+        }
+        assert!(direct_request("YouTube kholo"));
+        assert!(direct_request("Tab band karo"));
+        // Hindi site clauses stream early exactly like English ones.
+        assert!(can_steer_early("YouTube kholo aur search karo", false));
+        assert_eq!(
+            navigation_head("YouTube kholo", "YouTube kholo aur mrbeast search karo", true)
+                .as_deref(),
+            Some("youtube kholo")
+        );
+        assert!(!can_steer_early("YouTube kholo aur delete karo", false));
+        assert!(navigation_head("YouTube kholo", "YouTube kholo aur delete karo", true).is_none());
+        assert!(follow_up("Nahi dusra wala kholo"));
+        // Side talk and bare dependency leads stay out.
+        assert!(!instruction(&words("Phir milte hain kal")));
+        assert!(!direct_request("Band practice kal hai"));
+    }
+
+    #[test]
+    fn hindi_site_clause_uses_earliest_separator_and_word_boundaries() {
+        // A later English clause must not hide the Hindi clause break.
+        assert!(can_steer_early(
+            "YouTube kholo aur mrbeast search karo and open github",
+            false
+        ));
+        // "research karo" is not a search clause ("search karo" suffix).
+        assert!(!can_steer_early("YouTube kholo aur research karo", false));
+        assert!(!can_steer_early("YouTube kholo aur delete karo", false));
+    }
+
+    #[test]
+    fn site_clause_search_must_be_the_next_clause() {
+        // A search verb in a later clause does not make the clause right
+        // after the head a search: "delete karo" may refer to the current
+        // tab, so the head must not dispatch before it is understood.
+        assert!(!can_steer_early(
+            "YouTube kholo aur delete karo and search karo", false));
+        assert!(!can_steer_early(
+            "Open YouTube and delete it and search karo", false));
+        assert!(can_steer_early(
+            "YouTube kholo aur mrbeast search karo and open github", false));
+    }
 
     #[test]
     fn idle_sites_require_distinct_matching_updates_and_a_boundary() {
