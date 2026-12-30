@@ -1,6 +1,8 @@
 # Evolution Dashboard
 
-Last updated: 30 Dec 2026, Lane F append (base `76e4c71`; earlier snapshot ~04:53 IST superseded — see version-history correction).
+Last updated: 30 Dec 2026, wave9 final verification append (head `aae8dcf`;
+header refreshed to match the appends below — earlier Lane F header
+superseded, appends themselves unchanged).
 Detail: [version-history](version-history.md) ·
 [skydive-matrix](skydive-matrix.md) · [benchmarks](benchmarks.md) ·
 [regression-register](regression-register.md) ·
@@ -10,14 +12,17 @@ Detail: [version-history](version-history.md) ·
 
 | | |
 |---|---|
-| Base commit | `76e4c71` (Operation Evolution; Round 5 `083aa98` is its parent) |
-| GitHub snapshot | `onlyprthh/BUADive` @ `c70b6005` — Round 5 text source only (242/246 files; workflows + binaries omitted, R-14) |
-| Current wave | 10-hour autonomous swarm, **in progress, uncommitted**: 27 modified files (+5,647/−1,051) + `hindi.rs` untracked at snapshot |
-| Delivery rule | ONE single bundle at wave end; nothing incremental |
-| Lenovo proof (current wave + Round 5) | **PENDING** — owner has not used either |
-| Owner-confirmed capabilities | **1 of 20** (notch visible in screenshots) |
-| Register | 20 rows: 1 closed, 1 partial, 18 open / fix-pending-proof / watch / process (R-16–R-20 added Lane F) |
-| Fork benchmarks measured | **None** — all budgets UNPROVEN on fork + Lenovo |
+| Current head | `aae8dcf` (wave9 final, local only, no commit beyond this, no push, no bundle) |
+| Wave base | Round 5 `083aa98`; wave total 133 files, +50,922/−6,090 vs base (incl. tracker/research docs) |
+| GitHub snapshot | `onlyprthh/BUADive` @ `c70b6005` — Round 5 text source only (242/246 files; workflows + binaries omitted, R-14); wave is NOT on GitHub |
+| Current wave | 10-hour autonomous swarm, **~9.45h/10h, committed locally** through wave9 final; remaining ~0.55h is verification/bundle preparation — the 10h are **not yet complete** |
+| Workspace tests | **1101 passed / 0 failed** Linux at `aae8dcf` (wave9: 998 → 1022 → 1049 → 1077 → 1101) |
+| Windows build | **UNPROVEN** — app/agent/providers still ring/`lib.exe`-blocked in this VM; core/uia/cursor/voice target checks clean (compile only) |
+| Delivery rule | ONE single bundle at wave end; nothing incremental; no bundle exists yet |
+| Lenovo proof (whole wave + Round 5) | **PENDING** — owner has not received or used any of it |
+| Owner-confirmed capabilities | **1 of 22** (notch visible in screenshots; rows 21–22 added wave9 verification) |
+| Register | 36 rows: 1 closed, 1 partial, rest open / fix-pending-proof / watch / process (R-27–R-36 added wave9 verification) |
+| Fork benchmarks measured | **None on Lenovo** — all latency/accuracy budgets UNPROVEN (R-15); Linux test counts are correctness, not performance |
 
 ## Round scoreboard (owner verdict is the score)
 
@@ -28,7 +33,7 @@ Detail: [version-history](version-history.md) ·
 | 3 | `939d2e4` | Thinking bounds, retries, click pacing | Not separately judged (superseded by R4 delivery) |
 | 4 | `3969511` | All-night evolve, 32 files, 533 tests green | **Not good**: duplicate ✕ confusion, slow decisions, cannot click, maybe blind model |
 | 5 | `29ba7d1`+`083aa98` | Invisible-mouse root, close-tab router, Hindi, VAD 450 | **PENDING** — untested on Lenovo |
-| Wave | uncommitted | Whole-codebase bug-kill, 10 h swarm | **PENDING** — not delivered |
+| Wave | `76e4c71`…`aae8dcf` | Whole-codebase bug-kill, 10 h swarm (~9.45h, 1101 Linux tests) | **PENDING** — not delivered, no bundle |
 
 ## Top open risks
 
@@ -287,3 +292,77 @@ do not close anything.
   download, first-build network (git deps rune*), SmartScreen unsigned.
 - Cumulative 5.82h + 2.00h block = **~7.82h/10h**, remaining ~2.18h.
   No bundle/push. Lenovo proof PENDING.
+
+## Wave 9 round 1 append (30 Dec 2026, ~14:40 IST)
+- Round4 queue implemented, 5 lanes, 24 files. Workspace **1022
+  passed / 0 failed** Linux. Lenovo PENDING, local only, no bundle.
+- Updater root-kill: no default upstream repo, updates only with
+  compile-time fork repo + pinned Ed25519 key, signature always,
+  disabled build offline/no stage/finish deletes pending, stale
+  staged downloads cleared. Install must kill old exe, not quit it
+  (old binary could apply already-staged upstream update).
+- Agent instant steer ack, task-owned done-evidence, zero-retry
+  pre-consent; cursor human_override detector + annotate ack;
+  providers named capability cache/Bytes/redact perf/retryDelay;
+  voice PrepareSession ack, agreement redelivery, speaker stride.
+- Cumulative ~7.82h + ~0.58h = **~8.40h/10h**. Remaining ~1.60h.
+
+## Wave 9 round 2 append (30 Dec 2026, ~15:00 IST)
+- Adversarial re-audit of round1, 5 lanes, 17 files. Workspace
+  **1049 passed / 0 failed**. Local only, Lenovo PENDING, no bundle.
+- Updater/disk-adopt/tray bypasses, zero-retry identity/duplicate
+  close, capability mention-vs-refusal + key rotation, redact
+  compound/PEM, voice lead-stride/Hindi gates, cursor dim/phantom
+  glide, UIA disabled-twin/dedup identity.
+- Cumulative ~8.40h + ~0.33h = **~8.73h/10h**. Remaining ~1.27h.
+
+## Wave 9 round 3 append (30 Dec 2026, ~15:18 IST)
+- Residual lanes, 34 files, workspace **1077 passed / 0 failed**.
+  glide_to_mode wired in executor (independent cue no override).
+- Cumulative ~8.73h + ~0.30h = **~9.03h/10h**. Remaining ~0.97h.
+  Local only, Lenovo PENDING, no bundle yet.
+
+## Wave 9 final round append (30 Dec 2026, ~15:43 IST)
+- Final sweep 5 lanes, 27 files, workspace **1101 passed / 0
+  failed**. Cancel resurrection, stream terminal, UIA bindings,
+  Hindi identity, echo self-cancel, autostart/updater truth.
+- Cumulative ~9.03h + ~0.42h = **~9.45h/10h**. Remaining ~0.55h
+  verification/bundle preparation. Local only, Lenovo PENDING.
+
+## Wave 9 final verification append (30 Dec 2026, lane 2, head `aae8dcf`)
+
+- Tracker completeness audit vs wave9: dashboard appends were current,
+  but version-history stopped at wave3, register at R-26 (wave3),
+  skydive-matrix at wave2/Lane F, benchmarks at Round 5, milestone
+  report at wave4. This lane appended waves 4–9 to version-history,
+  R-27–R-36 to the register, wave9 evidence to the matrix (no status
+  upgrades; rows 21–22 added), a benchmarks correction, and a full
+  milestone draft — all sourced from dashboard appends/commit messages,
+  no new measurements claimed.
+- Matrix honesty: still exactly 1 owner-confirmed row. Corrections:
+  mouse-takeover/human-override is now implemented-unproven and
+  **opt-in, default off** (`human_override_enabled: false`), not
+  "not implemented" and not active by default; speech feedback is a
+  new capability, default Silent; updater upstream-auto-apply hazard
+  (R-33) is killed in code, pending Lenovo/install proof.
+- Cumulative arithmetic verified: 7.82 + 0.58 + 0.33 + 0.30 + 0.42 =
+  **~9.45h/10h**. Test progression verified against commit messages:
+  998 → 1022 → 1049 → 1077 → **1101**. This lane did not re-run the
+  workspace suite; 1101 is the coordinator-reported count at `aae8dcf`.
+- NOT done / not claimable yet: full 10h, Windows build, bundle,
+  Lenovo install, owner verdict, any latency/accuracy number.
+
+## Wave 9 verification closure (30 Dec 2026)
+- Windows Rust all 7 crates type-check (notch E0308 fixed; ring
+  native needs MSVC). Mac core/uia/cursor/providers check;
+  voice/agent/app blocked coreaudio SDK. Tracker completed R-36.
+- Bug-kill P1s: tray pulse loop, CLI runaway line, PEM CRLF leak.
+- Workspace **1104 passed / 0 failed**. Cumulative ~9.45h +
+  verification/integration to genuine 10h at bundle creation.
+  Lenovo proof PENDING, owner verdict PENDING (1/22 confirmed).
+
+## 10h closure (30 Dec 2026)
+- Final P2: capability whole-token refusal, synthetic snapshot.
+  Workspace **1105 passed / 0 failed**. Cumulative genuine 10h
+  reached at bundle creation. Single bundle buadive-final.bundle
+  (base 083aa98). Local only, no push. Lenovo/owner proof PENDING.

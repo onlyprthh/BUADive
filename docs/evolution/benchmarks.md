@@ -83,3 +83,22 @@ wrong-target counts, and whether the owner was speaking live. Follow
 latency; any incorrect action fails regardless of percentile; report
 baseline and candidate separately per task. A missing measurement
 blocks the corresponding claim.
+
+## Correction / append (30 Dec 2026, wave9 final verification, head `aae8dcf`)
+
+Supersedes the "Current wave — uncommitted" row above: the wave is
+committed locally through `aae8dcf` (~9.45h/10h), still **not built on
+Windows, not bundled, not on the Lenovo**.
+
+| What | Result | Status |
+|---|---|---|
+| Workspace tests, wave progression | 763 (w3) → 820 → 840 → 847 → 873 → 923 → 958 → 998 → 1022 → 1049 → 1077 → **1101 pass / 0 fail** (Linux) | MEASURED correctness only — not latency, not Windows, not Lenovo |
+| Analytic perf removals (waves 3–8) | e.g. ~31 ring allocs/s + 31 Silero inferences/s in silence killed, quadratic dedup/decision/steer-note killed, per-frame clones removed | Reasoning + allocation-identity tests; **UNPROVEN on Lenovo** (R-15) |
+| NVIDIA warm turn / time-to-first-action | — | **UNPROVEN — still measure first** |
+| Speech accuracy EN/Hindi/Hinglish | owner estimate ~50% (pre-wave) | OWNER-REPORTED; post-wave UNPROVEN |
+| Click success / wrong-target, notch feel, human-override feel | — | UNPROVEN |
+| Windows build | app/agent/providers blocked (ring/`lib.exe`, R-36); core/uia/cursor/voice check clean | UNPROVEN |
+
+No budget in this file moved. "Performance never drops" remains
+unverifiable until a Lenovo baseline exists — first bundle must
+measure baseline vs candidate per `docs/dive4-validation.md`.

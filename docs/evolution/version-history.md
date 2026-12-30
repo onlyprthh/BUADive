@@ -215,3 +215,42 @@ clicks; cross-account contamination + sidecar quota competition;
 config merge corruption classes. Full lane detail in the coordinator
 report; register R-21..R-26. Lenovo proof PENDING; cumulative
 ~3.15h of the ordered 10h — wave not complete, no bundle.
+
+## Waves 4–9 (30 Dec 2026) — appended at wave9 final verification
+
+Source: dashboard appends + commit messages at head `aae8dcf`. All
+Linux-verified only; **owner verdict for every wave: PENDING** (nothing
+delivered, no bundle). Cumulative time is coordinator-reported.
+
+- **Wave 4 salvage** `f581a7f` (+ tracker `d562084`): cancelled
+  coordinator left 41 uncommitted files, some test-only half-applied;
+  completed at root. 820 tests, ~4.45h/10h. Register R-27.
+- **Wave 5** `1805138`: adversarial round — cancellation/half-apply,
+  coordinate/DPI extremes, NIM streaming edges, mode shown-vs-sent,
+  hot-path allocations. 840 tests, ~4.9h/10h. R-28.
+- **Wave 6** `a451e0a`: consent per-request generation token,
+  partial-failure honesty, ACP effort-floor truth. 847 tests,
+  ~5.3h/10h. R-29.
+- **Wave 7** `ec4e856` (+ tracker `88f7cac`): cross-process consent,
+  redirect key-leak, barge-in fence, stale-target, Windows proof doc
+  (`docs/research/windows-build-proof-wave7.md` — route documented,
+  build still blocked). Workspace closure 873 tests, ~5.82h/10h. R-30.
+- **Wave 8 rounds 1–3** `95ec819`/`f3a21df`/`14aac9b` (+ round-4
+  design queue `17ee86c`, no code): consent-by-effect, secret
+  persistence/redaction choke points, click truth, voice deafness,
+  provider honesty, reflex gate-commit, display-sink redaction,
+  speech-out path (default Silent, R-32). 923 → 958 → 998 tests,
+  ~7.82h/10h at queue. R-31–R-33. Round 4 also found the updater
+  still auto-applied upstream releases (R-33) and completed the
+  install audit (package.ps1 / BUA-Dive-Setup.exe route).
+- **Wave 9 rounds 1–final** `3ab3d57`/`4343d0a`/`a466408`/`aae8dcf`:
+  updater root-kill (no default upstream repo; fork repo + pinned
+  Ed25519 + signature required, disabled build offline), instant
+  steer ack, task-owned done-evidence, human-override detector
+  (opt-in, default off, R-35), named capability cache, adversarial
+  re-audit, stream-terminal/Hindi-realtime/install-TOCTOU residuals,
+  final cancel-resurrection/stream/UIA/Hindi/autostart roots.
+  1022 → 1049 → 1077 → **1101 tests**, **~9.45h/10h**. R-34–R-36.
+  Remaining ~0.55h: verification/bundle preparation. No bundle, no
+  push, Lenovo proof PENDING — the wave is not complete and not
+  owner-confirmed in any part.

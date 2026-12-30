@@ -50,6 +50,21 @@ impl SimpleVad {
         self.reset_utterance();
     }
 
+    /// Inherit an in-flight utterance state (Silero degrading to
+    /// this fallback mid-speech): without it the fallback starts
+    /// not-in-speech, so trailing silence never endpoints the
+    /// utterance the neural model had already opened.
+    pub(crate) fn seed_speech_state(&mut self, in_speech: bool, silence_frames: usize) {
+        self.in_speech = in_speech;
+        self.silence_frames = if in_speech {
+            silence_frames.min(self.silence_limit_frames.saturating_sub(1))
+        } else {
+            0
+        };
+        self.steady_frames = 0;
+        self.steady_ref_rms = 0.0;
+    }
+
     pub fn is_in_speech(&self) -> bool {
         self.in_speech
     }
@@ -316,5 +331,29 @@ mod tests {
             let (voiced, _, ended) = vad.process(&vec![level; 512]);
             assert!(voiced && !ended, "frame {i}");
         }
+    }
+
+    #[test]
+    fn seeded_speech_state_still_endpoints_on_silence() {
+        // When Silero degrades mid-utterance, the fallback inherits
+        // the in-speech state: seeded silence must still end the
+        // utterance instead of hanging it until the hard cap.
+        let mut vad = SimpleVad::new(450, 32);
+        vad.seed_speech_state(true, 10);
+        assert!(vad.is_in_speech());
+        let quiet = vec![0.0004f32; 512];
+        let mut ended = false;
+        for _ in 0..20 {
+            if vad.process(&quiet).2 {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "seeded utterance must endpoint");
+        // Seeding non-speech never manufactures an utterance.
+        let mut vad = SimpleVad::new(450, 32);
+        vad.seed_speech_state(false, 10);
+        assert!(!vad.is_in_speech());
+        assert!(!vad.process(&quiet).2);
     }
 }
