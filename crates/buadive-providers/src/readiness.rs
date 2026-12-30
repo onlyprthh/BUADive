@@ -46,7 +46,7 @@ impl ReadinessKey {
 /// Computes a non-reversible fingerprint of the configured endpoint & credential state
 /// so changing an API key or base URL immediately invalidates cached readiness without
 /// ever storing secrets in the cache key.
-fn endpoint_fingerprint(kind: &ProviderKind, byok: &ByokConfig) -> u64 {
+pub(crate) fn endpoint_fingerprint(kind: &ProviderKind, byok: &ByokConfig) -> u64 {
     let mut h = DefaultHasher::new();
     kind.id().hash(&mut h);
     match kind {

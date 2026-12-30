@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Notify};
 
 #[derive(Debug, Clone, Default)]
@@ -20,6 +20,74 @@ pub struct CliTurnOptions {
     pub captured_session_id: Option<Arc<parking_lot::Mutex<Option<String>>>>,
     /// Optional cancel notifier that immediately aborts the child process on Stop/steer.
     pub cancel_notify: Option<Arc<Notify>>,
+}
+
+/// The error message of a Claude stream-json `result` event, if
+/// it is an error result. Shared shape with the warm path's
+/// is_error check: an error result is never reply text.
+fn claude_result_error(evt: &Value) -> Option<String> {
+    if evt.get("type").and_then(|v| v.as_str()) != Some("result") {
+        return None;
+    }
+    let is_error = evt.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false)
+        || evt.get("subtype").and_then(|v| v.as_str()) == Some("error_during_execution");
+    if !is_error {
+        return None;
+    }
+    let msg = evt.get("result").and_then(|v| v.as_str()).unwrap_or("").trim();
+    Some(if msg.is_empty() {
+        "Claude returned an error result".to_string()
+    } else {
+        msg.to_string()
+    })
+}
+
+/// One CLI stdout line cap, matching the 1 MiB reply bound below:
+/// the bound was checked only after `lines().next_line()` returned
+/// a whole line, so one newline-free runaway line grew memory
+/// without limit for the full 45 s deadline. Reading chunk-wise
+/// and refusing past the cap kills that growth at the source.
+const MAX_CLI_LINE_BYTES: usize = 1024 * 1024;
+
+async fn read_cli_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                if buf.len() + pos > MAX_CLI_LINE_BYTES {
+                    return Err(anyhow!(
+                        "provider reply line exceeded {MAX_CLI_LINE_BYTES} bytes; cancelling"
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..pos]);
+                reader.consume(pos + 1);
+                break;
+            }
+            None => {
+                if buf.len() + chunk.len() > MAX_CLI_LINE_BYTES {
+                    return Err(anyhow!(
+                        "provider reply line exceeded {MAX_CLI_LINE_BYTES} bytes; cancelling"
+                    ));
+                }
+                buf.extend_from_slice(chunk);
+                let n = chunk.len();
+                reader.consume(n);
+            }
+        }
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(
+        String::from_utf8(buf).context("provider reply was not valid UTF-8")?,
+    ))
 }
 
 /// Executes a turn via non-ACP subscription CLI (`codex exec`, `claude -p --output-format stream-json`,
@@ -228,6 +296,16 @@ pub async fn run_cli_turn_with_opts(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
+    // Register the cancel waiter BEFORE spawn: notify_waiters has no
+    // latch, so a Stop landing during spawn or the stdin write (up
+    // to 10s) was lost when the waiter was only created for the
+    // read phase.
+    let cancel_arc = opts.cancel_notify.clone();
+    let mut cancel_wait = cancel_arc.as_ref().map(|c| Box::pin(c.notified()));
+    if let Some(wait) = cancel_wait.as_mut() {
+        let _ = wait.as_mut().enable();
+    }
+
     let mut child = cmd.spawn().with_context(|| format!("spawn {} failed", exe.display()))?;
     if let Some(mut stdin) = child.stdin.take() {
         if !matches!(kind, ProviderKind::Grok) {
@@ -241,19 +319,34 @@ pub async fn run_cli_turn_with_opts(
             } else {
                 combined_prompt.as_str()
             };
-            tokio::time::timeout(Duration::from_secs(10), stdin.write_all(stdin_prompt.as_bytes()))
-                .await.context("Provider did not accept its prompt in time")??;
+            let write = tokio::time::timeout(
+                Duration::from_secs(10),
+                stdin.write_all(stdin_prompt.as_bytes()),
+            );
+            let written = if let Some(wait) = cancel_wait.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = wait.as_mut() => {
+                        let _ = child.kill().await;
+                        return Err(anyhow!("{} turn cancelled", kind.short_name()));
+                    }
+                    r = write => r,
+                }
+            } else {
+                write.await
+            };
+            written.context("Provider did not accept its prompt in time")??;
         }
         let _ = stdin.shutdown().await;
     }
 
     let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BufReader::new(stdout);
     let mut raw_text = String::new();
     let mut thoughts = String::new();
 
     let read_future = async {
-        while let Some(line) = lines.next_line().await? {
+        while let Some(line) = read_cli_line(&mut lines).await? {
             if matches!(kind, ProviderKind::Claude) {
                 let t = line.trim();
                 if t.starts_with('{') {
@@ -277,11 +370,16 @@ pub async fn run_cli_turn_with_opts(
                                     }
                                 }
                             }
+                        } else if let Some(emsg) = claude_result_error(&evt) {
+                            return Err(anyhow!("Claude error: {emsg}"));
                         } else if evt.get("type").and_then(|v| v.as_str()) == Some("result")
                             && raw_text.is_empty()
                         {
                             if let Some(r) = evt.get("result").and_then(|v| v.as_str()) {
                                 raw_text.push_str(r);
+                                if let Some(ref tx) = delta_tx {
+                                    let _ = tx.send(TurnDelta::Text(r.to_string()));
+                                }
                             }
                         }
                     }
@@ -297,6 +395,9 @@ pub async fn run_cli_turn_with_opts(
                     if etype == "text" {
                         if let Some(txt) = evt.pointer("/part/text").and_then(|v| v.as_str()) {
                             raw_text.push_str(txt);
+                            if let Some(ref tx) = delta_tx {
+                                let _ = tx.send(TurnDelta::Text(txt.to_string()));
+                            }
                         }
                     } else if etype == "error" {
                         let emsg = evt
@@ -312,15 +413,19 @@ pub async fn run_cli_turn_with_opts(
                 raw_text.push_str(&line);
                 raw_text.push('\n');
             }
+            // Same reply bound as the BYOK transports: a runaway CLI
+            // must not grow memory without limit for 45 seconds.
+            if raw_text.len() + thoughts.len() > 1024 * 1024 {
+                return Err(anyhow!("provider reply exceeded 1048576 bytes; cancelling"));
+            }
         }
         Ok::<_, anyhow::Error>(())
     };
 
-    let read_res = if let Some(ref cancel) = opts.cancel_notify {
-        let notified = cancel.notified();
+    let read_res = if let Some(wait) = cancel_wait.as_mut() {
         tokio::select! {
             biased;
-            _ = notified => {
+            _ = wait.as_mut() => {
                 let _ = child.kill().await;
                 return Err(anyhow!("{} turn cancelled", kind.short_name()));
             }
@@ -333,8 +438,19 @@ pub async fn run_cli_turn_with_opts(
     // Propagate the timeout before waiting. A stalled CLI used to keep the
     // notch running indefinitely even after the response deadline expired.
     read_res.context("Provider took more than 45 seconds to respond")??;
-    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
-        .await.context("Provider did not close after returning its response")??;
+    let wait_res = if let Some(wait) = cancel_wait.as_mut() {
+        tokio::select! {
+            biased;
+            _ = wait.as_mut() => {
+                // kill_on_drop reaps the child as this returns.
+                return Err(anyhow!("{} turn cancelled", kind.short_name()));
+            }
+            r = tokio::time::timeout(Duration::from_secs(3), child.wait()) => r,
+        }
+    } else {
+        tokio::time::timeout(Duration::from_secs(3), child.wait()).await
+    };
+    let status = wait_res.context("Provider did not close after returning its response")??;
     anyhow::ensure!(status.success() || !raw_text.trim().is_empty(),
         "{} exited with {status}. Check sign-in under Settings → Providers.", kind.short_name());
     Ok(TurnResponse {
@@ -827,6 +943,35 @@ fn extract_opencode_session_id(evt: &Value) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_error_result_is_an_error_not_reply_text() {
+        // The one-shot fallback ignored is_error: an error result
+        // was returned as the planner reply (and a non-zero exit
+        // was excused because raw_text was non-empty), unlike the
+        // warm stream-json path which checks it.
+        let err = json!({"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom"});
+        assert_eq!(claude_result_error(&err).as_deref(), Some("boom"));
+        let err2 = json!({"type":"result","is_error":true,"result":""});
+        assert!(claude_result_error(&err2).is_some());
+        let ok = json!({"type":"result","subtype":"success","is_error":false,"result":"{\"done\":\"ok\"}"});
+        assert_eq!(claude_result_error(&ok), None);
+    }
+
+    #[tokio::test]
+    async fn cli_line_reader_caps_a_single_runaway_line() {
+        // The 1 MiB reply bound was checked only after a whole
+        // line landed: one newline-free runaway line grew memory
+        // without limit for the full 45 s deadline.
+        let data = vec![b'x'; MAX_CLI_LINE_BYTES + 4096];
+        let mut reader = BufReader::new(&data[..]);
+        let err = read_cli_line(&mut reader).await.unwrap_err();
+        assert!(format!("{err:#}").contains("exceeded"), "{err:#}");
+        let mut reader = BufReader::new(&b"hello\r\nworld"[..]);
+        assert_eq!(read_cli_line(&mut reader).await.unwrap().as_deref(), Some("hello"));
+        assert_eq!(read_cli_line(&mut reader).await.unwrap().as_deref(), Some("world"));
+        assert_eq!(read_cli_line(&mut reader).await.unwrap(), None);
+    }
 
     #[test]
     fn codex_fallback_only_sets_priority_when_requested() {

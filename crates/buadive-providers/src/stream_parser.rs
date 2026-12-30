@@ -118,7 +118,12 @@ impl StreamingActionParser {
             return Vec::new();
         }
         if self.terminal_seen {
-            if !chunk.trim().is_empty() && !matches!(chunk.trim(), "}" | "]}" | "```") {
+            // Closers and the closing fence, in any chunking: the
+            // same trailer split differently must not flip verdict.
+            let trailer_only = chunk
+                .chars()
+                .all(|c| c.is_whitespace() || matches!(c, '}' | ']' | '`'));
+            if !trailer_only {
                 self.failed = true;
                 return vec![StreamParseEvent::Rejected {
                     reason: "unexpected trailing prose after terminal action".into(),
@@ -460,11 +465,11 @@ impl StreamingActionParser {
     fn parse_record(&mut self, raw: &str, out: &mut Vec<StreamParseEvent>) {
         let Ok(val) = serde_json::from_str::<Value>(raw) else {
             self.failed = true;
+            // Never echo the raw record: it is model output and can
+            // carry a credential repeated back; this reason reaches
+            // logs/status (same rule as decision.rs).
             out.push(StreamParseEvent::Rejected {
-                reason: format!(
-                    "invalid JSON record: {}",
-                    raw.chars().take(120).collect::<String>()
-                ),
+                reason: format!("invalid JSON record ({} bytes)", raw.len()),
             });
             return;
         };
@@ -1392,6 +1397,40 @@ mod tests {
         assert!(is_message_field("संदेश"));
         assert!(is_message_field("टिप्पणी लिखें"));
         assert!(!is_consequential_label("खोजें"));
+    }
+
+    #[test]
+    fn rejected_record_never_echoes_raw_model_output_and_terminal_trailer_is_split_invariant() {
+        // The rejection reason reaches logs/status: echoing the raw
+        // record leaked any credential the model repeated back
+        // (decision.rs already refuses to echo for this reason).
+        let mut parser = StreamingActionParser::new();
+        let events = parser.push_chunk("{\"seq\":1,\"op\":\"click\",\"name\":\"nvapi-echoed-secret-123456\" garbage}\n");
+        let rendered = format!("{events:?}");
+        assert!(!rendered.contains("echoed-secret"), "{rendered}");
+        assert!(parser.has_failed());
+
+        // The same terminal trailer must parse identically however
+        // the provider chunked it: closers + fence in one chunk
+        // were rejected while the split form was accepted.
+        for chunks in [
+            vec!["{\"done\":\"ok\"}\n", "}\n```\n"],
+            vec!["{\"done\":\"ok\"}\n", "}", "\n", "```", "\n"],
+            vec!["{\"done\":\"ok\"}\n", "]}\n```"],
+        ] {
+            let mut parser = StreamingActionParser::new();
+            let mut events = Vec::new();
+            for chunk in chunks {
+                events.extend(parser.push_chunk(chunk));
+            }
+            assert!(!parser.has_failed(), "{events:?}");
+            assert!(events.iter().any(|e| matches!(e, StreamParseEvent::Done { .. })), "{events:?}");
+        }
+        // Real trailing prose still rejects.
+        let mut parser = StreamingActionParser::new();
+        parser.push_chunk("{\"done\":\"ok\"}\n");
+        let events = parser.push_chunk("} and then some prose");
+        assert!(parser.has_failed(), "{events:?}");
     }
 
     #[test]

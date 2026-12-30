@@ -13,6 +13,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Notify};
 
+/// One CLI scope's cancel signal: the Notify wakes a running
+/// one-shot turn, the generation latches the cancel for a turn
+/// still connecting — notify_waiters alone has no memory, so a
+/// Stop landing during a cold connect was lost and the fallback
+/// turn it fell through to ran anyway.
+struct CliCancelScope {
+    notify: Arc<Notify>,
+    generation: AtomicU64,
+}
+
+impl CliCancelScope {
+    fn cancel(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
 /// Unified multi-subscription BYOS + BYOK provider engine with persistent warm sessions across
 /// Antigravity/Cursor/Kiro/OpenCode (ACP), Codex (`app-server`), Claude (`stream-json`),
 /// BYOK HTTP/2 SSE + prompt caching, and Grok session persistence.
@@ -26,7 +43,10 @@ pub struct ProviderEngine {
     warm_byok: Arc<WarmByokClient>,
     grok_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
     opencode_sessions: Arc<Mutex<HashMap<Option<uuid::Uuid>, String>>>,
-    cli_cancel: Arc<Notify>,
+    /// CLI-fallback cancel signals keyed by (kind, account): one
+    /// global Notify let Stop on one provider kill another
+    /// provider's (or account's) CLI turn sharing the engine.
+    cli_cancel: Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), Arc<CliCancelScope>>>>,
     readiness: ReadinessCache,
     conn_generations: Arc<parking_lot::Mutex<HashMap<(ProviderKind, Option<uuid::Uuid>), u64>>>,
     network: NetworkMonitor,
@@ -56,7 +76,7 @@ impl Default for ProviderEngine {
             warm_byok: Arc::new(WarmByokClient::new()),
             grok_sessions: Arc::new(Mutex::new(HashMap::new())),
             opencode_sessions: Arc::new(Mutex::new(HashMap::new())),
-            cli_cancel: Arc::new(Notify::new()),
+            cli_cancel: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             readiness: ReadinessCache::new(),
             conn_generations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             network: NetworkMonitor::new(),
@@ -226,6 +246,27 @@ impl ProviderEngine {
         let entry = guard.entry((kind.clone(), self.account)).or_insert(0);
         *entry = entry.saturating_add(1);
         *entry
+    }
+
+    fn cli_cancel_scope(&self, kind: &ProviderKind) -> Arc<CliCancelScope> {
+        self.cli_cancel
+            .lock()
+            .entry((kind.clone(), self.account))
+            .or_insert_with(|| {
+                Arc::new(CliCancelScope {
+                    notify: Arc::new(Notify::new()),
+                    generation: AtomicU64::new(0),
+                })
+            })
+            .clone()
+    }
+
+    fn cli_cancel_for(&self, kind: &ProviderKind) -> Arc<Notify> {
+        Arc::clone(&self.cli_cancel_scope(kind).notify)
+    }
+
+    fn cancel_cli_scope(&self, kind: &ProviderKind) {
+        self.cli_cancel_scope(kind).cancel();
     }
 
     fn connect_lock_for(&self, kind: &ProviderKind) -> Arc<Mutex<()>> {
@@ -403,6 +444,12 @@ impl ProviderEngine {
             self.warm_byok.reset_session(self.account, kind).await;
             return;
         }
+        // Every CLI kind's in-flight turn is reachable through
+        // cli_cancel — Grok/Pi/OpenCode one-shots and the
+        // Codex/Claude fallbacks included. Disconnect must stop
+        // it, not only shut the warm client down while a fallback
+        // turn keeps spending the signed-out account.
+        self.cancel_cli_scope(kind);
         if matches!(kind, ProviderKind::Codex) {
             if let Some(client) = self.warm_codex.lock().await.remove(&self.account) {
                 client.shutdown().await;
@@ -417,7 +464,6 @@ impl ProviderEngine {
         }
         if matches!(kind, ProviderKind::Grok) {
             self.grok_sessions.lock().await.remove(&self.account);
-            return;
         }
         if matches!(kind, ProviderKind::OpenCode) {
             self.opencode_sessions.lock().await.remove(&self.account);
@@ -539,6 +585,12 @@ impl ProviderEngine {
         if kind.is_byok() {
             return self.warm_byok.send_turn(self.account, kind, byok, req, delta_tx).await;
         }
+        // Latched cancel: a Stop landing while this turn is still
+        // connecting (no waiter registered yet) must stop the
+        // fallback/retry it would otherwise fall through to.
+        let cancel_scope = self.cli_cancel_scope(kind);
+        let cancel_baseline = cancel_scope.generation.load(Ordering::SeqCst);
+        let cancelled = || cancel_scope.generation.load(Ordering::SeqCst) != cancel_baseline;
 
         // Persistent warm `codex app-server` thread (5-10x faster than cold `codex exec`,
         // preserves OpenAI prompt KV-cache, streams live deltas, and supports `turn/interrupt`).
@@ -548,7 +600,7 @@ impl ProviderEngine {
                 Ok(client) => match client.send_turn(req, delta_tx.clone()).await {
                     Ok(resp) => return Ok(resp),
                     Err(first_err) => {
-                        if !client.is_alive().await {
+                        if !is_cancel_or_timeout(&first_err) && !client.is_alive().await {
                             self.warm_codex.lock().await.remove(&self.account);
                             if let Ok(fresh) = self.get_or_connect_codex().await {
                                 let mut retry_req = req.clone();
@@ -563,6 +615,9 @@ impl ProviderEngine {
                     if self.isolated {
                         anyhow::bail!("CLI isolation requires a compatible Codex app-server: {connect_err:#}");
                     }
+                    if cancelled() {
+                        return Err(anyhow::anyhow!("{} turn cancelled", kind.short_name()));
+                    }
                     tracing::warn!(
                         "Warm codex app-server unavailable ({connect_err:#}); falling back to codex exec"
                     );
@@ -575,7 +630,7 @@ impl ProviderEngine {
                             isolated: self.isolated,
                             resume_session: None,
                             captured_session_id: None,
-                            cancel_notify: Some(self.cli_cancel.clone()),
+                            cancel_notify: Some(self.cli_cancel_for(kind)),
                         },
                     )
                     .await;
@@ -591,11 +646,17 @@ impl ProviderEngine {
                 match client.send_turn(req, delta_tx.clone()).await {
                     Ok(resp) => return Ok(resp),
                     Err(err) => {
+                        if is_cancel_or_timeout(&err) {
+                            return Err(err);
+                        }
                         tracing::warn!(
                             "Warm Claude stream-json failed ({err:#}); falling back to one-shot claude -p"
                         );
                     }
                 }
+            }
+            if cancelled() {
+                return Err(anyhow::anyhow!("{} turn cancelled", kind.short_name()));
             }
             return run_cli_turn_with_opts(
                 kind,
@@ -606,7 +667,7 @@ impl ProviderEngine {
                     isolated: self.isolated,
                     resume_session: None,
                     captured_session_id: None,
-                    cancel_notify: Some(self.cli_cancel.clone()),
+                    cancel_notify: Some(self.cli_cancel_for(kind)),
                 },
             )
             .await;
@@ -623,9 +684,10 @@ impl ProviderEngine {
                                 .lock()
                                 .await
                                 .remove(&(kind.clone(), self.account));
-                            // An expired prompt already consumed its time budget. Replaying it
-                            // with a fresh session hides the delay and loses the user's context.
-                            if first_err.to_string().contains("timed out") {
+                            // An expired/cancelled prompt already consumed its
+                            // budget or was stopped. Replaying it with a fresh
+                            // session hides the delay and resurrects the turn.
+                            if is_cancel_or_timeout(&first_err) {
                                 return Err(first_err);
                             }
                             if let Ok(fresh) = self.get_or_connect_acp(kind.clone()).await {
@@ -649,6 +711,9 @@ impl ProviderEngine {
         // OpenCode CLI fallback (`opencode run --session <id>`) reuses the active session across
         // consecutive commands and creates a new session only on `req.new_session` or prune retry.
         if matches!(kind, ProviderKind::OpenCode) {
+            if cancelled() {
+                return Err(anyhow::anyhow!("{} turn cancelled", kind.short_name()));
+            }
             let existing = if req.new_session {
                 self.opencode_sessions.lock().await.remove(&self.account);
                 None
@@ -665,7 +730,7 @@ impl ProviderEngine {
                     isolated: self.isolated,
                     resume_session: existing.as_ref().map(|sid| (sid.clone(), true)),
                     captured_session_id: Some(Arc::clone(&captured)),
-                    cancel_notify: Some(self.cli_cancel.clone()),
+                    cancel_notify: Some(self.cli_cancel_for(kind)),
                 },
             )
             .await;
@@ -675,7 +740,9 @@ impl ProviderEngine {
                     self.opencode_sessions.lock().await.insert(self.account, sid);
                 }
                 return Ok(resp);
-            } else if existing.is_some() {
+            } else if existing.is_some()
+                && !res.as_ref().is_err_and(is_cancel_or_timeout)
+            {
                 self.opencode_sessions.lock().await.remove(&self.account);
                 let retry_captured = Arc::new(parking_lot::Mutex::new(None));
                 let retry = run_cli_turn_with_opts(
@@ -687,7 +754,7 @@ impl ProviderEngine {
                         isolated: self.isolated,
                         resume_session: None,
                         captured_session_id: Some(Arc::clone(&retry_captured)),
-                        cancel_notify: Some(self.cli_cancel.clone()),
+                        cancel_notify: Some(self.cli_cancel_for(kind)),
                     },
                 )
                 .await;
@@ -706,6 +773,9 @@ impl ProviderEngine {
 
         // Grok multi-turn session persistence (`--session-id` on turn 1, `--resume` on turn 2+)
         if matches!(kind, ProviderKind::Grok) {
+            if cancelled() {
+                return Err(anyhow::anyhow!("{} turn cancelled", kind.short_name()));
+            }
             let (sid, is_resume) = {
                 let mut guard = self.grok_sessions.lock().await;
                 if req.new_session || !guard.contains_key(&self.account) {
@@ -725,11 +795,11 @@ impl ProviderEngine {
                     isolated: self.isolated,
                     resume_session: Some((sid, is_resume)),
                     captured_session_id: None,
-                    cancel_notify: Some(self.cli_cancel.clone()),
+                    cancel_notify: Some(self.cli_cancel_for(kind)),
                 },
             )
             .await;
-            if res.is_err() && is_resume {
+            if is_resume && res.as_ref().is_err_and(|e| !is_cancel_or_timeout(e)) {
                 // If resume failed (e.g. session pruned), start a fresh Grok session cleanly
                 let fresh = uuid::Uuid::new_v4().to_string();
                 self.grok_sessions
@@ -745,7 +815,7 @@ impl ProviderEngine {
                         isolated: self.isolated,
                         resume_session: Some((fresh, false)),
                         captured_session_id: None,
-                        cancel_notify: Some(self.cli_cancel.clone()),
+                        cancel_notify: Some(self.cli_cancel_for(kind)),
                     },
                 )
                 .await;
@@ -753,6 +823,9 @@ impl ProviderEngine {
             return res;
         }
 
+        if cancelled() {
+            return Err(anyhow::anyhow!("{} turn cancelled", kind.short_name()));
+        }
         run_cli_turn_with_opts(
             kind,
             self.account,
@@ -762,7 +835,7 @@ impl ProviderEngine {
                 isolated: self.isolated,
                 resume_session: None,
                 captured_session_id: None,
-                cancel_notify: Some(self.cli_cancel.clone()),
+                cancel_notify: Some(self.cli_cancel_for(kind)),
             },
         )
         .await
@@ -778,7 +851,7 @@ impl ProviderEngine {
             if let Some(c) = client {
                 c.cancel_active_turn().await;
             }
-            self.cli_cancel.notify_waiters();
+            self.cancel_cli_scope(kind);
             return;
         }
         if matches!(kind, ProviderKind::Claude) {
@@ -786,7 +859,7 @@ impl ProviderEngine {
             if let Some(c) = client {
                 c.cancel_active_turn().await;
             }
-            self.cli_cancel.notify_waiters();
+            self.cancel_cli_scope(kind);
             return;
         }
         let client = self
@@ -798,7 +871,7 @@ impl ProviderEngine {
         if let Some(c) = client {
             c.cancel_active_turn().await;
         }
-        self.cli_cancel.notify_waiters();
+        self.cancel_cli_scope(kind);
     }
 
     pub async fn shutdown_all(&self) {
@@ -813,9 +886,13 @@ impl ProviderEngine {
             ProviderKind::Cursor,
             ProviderKind::Kiro,
             ProviderKind::OpenCode,
+            ProviderKind::Grok,
+            ProviderKind::Pi,
         ] {
             self.bump_connection_generation(&kind);
         }
+        self.grok_sessions.lock().await.clear();
+        self.opencode_sessions.lock().await.clear();
         // BYOK has no child process to kill; cancelling every scope is
         // its shutdown, or turns/probes/compactions outlive it.
         self.warm_byok.cancel_all();
@@ -833,7 +910,11 @@ impl ProviderEngine {
         for (_, client) in clguard.drain() {
             client.shutdown().await;
         }
-        self.cli_cancel.notify_waiters();
+        drop(clguard);
+        // Shutdown cancels every CLI scope, not one kind's.
+        for scope in self.cli_cancel.lock().values() {
+            scope.cancel();
+        }
     }
 
     async fn get_or_connect_codex(&self) -> Result<Arc<WarmCodexClient>> {
@@ -988,8 +1069,27 @@ fn invalid_probe_reply_error(text: &str) -> String {
     if trimmed.is_empty() {
         return "Model check failed: the model returned an empty reply.".into();
     }
-    let snippet: String = trimmed.chars().take(160).collect();
+    // Redact before truncating: the snippet is model output shown
+    // in the UI, and a credential shape inside it (or straddling
+    // the cut) must not ride along.
+    let redacted = buadive_core::redact_secrets(trimmed);
+    let snippet: String = redacted.chars().take(160).collect();
     format!("Model check failed: unexpected reply: {snippet}")
+}
+
+/// A turn the user cancelled, or that already consumed its whole
+/// time budget, must never be retried/fallen-back by the engine:
+/// replaying it resurrects a stopped turn (the cancel Notify has
+/// no latch for the retry to observe) or doubles the wait and
+/// quota after a 45s timeout. Every retry/fallback branch in
+/// `send_turn` gates on this one classifier.
+fn is_cancel_or_timeout(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("cancelled")
+        || msg.contains("canceled")
+        || msg.contains("timed out")
+        || msg.contains("more than 45 seconds")
+        || msg.contains("did not accept its prompt in time")
 }
 
 fn is_acp_provider(kind: &ProviderKind) -> bool {
@@ -1085,6 +1185,67 @@ mod tests {
             .unwrap_err();
         server.await.unwrap();
         assert!(err.contains("empty"), "unnamed readiness failure: {err:?}");
+    }
+
+    #[tokio::test]
+    async fn cli_cancel_is_scoped_by_account_and_kind() {
+        // One global Notify meant Stop on Codex also killed a Grok /
+        // OpenCode / Pi CLI turn (and another account's) sharing the
+        // engine. Cancel identity is (account, kind), like BYOK.
+        let engine = ProviderEngine::new().for_account(Some(uuid::Uuid::new_v4()));
+        let codex = engine.cli_cancel_for(&ProviderKind::Codex);
+        assert!(Arc::ptr_eq(&codex, &engine.cli_cancel_for(&ProviderKind::Codex)));
+        let grok = engine.cli_cancel_for(&ProviderKind::Grok);
+        assert!(!Arc::ptr_eq(&codex, &grok));
+        let other = engine.for_account(Some(uuid::Uuid::new_v4()));
+        assert!(!Arc::ptr_eq(&codex, &other.cli_cancel_for(&ProviderKind::Codex)));
+
+        let grok_wait = grok.notified();
+        tokio::pin!(grok_wait);
+        let _ = grok_wait.as_mut().enable();
+        engine.cancel_inflight(&ProviderKind::Codex).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut grok_wait).await.is_err(),
+            "cancelling Codex woke the Grok scope"
+        );
+        let codex_wait = codex.notified();
+        tokio::pin!(codex_wait);
+        let _ = codex_wait.as_mut().enable();
+        engine.cancel_inflight(&ProviderKind::Codex).await;
+        tokio::time::timeout(Duration::from_millis(50), &mut codex_wait)
+            .await
+            .expect("cancelling Codex must wake its own scope");
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_the_cli_fallback_turn_for_every_kind() {
+        // Disconnect is sign-out: for Grok/Pi/OpenCode (and the
+        // Codex/Claude one-shot fallbacks) the in-flight CLI turn
+        // is reached only through cli_cancel. Grok disconnect
+        // returned after dropping its session and never notified,
+        // so the turn kept spending the signed-out account.
+        for kind in [
+            ProviderKind::Grok,
+            ProviderKind::Pi,
+            ProviderKind::OpenCode,
+            ProviderKind::Codex,
+            ProviderKind::Claude,
+            ProviderKind::Antigravity,
+        ] {
+            let engine = ProviderEngine::new().for_account(Some(uuid::Uuid::new_v4()));
+            let cancel = engine.cli_cancel_for(&kind);
+            let wait = cancel.notified();
+            tokio::pin!(wait);
+            let _ = wait.as_mut().enable();
+            engine.disconnect(&kind).await;
+            tokio::time::timeout(Duration::from_millis(50), &mut wait)
+                .await
+                .unwrap_or_else(|_| panic!("disconnect({kind:?}) never cancelled its CLI turn"));
+        }
+        // The readiness error snippet is model output shown in the
+        // UI: a credential shape inside it must not ride along.
+        let err = invalid_probe_reply_error("sure, token=probe-secret-123456");
+        assert!(!err.contains("probe-secret-123456"), "{err}");
     }
 
     #[test]

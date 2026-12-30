@@ -36,13 +36,15 @@ struct ActiveTurn {
     done_tx: Option<oneshot::Sender<TurnDone>>,
 }
 
-// Interrupting a turn can leave late events on the same warm thread.
-#[cfg(target_os = "linux")]
+// Interrupting a turn can leave late events on the same warm
+// thread. This filtering is platform-independent: gating it to
+// Linux left Windows/macOS accepting the cancelled turn's late
+// deltas and completion into the next turn.
 fn matches_turn(expected: Option<&str>, received: Option<&str>) -> bool {
     matches!((expected, received), (Some(a), Some(b)) if !a.is_empty() && a == b)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[test]
 fn warm_thread_drops_unbound_and_previous_turn_events() {
     assert!(matches_turn(Some("new"), Some("new")));
@@ -70,6 +72,9 @@ pub struct WarmCodexClient {
     active_effort: Arc<Mutex<ReasoningEffort>>,
     active_system_prompt: Arc<Mutex<String>>,
     standby_thread: Arc<Mutex<Option<StandbyThread>>>,
+    /// Bumped by cancel/shutdown: a turn interrupted by the user
+    /// must not be retried by send_turn's own recovery loop.
+    cancel_generation: AtomicU64,
 }
 
 fn isolated_thread_config(config: &Value, skills: &Value) -> Result<Value> {
@@ -240,7 +245,6 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
-                                    #[cfg(target_os = "linux")]
                                     if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
                                         continue;
                                     }
@@ -259,7 +263,6 @@ impl WarmCodexClient {
                             let guard = active_bg.lock().await;
                             if let Some(active) = guard.as_ref() {
                                 if active.thread_id == tid {
-                                    #[cfg(target_os = "linux")]
                                     if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
                                         continue;
                                     }
@@ -285,7 +288,6 @@ impl WarmCodexClient {
                                     let mut guard = active_bg.lock().await;
                                     if let Some(active) = guard.as_mut() {
                                         if active.thread_id == tid {
-                                            #[cfg(target_os = "linux")]
                                             if !matches_turn(active.turn_id.as_deref(), params.get("turnId").and_then(Value::as_str)) {
                                                 continue;
                                             }
@@ -320,14 +322,8 @@ impl WarmCodexClient {
                         let finished = {
                             let mut guard = active_bg.lock().await;
                             let matches_active = guard.as_ref().is_some_and(|a| {
-                                #[cfg(target_os = "linux")]
-                                let same_turn = matches_turn(a.turn_id.as_deref(), completed_turn_id);
-                                #[cfg(not(target_os = "linux"))]
-                                let same_turn = match (a.turn_id.as_deref(), completed_turn_id) {
-                                    (Some(exp), Some(got)) => exp == got,
-                                    _ => true,
-                                };
-                                a.thread_id == tid && same_turn
+                                a.thread_id == tid
+                                    && matches_turn(a.turn_id.as_deref(), completed_turn_id)
                             });
                             if matches_active {
                                 guard.take()
@@ -383,6 +379,7 @@ impl WarmCodexClient {
             active_effort: Arc::new(Mutex::new(ReasoningEffort::Low)),
             active_system_prompt: Arc::new(Mutex::new(String::new())),
             standby_thread: Arc::new(Mutex::new(None)),
+            cancel_generation: AtomicU64::new(0),
         };
 
         client
@@ -521,6 +518,7 @@ impl WarmCodexClient {
     }
 
     pub async fn cancel_active_turn(&self) {
+        self.cancel_generation.fetch_add(1, Ordering::SeqCst);
         // Detach immediately (<1ms) so mid-way Stop or voice redirect NEVER blocks waiting
         // 450-900ms for the old turn to drain. Any late deltas/completions for the detached
         // thread are safely ignored by the stdout reader, and the very next turn pops our
@@ -575,6 +573,10 @@ impl WarmCodexClient {
         delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<TurnResponse> {
         let started = Instant::now();
+        let cancel_baseline = self.cancel_generation.load(Ordering::SeqCst);
+        let cancelled = |client: &Self| {
+            client.cancel_generation.load(Ordering::SeqCst) != cancel_baseline
+        };
         let clean_model = normalize_codex_model(&req.model);
 
         let mut force_new_thread = req.new_session;
@@ -699,6 +701,9 @@ impl WarmCodexClient {
                     self.active_turn.lock().await.take();
                     self.turn_done_notify.notify_waiters();
                     let _ = collector.await;
+                    if cancelled(self) {
+                        return Err(anyhow!("Codex turn cancelled"));
+                    }
                     if attempts < 2 {
                         tracing::warn!(
                             "Codex turn/start failed on attempt 1 ({err:#}); rotating to fresh thread"
@@ -716,6 +721,9 @@ impl WarmCodexClient {
                 Ok(Err(_)) => {
                     self.active_turn.lock().await.take();
                     let _ = collector.await;
+                    if cancelled(self) {
+                        return Err(anyhow!("Codex turn cancelled"));
+                    }
                     return Err(anyhow!("Codex turn stream closed unexpectedly"));
                 }
                 Err(_) => {
@@ -735,7 +743,6 @@ impl WarmCodexClient {
 
             // A failed/interrupted turn can still contain a syntactically valid
             // partial plan. Never treat its remaining steps as a completed batch.
-            #[cfg(target_os = "linux")]
             if done.status != "completed" && !text.trim().is_empty() {
                 return Err(anyhow!("Codex turn {}: {}", done.status,
                     done.error.as_deref().unwrap_or("incomplete response")));
@@ -745,6 +752,9 @@ impl WarmCodexClient {
                 let emsg = done
                     .error
                     .unwrap_or_else(|| "Codex turn failed without output".into());
+                if cancelled(self) {
+                    return Err(anyhow!("Codex turn cancelled"));
+                }
                 if attempts < 2 && is_retryable_thread_error(&emsg) {
                     force_new_thread = true;
                     continue;
@@ -752,6 +762,9 @@ impl WarmCodexClient {
                 return Err(anyhow!("Codex turn failed: {emsg}"));
             }
 
+            if cancelled(self) {
+                return Err(anyhow!("Codex turn cancelled"));
+            }
             return Ok(TurnResponse {
                 raw_text: text,
                 thoughts,
@@ -761,6 +774,7 @@ impl WarmCodexClient {
     }
 
     pub async fn shutdown(&self) {
+        self.cancel_generation.fetch_add(1, Ordering::SeqCst);
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
         }
