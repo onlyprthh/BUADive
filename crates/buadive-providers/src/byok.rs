@@ -1220,6 +1220,11 @@ impl WarmByokClient {
         // streamed, because streamed steps may already have executed.
         let mut effort = req.effort;
         let mut cap_mult: u32 = if double_cap { 2 } else { 1 };
+        // Global turn budget: per-attempt deadlines alone let chained
+        // retries (deadline/length/context) each restart a full clock —
+        // minutes of silent Waiting from individually-correct deadlines.
+        // A retry may only start inside this budget.
+        let turn_budget = turn_deadlines(req.effort).1 + Duration::from_secs(15);
         let mut deadline_retried = false;
         let mut length_retried = false;
         let mut context_retried = false;
@@ -1243,7 +1248,8 @@ impl WarmByokClient {
             match result {
                 Ok((text, thoughts, finish)) => {
                     if is_length_finish(finish.as_deref()) && looks_truncated(&text) {
-                        if !saw_text && text.trim().is_empty() && !length_retried {
+                        if !saw_text && text.trim().is_empty() && !length_retried
+                            && started.elapsed() < turn_budget {
                             length_retried = true;
                             cap_mult = cap_mult.saturating_mul(2);
                             continue;
@@ -1260,7 +1266,7 @@ impl WarmByokClient {
                                     entry.double_cap_next = true;
                                 }
                             }
-                        } else if !length_retried {
+                        } else if !length_retried && started.elapsed() < turn_budget {
                             length_retried = true;
                             cap_mult = cap_mult.saturating_mul(2);
                             continue;
@@ -1277,6 +1283,7 @@ impl WarmByokClient {
                     if is_context_length_error(&e)
                         && !saw_text
                         && !context_retried
+                        && started.elapsed() < turn_budget
                         && !history.is_empty() =>
                 {
                     context_retried = true;
@@ -1296,7 +1303,8 @@ impl WarmByokClient {
                     );
                     continue;
                 }
-                Err(e) if is_length_truncation_error(&e) && !saw_text && !length_retried => {
+                Err(e) if is_length_truncation_error(&e) && !saw_text && !length_retried
+                    && started.elapsed() < turn_budget => {
                     length_retried = true;
                     cap_mult = cap_mult.saturating_mul(2);
                     continue;
@@ -1309,6 +1317,7 @@ impl WarmByokClient {
                     if format!("{e:#}").contains(DEADLINE_MARKER)
                         && !saw_text
                         && !deadline_retried
+                        && started.elapsed() < turn_budget
                         && effort != ReasoningEffort::None
                         && *kind != ProviderKind::FreebuffByok =>
                 {
