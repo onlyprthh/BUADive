@@ -47,6 +47,29 @@ const WAKE: u32 = WM_APP + 18;
 static ACTIVE_KEY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static LENS_KEY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NOTCH_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Own-window registry id for the self-click guard (interactive:
+/// a coordinate press on the notch must be refused, not delivered
+/// to our own mic/stop buttons).
+static NOTCH_REG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn notch_reg_id() -> u64 {
+    let existing = NOTCH_REG_ID.load(Ordering::Acquire);
+    if existing != 0 {
+        return existing;
+    }
+    let id = buadive_cursor::register_own_window(
+        "Dynamic Notch",
+        buadive_cursor::OwnWindowRect::from_xywh(0, 0, 0, 0),
+        true,
+    );
+    match NOTCH_REG_ID.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => id,
+        Err(winner) => {
+            buadive_cursor::unregister_own_window(id);
+            winner
+        }
+    }
+}
 
 pub fn release_shortcut() {
     let raw = NOTCH_HWND.load(Ordering::Acquire);
@@ -660,6 +683,7 @@ pub(super) fn release_capture(hwnd: HWND) {
 /// Shows or hides the notch window and returns whether that changed anything. The window itself
 /// stays alive while hidden because it owns the shortcuts, the tray icon and the Esc check.
 fn sync_visibility(hwnd: HWND, hide: bool) -> bool {
+    buadive_cursor::set_own_window_visible(notch_reg_id(), !hide);
     unsafe {
         if IsWindowVisible(hwnd).as_bool() != hide {
             return false;
@@ -823,6 +847,10 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, li
                 dst_pt.y += ((info.rcWork.top - info.rcMonitor.top) as f32 * lift).round() as i32;
             }
         }
+        buadive_cursor::update_own_window_rect(
+            notch_reg_id(),
+            buadive_cursor::OwnWindowRect::from_xywh(dst_pt.x, dst_pt.y, w, h),
+        );
         let size = SIZE { cx: w, cy: h };
         let src_pt = POINT { x: 0, y: 0 };
         let blend = BLENDFUNCTION {

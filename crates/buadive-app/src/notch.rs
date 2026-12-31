@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use buadive_agent::{AgentHarness, harness::{Activity, LiveStatus}};
+use buadive_agent::{task_chips_summary, AgentHarness, TaskChip, harness::{Activity, LiveStatus}};
 use buadive_core::{AppConfig, NotchMode, SteeringHub};
 use buadive_voice::VoiceEngine;
 use fontdue::Font;
@@ -62,7 +62,7 @@ static LENS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// the tray could not be reopened. The notch thread adds the
 /// icon asynchronously, so one-shot sampling at companion-ready
 /// raced it: a background launch stayed visible whenever the
-/// icon landed second. Waiters registered with `on_tray_ready`
+/// icon landed second. Waiters registered with `on_tray_settled`
 /// fire on the actual transition instead — no polling, no
 /// sleep-and-recheck.
 /// Tray icon state as a decision input: `Pending` (first add
@@ -109,28 +109,9 @@ impl TrayGate {
         std::mem::take(&mut self.waiters)
     }
 
-    /// Returns the callback back when it should run now.
-    fn on_ready(
-        &mut self,
-        callback: Box<dyn FnOnce() + Send>,
-    ) -> Option<Box<dyn FnOnce() + Send>> {
-        if self.ready {
-            Some(callback)
-        } else if self.attempted {
-            None // failed add: dropped, never queued stale
-        } else {
-            self.waiters.push(Box::new(move |ready| {
-                if ready {
-                    callback();
-                }
-            }));
-            None
-        }
-    }
-
-    /// Like `on_ready`, but the callback always runs exactly
-    /// once with the settled outcome — immediately when the
-    /// first attempt already settled either way.
+    /// The callback always runs exactly once with the settled
+    /// outcome — immediately when the first attempt already
+    /// settled either way. Returns it back when it should run now.
     fn on_settled(
         &mut self,
         callback: Box<dyn FnOnce(bool) + Send>,
@@ -154,17 +135,6 @@ static TRAY_GATE: parking_lot::Mutex<TrayGate> = parking_lot::Mutex::new(TrayGat
 
 pub fn tray_state() -> TrayState {
     TRAY_GATE.lock().state()
-}
-
-/// Runs `callback` once the tray icon is up (immediately if it
-/// already is, never if adding it failed — a failed add drops
-/// waiters so a later re-add cannot fire them stale). Callbacks
-/// run outside the gate lock.
-pub fn on_tray_ready(callback: impl FnOnce() + Send + 'static) {
-    let run_now = TRAY_GATE.lock().on_ready(Box::new(callback));
-    if let Some(callback) = run_now {
-        callback();
-    }
 }
 
 /// Runs `callback` exactly once with whether the tray icon is
@@ -267,6 +237,8 @@ struct NotchRows<'a> {
     thinking: &'a str,
     tools: &'a str,
     tool_history: &'a [String],
+    /// Per-task chips while parallel segmented tasks run.
+    task_chips: &'a [TaskChip],
     output: &'a str,
     show_compact_output: bool,
     network_badge: Option<&'a str>,
@@ -423,11 +395,11 @@ struct NotchWindowState {
     #[cfg_attr(not(windows), allow(dead_code))]
     text_session: u64,
     /// When the reply last written on the screen was published.
-    #[cfg(unix)]
     caption: Option<Instant>,
-    /// How much of an unfinished answer has been sent to the screen.
-    #[cfg(unix)]
-    drafted: usize,
+    /// Draft text last streamed to the caption. Identity, not
+    /// length: a same-length replacement draft (corrected answer,
+    /// next chat segment) must re-stream, not keep the stale text.
+    drafted: String,
 }
 
 static NOTCH_STATE: OnceLock<Arc<parking_lot::Mutex<Option<NotchWindowState>>>> = OnceLock::new();
@@ -487,10 +459,8 @@ pub fn spawn_dynamic_notch(shared: Arc<NotchShared>) -> Result<()> {
         hit_status: HitStatus::default(),
         voice_buf: buadive_voice::VoiceUiState::default(),
         text_session: buadive_voice::next_session(),
-        #[cfg(unix)]
         caption: None,
-        #[cfg(unix)]
-        drafted: 0,
+        drafted: String::new(),
     });
 
     std::thread::Builder::new()
@@ -664,31 +634,82 @@ fn suppress_screen_answer(mut live: LiveStatus, on_screen: bool) -> LiveStatus {
     live
 }
 
+/// What the on-screen caption should do this frame. Split out as a
+/// pure decision so the routing is testable on every platform —
+/// this path used to be `#[cfg(unix)]`, so on Windows the caption
+/// state, the tick call and the cursor-crate surface were all
+/// compiled out and replies could only ever land in the notch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptionAction {
+    /// Stream the unfinished answer (its length changed).
+    Stream,
+    /// Write the finished reply, replacing any streamed draft.
+    Show,
+    /// Clear whatever is showing (withdrawn draft, quiet output,
+    /// or the user turned on-screen answers off).
+    Clear,
+    /// Nothing changed.
+    Keep,
+}
+
+fn caption_decision(
+    on: bool,
+    draft: &str,
+    drafted: &str,
+    has_text: bool,
+    output_updated_at: Option<Instant>,
+    output_quiet: bool,
+    caption: Option<Instant>,
+) -> (CaptionAction, Option<Instant>) {
+    if on && !draft.is_empty() {
+        return (
+            if draft != drafted { CaptionAction::Stream } else { CaptionAction::Keep },
+            caption,
+        );
+    }
+    let latest = output_updated_at.filter(|_| on && has_text && !output_quiet);
+    if latest == caption && drafted.is_empty() {
+        return (CaptionAction::Keep, latest);
+    }
+    // A draft that ends without a new reply was withdrawn, so it is cleared.
+    let action = if latest.is_some() && latest != caption {
+        CaptionAction::Show
+    } else {
+        CaptionAction::Clear
+    };
+    (action, latest)
+}
+
 /// Writes each reply on the screen as it arrives, and clears it when the next task starts.
 /// Takes the frame's raw (unsuppressed) status: the caption needs the
 /// real `output_updated_at` that `notch_live` clears for the notch.
-#[cfg(unix)]
 fn update_caption(st: &mut NotchWindowState, live: &LiveStatus) {
     let on = st.shared.config.read().shows_answers_on_screen();
     let draft = live.draft_text.trim();
-    if on && !draft.is_empty() {
-        if draft.len() != st.drafted {
-            st.drafted = draft.len();
+    let text = live.output_text.trim();
+    let (action, latest) = caption_decision(
+        on,
+        draft,
+        &st.drafted,
+        !text.is_empty(),
+        live.output_updated_at,
+        live.output_quiet,
+        st.caption,
+    );
+    match action {
+        CaptionAction::Stream => {
+            st.drafted = draft.to_string();
             buadive_cursor::stream_caption(draft);
         }
-        return;
-    }
-    let text = live.output_text.trim();
-    let latest = live.output_updated_at.filter(|_| on && !text.is_empty() && !live.output_quiet);
-    if latest == st.caption && st.drafted == 0 {
-        return;
-    }
-    // A draft that ends without a new reply was withdrawn, so it is cleared.
-    let new = latest.filter(|_| latest != st.caption);
-    (st.caption, st.drafted) = (latest, 0);
-    match new {
-        Some(_) => buadive_cursor::show_caption(text, buadive_cursor::reading_time(text)),
-        None => buadive_cursor::clear_caption(),
+        CaptionAction::Show => {
+            (st.caption, st.drafted) = (latest, String::new());
+            buadive_cursor::show_caption(text, buadive_cursor::reading_time(text));
+        }
+        CaptionAction::Clear => {
+            (st.caption, st.drafted) = (latest, String::new());
+            buadive_cursor::clear_caption();
+        }
+        CaptionAction::Keep => {}
     }
 }
 
@@ -711,6 +732,10 @@ fn is_compact_output_visible(
     output_updated_at.is_some_and(|at| dismissed_output_at != Some(at))
 }
 
+/// The compact drawer's reply text. Fallback only: with on-screen
+/// answers on (the default), `suppress_screen_answer` clears the
+/// timestamp this drawer keys on and the reply is written on the
+/// screen at medium-large size instead of in this opaque drawer.
 fn compact_output_lines(output: &str, font: Option<&Font>, scale: f32) -> Vec<String> {
     let trimmed = output.trim();
     if trimmed.is_empty() {
@@ -1662,6 +1687,40 @@ fn screen_answer_suppression_only_clears_output_timestamp() {
 }
 
 #[test]
+fn caption_decision_routes_replies_on_every_platform() {
+    // No cfg gate: this routing must hold on Windows too, where it
+    // used to be compiled out entirely.
+    let t0 = Instant::now();
+    let t1 = t0 + std::time::Duration::from_secs(1);
+    let decide = |on, draft, drafted, has_text, at, quiet, caption| {
+        caption_decision(on, draft, drafted, has_text, at, quiet, caption).0
+    };
+    // Streaming draft: changed text streams, identical text is kept.
+    assert_eq!(decide(true, "hello worl", "", false, None, false, None), CaptionAction::Stream);
+    assert_eq!(decide(true, "hello worl", "hello worl", false, None, false, None), CaptionAction::Keep);
+    // Same length, different text (corrected/next answer): re-stream,
+    // never keep the stale caption.
+    assert_eq!(decide(true, "hello mars", "hello worl", false, None, false, None), CaptionAction::Stream);
+    // Finished reply shows once, then is kept.
+    assert_eq!(decide(true, "", "draft", true, Some(t1), false, None), CaptionAction::Show);
+    assert_eq!(decide(true, "", "", true, Some(t1), false, Some(t1)), CaptionAction::Keep);
+    assert_eq!(decide(true, "", "", true, Some(t1), false, Some(t0)), CaptionAction::Show);
+    // Withdrawn draft, quiet output and empty output all clear.
+    assert_eq!(decide(true, "", "draft", false, None, false, None), CaptionAction::Clear);
+    assert_eq!(decide(true, "", "", true, Some(t1), true, Some(t0)), CaptionAction::Clear);
+    assert_eq!(decide(true, "", "", false, Some(t1), false, Some(t0)), CaptionAction::Clear);
+    // Turned off: a showing caption clears, an idle one stays idle,
+    // and drafts never stream to the screen.
+    assert_eq!(decide(false, "draft", "", true, Some(t1), false, Some(t0)), CaptionAction::Clear);
+    assert_eq!(decide(false, "", "", true, Some(t1), false, None), CaptionAction::Keep);
+    // The returned timestamp is what the state records for Show/Clear.
+    assert_eq!(
+        caption_decision(true, "", "", true, Some(t1), false, None),
+        (CaptionAction::Show, Some(t1))
+    );
+}
+
+#[test]
 fn held_escape_fires_once_until_released() {
     let mut prev = false;
     let mut fires = 0;
@@ -1983,7 +2042,10 @@ fn expanded_detail_lines(
         0 => rows.speech.to_string(),
         1 => rows.thinking.to_string(),
         2 => {
-            if rows.tool_history.is_empty() {
+            if !rows.task_chips.is_empty() {
+                rows.task_chips.iter().map(|chip| chip.line())
+                    .collect::<Vec<_>>().join("\n")
+            } else if rows.tool_history.is_empty() {
                 rows.tools.to_string()
             } else {
                 rows.tool_history
@@ -2046,7 +2108,6 @@ fn tick_notch_animation(hwnd: Window) {
         st.shared.voice.ui_state_into(&mut st.voice_buf);
         let voice = std::mem::take(&mut st.voice_buf);
         let raw_live = st.shared.harness.status();
-        #[cfg(unix)]
         update_caption(st, &raw_live);
         let live = notch_live(st, raw_live);
         // Edge-triggered: a held Esc cancels once, not on every animation tick
@@ -2118,6 +2179,7 @@ fn tick_notch_animation(hwnd: Window) {
             thinking: &live.thinking_text,
             tools: &live.tool_text,
             tool_history: &live.tool_history,
+            task_chips: &live.task_chips,
             output: &live.output_text,
             show_compact_output: compact && compact_output_visible,
             partial: voice.partial_transcript.trim(),
@@ -2317,7 +2379,7 @@ fn render_and_present_live(hwnd: Window, frame: Option<FrameSnapshot>) {
             || voice.rms_level > 0.014
             || st.wave.iter().any(|&v| v > 0.18));
     let speech = resolve_speech_text(&voice, &live, st.stop_flash_until);
-    let (activity, tools) = if compact {
+    let (activity, tools) = if compact && live.task_chips.is_empty() {
         live.compact_tool().unwrap_or((live.activity, ""))
     } else {
         (live.activity, live.tool_text.as_str())
@@ -2336,6 +2398,7 @@ fn render_and_present_live(hwnd: Window, frame: Option<FrameSnapshot>) {
         thinking: &live.thinking_text,
         tools,
         tool_history: &live.tool_history,
+        task_chips: &live.task_chips,
         output: &live.output_text,
         show_compact_output: compact && compact_output_visible,
         partial: voice.partial_transcript.trim(),
@@ -2382,13 +2445,36 @@ enum CompactPhase {
     Done,
 }
 
-fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str, String) {
+fn resolve_compact_phase(rows: &NotchRows<'_>) -> (CompactPhase, String, String) {
     // Active execution (Thinking / Acting / Reading / Verifying / Watching) always takes priority
     // over any background warm-up so the user sees live progress immediately.
     if let Some(net) = rows.network_badge.filter(|s| s.starts_with("Offline - retrying")) {
-        return (CompactPhase::NetworkAlert, net, String::new());
+        return (CompactPhase::NetworkAlert, net.to_string(), String::new());
     }
     if rows.running {
+        // Parallel segmented tasks: every task's chip is the
+        // status. A single coordinator caption would hide all but
+        // one task, and "Planning the next step" hides them all.
+        if !rows.task_chips.is_empty() {
+            let phase = match rows.activity {
+                Activity::Reading => CompactPhase::Reading,
+                Activity::Watching => CompactPhase::Watching,
+                Activity::Verifying => CompactPhase::Verifying,
+                Activity::Thinking | Activity::Idle | Activity::StartingCli => CompactPhase::Thinking,
+                Activity::Acting => CompactPhase::Acting,
+            };
+            let label = if rows.task_chips.len() == 1 {
+                let chip = &rows.task_chips[0];
+                if chip.caption.trim().is_empty() {
+                    chip.label.clone()
+                } else {
+                    format!("{}: {}", chip.label, chip.caption)
+                }
+            } else {
+                task_chips_summary(rows.task_chips)
+            };
+            return (phase, label, String::new());
+        }
         return match rows.activity {
             Activity::StartingCli => {
                 let lbl = rows.cli_startup.unwrap_or_else(|| {
@@ -2402,15 +2488,15 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
                         "Starting CLI…"
                     }
                 });
-                (CompactPhase::StartingCli, lbl, "First start".into())
+                (CompactPhase::StartingCli, lbl.to_string(), "First start".into())
             }
             Activity::Thinking => {
                 // Only the public, user-facing plan is published in LiveStatus.
                 let plan = rows.thinking.lines().map(str::trim).find(|s| !s.is_empty())
                     .filter(|s| !s.starts_with("Planning the next step with ") && !s.starts_with("First-time CLI startup"));
-                (CompactPhase::Thinking, plan.unwrap_or("Planning the next step"), String::new())
+                (CompactPhase::Thinking, plan.unwrap_or("Planning the next step").to_string(), String::new())
             }
-            Activity::Verifying => (CompactPhase::Verifying, "Checking the result", String::new()),
+            Activity::Verifying => (CompactPhase::Verifying, "Checking the result".into(), String::new()),
             Activity::Acting | Activity::Reading | Activity::Watching => {
                 let (phase, fallback) = match rows.activity {
                     Activity::Reading => (CompactPhase::Reading, "Reading the screen"),
@@ -2419,9 +2505,9 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
                 };
                 let label = rows.tools.trim().trim_end_matches('…');
                 let label = if label.is_empty() { rows.flash.map_or(fallback, |(text, _)| text) } else { label };
-                (phase, label, String::new())
+                (phase, label.to_string(), String::new())
             }
-            Activity::Idle => (CompactPhase::Thinking, "Working", String::new()),
+            Activity::Idle => (CompactPhase::Thinking, "Working".into(), String::new()),
         };
     }
     if rows.speaking {
@@ -2433,21 +2519,36 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
         } else {
             String::new()
         };
-        return (CompactPhase::Speaking, "Speaking", sub);
+        return (CompactPhase::Speaking, "Speaking".into(), sub);
     }
     if let Some(cli) = rows.cli_startup {
-        return (CompactPhase::StartingCli, cli, "First start".into());
+        return (CompactPhase::StartingCli, cli.to_string(), "First start".into());
     }
     if let Some(net) = rows.network_badge {
-        return (CompactPhase::NetworkAlert, net, String::new());
+        return (CompactPhase::NetworkAlert, net.to_string(), String::new());
     }
     if rows.listening {
-        return (CompactPhase::Listening, "Listening", String::new());
+        return (CompactPhase::Listening, "Listening".into(), String::new());
     }
     if !rows.output.trim().is_empty() {
-        return (CompactPhase::Done, "Done", rows.output.trim().replace('\n', " "));
+        return (CompactPhase::Done, "Done".into(), rows.output.trim().replace('\n', " "));
     }
-    (CompactPhase::Listening, "Muted", String::new())
+    (CompactPhase::Listening, "Muted".into(), String::new())
+}
+
+/// Equal-width chip pills across `[x0, x1]` with `gap` between
+/// them. Pure geometry so pill layout is testable without paint.
+fn chip_pill_bounds(count: usize, x0: f32, x1: f32, gap: f32) -> Vec<(f32, f32)> {
+    if count == 0 || x1 <= x0 {
+        return Vec::new();
+    }
+    let width = ((x1 - x0) - gap * (count - 1) as f32) / count as f32;
+    (0..count)
+        .map(|i| {
+            let left = x0 + i as f32 * (width + gap);
+            (left, left + width)
+        })
+        .collect()
 }
 
 /// Smooth ping-pong cycle in `[0.0, 1.0]` driven by `keyframe::ease`.
@@ -2794,7 +2895,7 @@ fn paint_compact_notch(
         // Leave room for a live correction, even when the current plan is long.
         let transcribing = rows.listening && !rows.partial.is_empty();
         let limit = if transcribing { max_text_w * 0.45 } else { max_text_w };
-        let shown_primary = truncate_head(primary_label, fb, primary_px, limit);
+        let shown_primary = truncate_head(&primary_label, fb, primary_px, limit);
         draw_text(
             &mut frame,
             fb,
@@ -3177,6 +3278,41 @@ fn paint_notch(
             );
         }
 
+        // Parallel tasks: one chip pill per task in the Tools row,
+        // each with its own live caption — a single line would show
+        // only the first task. Full chip lines are in the row's
+        // expanded detail drawer.
+        if r_idx == 2 && !rows.task_chips.is_empty() {
+            if let Some(f) = regular {
+                let bounds = chip_pill_bounds(rows.task_chips.len(), 59.0, lw - 14.0, 6.0);
+                for (chip, (x0, x1)) in rows.task_chips.iter().zip(bounds) {
+                    let bg_a = match chip.state {
+                        buadive_agent::TaskChipState::Done => 10.0,
+                        buadive_agent::TaskChipState::Failed => 30.0,
+                        buadive_agent::TaskChipState::Paused
+                        | buadive_agent::TaskChipState::Queued => 14.0,
+                        _ => 22.0,
+                    };
+                    paint.set_color(Color::from_rgba8(
+                        255, 255, 255, (bg_a * alpha_f) as u8));
+                    if let Some(pill) = rounded_rect(x0, cy - 9.0, (x1 - x0).max(16.0), 18.0, 8.0) {
+                        frame.fill_path(&pill, &paint, FillRule::Winding, transform, None);
+                    }
+                    let size = 10.4 * scale;
+                    let text = truncate_head(
+                        &chip.line(), f, size, ((x1 - x0 - 12.0).max(12.0)) * scale);
+                    let col = if chip.state.is_finished() {
+                        scale_rgb((168, 168, 176), alpha_f)
+                    } else {
+                        scale_rgb((233, 237, 245), alpha_f)
+                    };
+                    draw_text(&mut frame, f, &text, size,
+                        ((x0 + 6.0) * scale) as i32, ((cy + 3.6) * scale) as i32, col);
+                }
+            }
+            continue;
+        }
+
         // Single-line compact content (head-truncated cleanly so replies & thoughts read left-to-right!)
         if let Some(f) = regular {
             let content_x = 59.0;
@@ -3376,6 +3512,7 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         thinking: "",
         tools: "",
         tool_history: &[],
+        task_chips: &[],
         output: "",
         show_compact_output: false,
         partial: "",
@@ -3391,14 +3528,14 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
     let (p, lbl, _) = resolve_compact_phase(&base);
     assert!(p == CompactPhase::Listening && lbl == "Listening");
 
-    assert_eq!(resolve_compact_phase(&NotchRows { listening: false, ..base }).1, "Muted");
+    assert_eq!(resolve_compact_phase(&NotchRows { listening: false, ..base }).1.as_str(), "Muted");
     let retry = NotchRows {
         running: true,
         activity: Activity::Thinking,
         network_badge: Some("Offline - retrying 1/3"),
         ..base
     };
-    assert_eq!(resolve_compact_phase(&retry).1, "Offline - retrying 1/3");
+    assert_eq!(resolve_compact_phase(&retry).1.as_str(), "Offline - retrying 1/3");
 
     let speaking = NotchRows {
         speaking: true,
@@ -3432,9 +3569,64 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
     let (p, lbl, sub) = resolve_compact_phase(&acting);
     assert!(p == CompactPhase::Acting && lbl == "Clicking Search" && sub.is_empty());
     let reading = NotchRows { running: true, activity: Activity::Reading, tools: "Capturing screen", ..base };
-    assert_eq!(resolve_compact_phase(&reading).1, "Capturing screen");
+    assert_eq!(resolve_compact_phase(&reading).1.as_str(), "Capturing screen");
     let planning = NotchRows { activity: Activity::Thinking, thinking: "Find the controls tab.\nNext.", ..reading };
-    assert_eq!(resolve_compact_phase(&planning).1, "Find the controls tab.");
+    assert_eq!(resolve_compact_phase(&planning).1.as_str(), "Find the controls tab.");
+}
+
+#[test]
+fn parallel_task_chips_are_the_compact_status_and_tools_detail() {
+    use buadive_agent::TaskChipState;
+    let chips = vec![
+        TaskChip { label: "youtube kholo".into(), caption: "Clicking Search".into(),
+            state: TaskChipState::Running, activity: Activity::Acting },
+        TaskChip { label: "spotify band karo".into(), caption: "Waiting for mouse/keyboard".into(),
+            state: TaskChipState::WaitingForActuator, activity: Activity::Thinking },
+        TaskChip { label: "mail bhejo".into(), caption: "Sent".into(),
+            state: TaskChipState::Done, activity: Activity::Idle },
+    ];
+    let base = NotchRows {
+        flash: None,
+        activity: Activity::Thinking,
+        clock: "",
+        seconds: 0.25,
+        speech: "",
+        thinking: "",
+        tools: "",
+        tool_history: &[],
+        task_chips: &chips,
+        output: "",
+        show_compact_output: false,
+        partial: "",
+        network_badge: None,
+        cli_startup: None,
+        speaking: false,
+        compact: true,
+        running: true,
+        listening: false,
+        typing_active: false,
+        draft: "",
+    };
+    // Every parallel task visible in compact, not "Planning…".
+    let (phase, label, _) = resolve_compact_phase(&base);
+    assert!(phase == CompactPhase::Thinking);
+    assert_eq!(label,
+        "● youtube kholo: Clicking Search · ◐ spotify band karo: Waiting for mouse/keyboard · ✓ mail bhejo: Sent");
+    // Single chip: label + its own caption.
+    let one = NotchRows { task_chips: &chips[..1], activity: Activity::Acting, ..base };
+    assert_eq!(resolve_compact_phase(&one).1, "youtube kholo: Clicking Search");
+    // Expanded Tools detail lists one chip per line.
+    let lines = expanded_detail_lines(2, &base, None, 1.0);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].contains("youtube kholo"), "{lines:?}");
+    assert!(lines[2].contains("mail bhejo"), "{lines:?}");
+    // Pill geometry: equal widths, gaps, inside the row.
+    let bounds = chip_pill_bounds(3, 59.0, 430.0, 6.0);
+    assert_eq!(bounds.len(), 3);
+    assert_eq!(bounds[0].0, 59.0);
+    assert!((bounds[2].1 - 430.0).abs() < 0.01);
+    assert!((bounds[1].0 - bounds[0].1 - 6.0).abs() < 0.01);
+    assert!(chip_pill_bounds(0, 59.0, 430.0, 6.0).is_empty());
 }
 
 #[test]
@@ -3666,6 +3858,7 @@ pub fn preview(path: &str) -> Result<()> {
         thinking: "Checking the roof and windows against the canvas.",
         tools: "Drawing the roof and windows",
         tool_history: &history,
+        task_chips: &[],
         output: "Drew the house in Paint with a red roof and two windows.",
         show_compact_output: false,
         partial: "",
@@ -3905,29 +4098,30 @@ fn tray_gate_fires_waiters_on_transition_only() {
     let fired = Arc::new(AtomicUsize::new(0));
     let mut gate = TrayGate { ready: false, attempted: false, waiters: Vec::new() };
     let counter = Arc::clone(&fired);
-    assert!(gate.on_ready(Box::new(move || { counter.fetch_add(1, Ordering::SeqCst); })).is_none(),
-        "not ready yet: waiter queues");
-    // A failed add settles the waiter with `false`: ready-only
-    // waiters ignore it, so the hide still never fires.
+    assert!(gate.on_settled(Box::new(move |ready| {
+        if ready { counter.fetch_add(1, Ordering::SeqCst); }
+    })).is_none(), "not ready yet: waiter queues");
+    // A failed add settles the waiter with `false`: a hide gated
+    // on `ready` still never fires.
     let settled = gate.set(false);
     assert_eq!(settled.len(), 1);
     for waiter in settled { waiter(false); }
     assert_eq!(fired.load(Ordering::SeqCst), 0, "a failed add never fires the hide");
-    // A failed add drops the waiter for good: the window stayed
-    // visible and the user may be using it, so a tray re-add
-    // minutes later (Explorer restart after a login-time add
-    // failure) must not yank it away.
-    let counter = Arc::clone(&fired);
-    assert!(gate.on_ready(Box::new(move || { counter.fetch_add(1, Ordering::SeqCst); })).is_none(),
-        "registering after a failed add does not queue either");
+    // The waiter is consumed for good: the window stayed visible
+    // and the user may be using it, so a tray re-add minutes
+    // later (Explorer restart after a login-time add failure)
+    // must not yank it away.
     assert!(gate.set(true).is_empty(),
-        "dropped waiters never fire on a later re-add");
+        "consumed waiters never fire on a later re-add");
     assert_eq!(fired.load(Ordering::SeqCst), 0);
     // Already ready: run now, and a later re-add (Explorer
     // restart) must not re-fire consumed waiters.
     let counter = Arc::clone(&fired);
-    let now = gate.on_ready(Box::new(move || { counter.fetch_add(1, Ordering::SeqCst); }));
-    now.unwrap()();
+    let (now, ready) = gate.on_settled(Box::new(move |ready| {
+        if ready { counter.fetch_add(1, Ordering::SeqCst); }
+    })).expect("already ready: run now");
+    assert!(ready);
+    now(ready);
     assert!(gate.set(false).is_empty());
     assert!(gate.set(true).is_empty(), "consumed waiters never re-fire");
     assert_eq!(fired.load(Ordering::SeqCst), 1);

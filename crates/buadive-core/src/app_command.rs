@@ -131,6 +131,42 @@ fn longest<'a>(text: &str, entries: impl Iterator<Item = &'a str>) -> Option<usi
         .max()
 }
 
+/// Phrases indexed by first word. `scan` runs on every voice partial
+/// (`may_become`) and every turn assessment; scanning the whole
+/// generated phrase table (~700 entries) per word of the utterance
+/// made that the dominant cost of both. Only phrases sharing the
+/// rest's first word can prefix-match it.
+static PHRASES_BY_FIRST_WORD: LazyLock<std::collections::HashMap<String, Vec<usize>>> =
+    LazyLock::new(|| {
+        let mut map: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, (phrase, _)) in PHRASES.iter().enumerate() {
+            let first = phrase.split(' ').next().unwrap_or(phrase);
+            map.entry(first.to_string()).or_default().push(i);
+        }
+        map
+    });
+
+/// Longest phrase prefixing `rest`, with its command.
+fn longest_phrase(rest: &str) -> Option<(usize, AppCommand)> {
+    let first = rest.split(' ').next().unwrap_or(rest);
+    let candidates = PHRASES_BY_FIRST_WORD.get(first)?;
+    candidates
+        .iter()
+        .filter_map(|&i| {
+            let (phrase, command) = &PHRASES[i];
+            rest.strip_prefix(phrase.as_str())
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(' '))
+                .then_some((phrase.len(), *command))
+        })
+        // First table entry wins a length tie, as the linear scan's
+        // `find` did (a duplicated phrase keeps its first command).
+        .fold(None, |best: Option<(usize, AppCommand)>, hit| match best {
+            Some(b) if b.0 >= hit.0 => Some(b),
+            _ => Some(hit),
+        })
+}
+
 fn scan(raw: &str) -> Scan {
     let text = crate::romanian::fold(raw).replace(['\'', '’'], "");
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
@@ -143,9 +179,9 @@ fn scan(raw: &str) -> Scan {
         if after_command && longest(&rest, ["hide the note"].into_iter()).is_some() {
             rest = rest.replacen("note", "notch", 1);
         }
-        let phrase = longest(&rest, PHRASES.iter().map(|(p, _)| p.as_str()));
-        let used = if let Some(len) = phrase {
-            commands.extend(PHRASES.iter().find(|(p, _)| p == &rest[..len]).map(|(_, c)| *c));
+        let phrase = longest_phrase(&rest);
+        let used = if let Some((len, command)) = phrase {
+            commands.push(command);
             dangling = false;
             len
         } else {
@@ -177,9 +213,26 @@ pub fn may_become(raw: &str) -> bool {
         return raw.chars().any(char::is_alphanumeric);
     }
     let trailing = if scan.commands.is_empty() { &[] } else { TRAILING };
-    PHRASES.iter().map(|(p, _)| p.as_str())
-        .chain(LEADING.iter().chain(trailing).copied())
+    if LEADING
+        .iter()
+        .chain(trailing)
         .any(|entry| entry.starts_with(&scan.rest))
+    {
+        return true;
+    }
+    // Phrase candidates share the rest's first word — or, while the
+    // first word is still arriving ("hid"), a first word it prefixes.
+    let first = scan.rest.split(' ').next().unwrap_or(&scan.rest);
+    let phrase_may_match = |i: &usize| PHRASES[*i].0.starts_with(&scan.rest);
+    match PHRASES_BY_FIRST_WORD.get(first) {
+        Some(candidates) => candidates.iter().any(phrase_may_match),
+        None if !scan.rest.contains(' ') => PHRASES_BY_FIRST_WORD
+            .iter()
+            .filter(|(word, _)| word.starts_with(first))
+            .flat_map(|(_, candidates)| candidates)
+            .any(phrase_may_match),
+        None => false,
+    }
 }
 
 #[cfg(test)]
