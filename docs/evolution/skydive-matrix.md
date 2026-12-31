@@ -40,9 +40,13 @@ Linux test passes never upgrade a row by themselves.
 | 21 | Spoken feedback (TTS briefings) | IMPLEMENTED-UNPROVEN (default OFF) | New wave8 capability (R-32): speech-out path, guard wired, default Silent, modes unchanged. Owner has not heard or approved it. |
 | 22 | Fork update safety (never self-overwrite with upstream) | IMPLEMENTED-UNPROVEN | R-33: updater root-killed wave9 (no default upstream repo, pinned Ed25519 + signature, disabled build offline). Install proof PENDING. |
 
+| 23 | Chat vs task vs steer routing (no hard-coded greetings) | IMPLEMENTED-UNPROVEN | Hybrid wave1: fast chat path + turn budget (`78c671a`), then triple-brain LLM intent router, greeting hardcode removed (`6668a06`). Owner pre-fix: chat-as-job confusion; post-fix: stable but confused on some work. Router accuracy/latency unmeasured (R-38, R-41). Waves 3–10 hardened routing/steer/echo/resume in code (R-42–R-46); still no Lenovo measurement. |
+| 24 | Mixed chat+task utterance, parallel spoken tasks | IMPLEMENTED-UNPROVEN | Hybrid wave2 `f60fa9b`: fail-closed segmenter, chat lane + max-5 parallel isolated sub-runs, single actuator lease per actuating step, steer/stop fan-out, single-run delegation on segmenter failure. Waves 4–10: live chat mid-run, per-task chips, DOM routing to one task, drag/fallback point validation, bounded admission (20 waiting/8 chat), slot-free dependents, lease by shared-state effect (R-43–R-46, head `28d982d`, 1209 Linux tests). No Lenovo run; mis-split rate and lease wait UNPROVEN (R-41). |
+| 25 | On-screen answers (medium-large transparent caption text, Windows too) | IMPLEMENTED-UNPROVEN | Hybrid wave2 `f60fa9b`: caption/placement compile on Windows, toggle ungated from `cfg(unix)`, glide waits fade+travel+dwell. Waves 5–6: per-task status chips in notch, caption perf (cached labels, unchanged publish skipped, draft coalesced). Owner has not confirmed readability/visibility; cursor blink + invisible mouse action still owner-reported (R-40). |
+
 ## Reading this matrix honestly
 
-- Exactly **one** of 22 rows is owner-confirmed today (#10). Wave9 verification refreshed evidence on rows 1–3, 6, 8, 9, 14, 15, 17, 20 and added rows 21–22 — **no status was upgraded**, because no Lenovo evidence exists. That is the true
+- Exactly **one** of 25 rows is owner-confirmed today (#10; rows 23–25 added hybrid wave1–2, 31 Dec 2026; evidence refreshed through hybrid wave10 head `28d982d`, 1209 Linux tests, **no status upgraded** — owner verdict on the hybrid build PENDING, latency UNPROVEN). Wave9 verification refreshed evidence on rows 1–3, 6, 8, 9, 14, 15, 17, 20 and added rows 21–22 — **no status was upgraded**, because no Lenovo evidence exists. That is the true
   state, and this matrix will not pretend otherwise.
 - Rows move up only on Lenovo evidence or a recorded owner verdict —
   never on test counts, diff size, or effort spent.

@@ -102,3 +102,53 @@ Windows, not bundled, not on the Lenovo**.
 No budget in this file moved. "Performance never drops" remains
 unverifiable until a Lenovo baseline exists — first bundle must
 measure baseline vs candidate per `docs/dive4-validation.md`.
+
+## Benchmark history append (31 Dec 2026, hybrid wave1–2, head `f60fa9b`)
+
+History (correctness counts only, Linux, commit-reported):
+533 (R4) → 763 (w3) → 820 → 840 → 847 → 873 → 923 → 958 → 998 →
+1022 → 1049 → 1077 → 1101 (wave9) → 1104 → 1105 (10h closure) →
+**1156 passed / 0 failed / 18 ignored** (hybrid wave2 `f60fa9b`).
+Hybrid wave1 commits (`0aece8b`, `78c671a`, `193262b`, `6668a06`)
+recorded no test counts — none invented here.
+
+| What | Result | Status |
+|---|---|---|
+| End-to-end latency, any budget above | — | **UNPROVEN** — still no Lenovo timing with trial count |
+| Intent-router latency / accuracy (chat/task/steer) | — | **UNPROVEN** — new serial LLM call, unmeasured (R-41) |
+| Segmenter latency / mis-split rate (mixed utterances) | — | **UNPROVEN** — new serial LLM call, unmeasured (R-41) |
+| Parallel tasks (max 5): actuator-lease wait, completion time vs serial | — | **UNPROVEN** — no Lenovo run |
+| Chat-lane reply latency; on-screen caption time-to-visible | — | **UNPROVEN** |
+| Speech accuracy EN/Hindi/Hinglish | owner: listening weak (31 Dec, post-wave1) | OWNER-REPORTED; instrumented number still does not exist (R-10/R-40) |
+| Mouse visibility / click success | owner: cursor blinks, mouse action not visible (31 Dec) | OWNER-REPORTED defect (R-40); post-wave2 rate UNPROVEN |
+
+"Performance never drops" remains unverifiable: wave1–2 may be faster
+(fast chat path, parallel thinking) or slower (router + segmenter
+calls before action) — **both directions are UNPROVEN** until the
+Lenovo baseline (R-15) is measured per `docs/dive4-validation.md`,
+baseline vs candidate, same task set. No budget moved.
+
+## Hybrid wave 9 microbenchmarks (31 Dec 2026)
+
+Linux VM only (4 vCPU AMD EPYC 9D25, release build, temporary
+bench harness, removed after measurement). These are component
+costs, **not Lenovo numbers and not end-to-end latency**; the
+Lenovo baseline (R-15) still does not exist and no budget moved.
+
+| Hot path | Before | After |
+|---|---:|---:|
+| assess_turn complete | 27.7µs | 0.24µs |
+| assess_turn unknown long | 36.6µs | 2.2µs |
+| assess_turn incomplete | 19.4µs | 0.15µs |
+| AEC frame 512 samples/512 taps | 1.57ms | 0.68ms |
+| plan_chunks, 10k reply, cap 280 | 127µs | 7.5µs |
+| sentence_chunks, 100k one sentence | 2.83ms | 0.86ms |
+| classify_speech_signal (unchanged) | 16.2µs | 16.3µs |
+| steerer, 60 growing partials | 6.81ms/seq | 6.76ms/seq |
+| segments parse+plan | 4.58µs | 4.24µs |
+| supervisor state()/counts() retained | 52ns/919ns | 56ns/816ns |
+
+AEC is staged, not wired into capture (no reference PCM with
+platform TTS); its frame cost is ~2.1% of a 32ms frame budget on
+this VM if wired. Workspace correctness: **1202 passed / 0
+failed / 18 ignored** Linux at wave 9 (1198 at `d862c36`).

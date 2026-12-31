@@ -254,3 +254,177 @@ delivered, no bundle). Cumulative time is coordinator-reported.
   Remaining ~0.55h: verification/bundle preparation. No bundle, no
   push, Lenovo proof PENDING — the wave is not complete and not
   owner-confirmed in any part.
+
+## 10h closure + owner install verdict (30–31 Dec 2026)
+
+- `0d56f08` wave9 verification closure (1104 tests), `580167a` 10h
+  closure (1105 tests, genuine 10h at bundle creation, single bundle).
+- Owner installed the final bundle on the Lenovo early 31 Dec and
+  reported: auto-clicking before send, mouse override, chat-vs-job
+  confusion. Implemented ≠ felt working — recorded as-is.
+- Owner then ordered the hybrid campaign: research thousands of
+  projects/components, build a hybrid from best verified parts (not
+  from scratch), integrate/mature, aggressive bug hunt, then bundle +
+  GitHub publish; continuous speech tracking, chat/task filtering,
+  parallel spoken tasks, font-only medium-large on-screen replies,
+  multiple brains, no performance drop, nothing hard-coded.
+
+## Hybrid wave 1 (31 Dec 2026) — root kills + triple brain
+
+- `0aece8b` kill auto-submit, chat-as-job, self-click loop; mouse
+  override off.
+- `78c671a` kill chat-as-planner hang: fast chat path, greeting local,
+  global turn budget. (Greeting-local was then superseded — see next.)
+- `193262b` deadline error is a timeout, not invalid model.
+- `6668a06` triple brain: LLM intent router decides chat/task/steer;
+  **no greeting hardcode** (owner order: nothing hard-coded).
+- Owner verdict during wave1: stable/much more stable but not
+  sufficient — confused on some work, speech/listening weak, cursor
+  blinks, mouse action not visible. Test counts for these commits were
+  not recorded in commit messages and are not invented here.
+- Lenovo proof: partial (owner ran intermediate bundles); felt bar
+  **not met** per owner. Latency UNPROVEN.
+
+## Hybrid wave 2 (31 Dec 2026, `f60fa9b`) — segmentation + parallel supervisor + on-screen answers
+
+- Mixed chat+task segmentation: final utterance → segmenter LLM →
+  plan; chat pieces reply via chat brain on the chat lane, task pieces
+  spawn in parallel (max 5) as isolated sub-harness runs; actuating
+  steps take a single actuator lease per step; steer/control apply in
+  utterance order; live steer/stop fans out to sub-runs. Segmenter
+  failure or agenda/screen shapes delegate to the single-run path
+  without a second router call. Fail-closed segmentation in
+  `buadive-core` (`segments.rs`, `supervisor.rs`).
+- On-screen answers everywhere: caption/placement compile on Windows
+  (dropped `cfg(unix)`), "Answers on screen" toggle ungated, executor
+  glide waits fade + distance-scaled travel + dwell.
+- Workspace **1156 passed / 0 failed / 18 ignored** Linux
+  (commit-reported). Research plan: `docs/research/hybrid-model-plan.md`.
+- **Owner verdict on `f60fa9b`: PENDING. Lenovo proof: PENDING.
+  Latency: UNPROVEN** (router + segmenter add LLM calls; cost
+  unmeasured — R-41). No capability row upgraded on test count.
+
+## Hybrid wave 8 (31 Dec 2026) — voice parts: turn endpointing, keyword resume, self-echo, chunked speech
+
+- Smart-Turn pattern (`turn.rs`): complete turn endpoints at
+  288 ms quiet, incomplete holds ≤+512 ms/≤2× configured silence,
+  unknown keeps configured silence exactly; model deferred
+  (BSD-2 fine, Whisper mel frontend + voice-pack artifact missing).
+- Keyword lane resume half: "continue" while paused unpauses
+  tier-0 on partial (echo/speaker gated), never a planner turn.
+- Self-echo: per-chunk echo reference + generation fence;
+  NLMS canceller staged in `aec.rs`, NOT wired (no reference PCM
+  exists with platform TTS subprocess — no live AEC claimed).
+- Kokoro pattern: sentence-chunk interrupt on platform TTS;
+  Kokoro itself blocked on GPL-3.0 espeak-ng phonemizer.
+  Rejected/deferred artifacts with licenses:
+  `docs/research/hybrid-wave8-voice.md`.
+- No new dependency; platform-independent Rust only.
+  buadive-voice 182 → 192 tests, buadive-app 145, workspace all
+  suites pass (Linux). **Lenovo proof PENDING, latency UNPROVEN.**
+
+## Hybrid wave 9 (31 Dec 2026) — adversarial bug hunt + hot-path profiling
+
+Elapsed this wave: ~23 min (06:21–06:44 IST checkpoint). Whole
+hybrid surface audited (turn, steerer, capture endpoint/echo,
+speech-out, AEC, segments, segmented coordinator, supervisor,
+executor actuator/consequential policy, UIA point identity,
+caption/typography, app commands, stream parser); roots fixed,
+no symptom patches:
+
+- Turn: ASCII ellipsis "..." trailed off but sealed as a sentence
+  period; closing quote/bracket hid the terminal mark. Structural
+  signals now decide before the control classifier, which is
+  gated to plausible control shapes.
+- Segments: droppable connectors were allowed at utterance edges
+  ("open youtube and" acted on a fragment); connectors now drop
+  only between segments, edge connectors must tile inside one.
+- Coordinator: negated resume ("don't continue", "continue mat
+  karo") unpaused tasks; dead supervisor steer inbox removed (one
+  steer channel); chip cap hid the newest task behind the first
+  eight; out-of-range ordinal ("third wala", two running) guessed
+  by content instead of asking; identity tokens shredded
+  Devanagari and dropped short names ("ai"/"tv"); generic pause
+  did not hold later spawns; chat-brain history unbounded.
+- Speech-out: echo match was set-based (one spoken "tab" explained
+  heard "tab tab"); now multiset. `plan_chunks` chunked the whole
+  reply before the speakable cap; now bounded to the speakable
+  prefix. `split_long` rescanned per piece (quadratic).
+- UIA: the intended control disabled since snapshot matched by
+  id/name and swallowed the click as success; disabled
+  interactive at-point now refuses before identity match.
+- Consequential labels: hand-kept prefix list missed "Post
+  comment", "Publish now", "Remove item"; prefixes now derive
+  from every whole label (word-boundary), stems kept explicit.
+- Perf (Linux VM release microbench, 4 vCPU EPYC, NOT Lenovo,
+  NOT end-to-end latency): assess_turn complete 27.7µs→0.24µs,
+  unknown-long 36.6µs→2.2µs, incomplete 19.4µs→0.15µs; AEC
+  512-sample/512-tap frame 1.57ms→0.68ms (running reference
+  power, scratch reuse, prediction skipped when adapt is
+  certain, contiguous FIR segments); plan_chunks 10k reply
+  127µs→7.5µs; sentence_chunks 100k one sentence
+  2.83ms→0.86ms; app-command phrases indexed by first word
+  (may_become runs per partial); caption wrap stops past
+  MAX_LINES with incremental width; typography fit linear.
+  AEC remains staged/NOT wired (no reference PCM with platform
+  TTS). Steerer ~113µs/partial, segments parse+plan ~4.3µs,
+  supervisor state ~52ns: measured, left alone.
+- Residuals recorded, not hidden: supervisor queue admission
+  unbounded and dependent tasks wait inside slots (admission
+  redesign risk); read-only tools can still contend shared
+  cursor/UIA surfaces outside the actuator lease; 2-of-3 echo
+  threshold can still eat a correction sharing two words with
+  feedback; first-segment depends_on_previous against a pending
+  agenda task is not waited on.
+- Workspace **1202 passed / 0 failed / 18 ignored** Linux
+  (baseline 1198 at `d862c36`). **Lenovo proof PENDING, latency
+  UNPROVEN, owner-confirmed count unchanged.**
+
+## Hybrid wave 10 (31 Dec 2026) — wave9 residuals closed
+
+The five residuals wave9 recorded, fixed at the root:
+
+- Supervisor admission bounded: at most 20 desktop tasks / 8 chat
+  turns wait beyond the running slots (dependency-waiting counts
+  against the bound); further work is refused `Failed` at
+  admission with the reason in its snapshot and summary — never
+  queued without bound to execute stale. Chat capacity, steer
+  inbox and retention are hard-clamped too, so no config can
+  reintroduce unbounded queues.
+- Dependent tasks hold no slot: new `WaitingForDependency` state
+  sits outside the lane slots and FIFO queue until every
+  predecessor is terminal, so dependents cannot starve or
+  deadlock the work they wait for and independent work admits
+  past them. Predecessor terminal states are captured into the
+  dependent at finish (retention pruning cannot erase the proof;
+  predecessors of live dependents are prune-protected); an
+  unknown predecessor is refused, never assumed complete. The
+  coordinator's 100ms predecessor polling loop is gone.
+- Read-only contention: lease exemption is now by shared-state
+  effect, not tool name. `inspect`/`screenshot`/`snippet`
+  serialise (binding-snapshot `eN` rebinding mid-step, torn
+  captures, snippet's default clipboard copy and window focus —
+  the old exemption read copy as opt-in). `wait`/`watch_dom`
+  still never hold the lease, but poll observe-only (`obs_` ids)
+  and bind once under a brief lease at the end; lease-free
+  refresh snapshots bind only under that brief lease. The
+  coordinator's multi-task pre-capture runs only before any task
+  spawns, never rebinding ids under running tasks. Pure
+  file/catalogue/memory reads and `list_windows` stay parallel.
+- Echo threshold corrected: ordered-subsequence (LCS) match at
+  three quarters instead of bag-of-words two-thirds — "close
+  youtube tab" during "Opened YouTube in a tab" (2 of 3) is the
+  user, rearranged spoken words are a new command, one
+  recognizer error in four words is still our tail, and an early
+  error cannot unmatch the tail. Stop still never suppressed.
+- First-segment dependency on pending work: plan queues it as a
+  dependency (`waits_for_pending`) instead of dispatching against
+  the pending agenda/running tasks. At run start the utterance
+  delegates to the agenda-owning single-run path (draft/evidence
+  context); mid-run it spawns dependent on every task still
+  running. Nothing pending: conversation reference, dispatches
+  as before.
+- Register R-46 added. Workspace **1209 passed / 0 failed /
+  18 ignored** Linux (1202 at `25de0c0`); core+voice
+  windows-gnu check clean. **Lenovo proof PENDING, latency
+  UNPROVEN, owner-confirmed count unchanged.**

@@ -210,3 +210,30 @@ matrix rows only on that evidence, measure the R-15 baseline. Stop
 conditions: any safety-gating regression (R-12/R-31), updater able to
 reach upstream (R-33), or felt performance drop blocks "done" —
 however green the tests are.
+
+## Hybrid wave1–2 milestone append (31 Dec 2026, head `f60fa9b`)
+
+1. **What landed:** wave1 root kills (auto-submit/self-click/mouse
+   override `0aece8b`; chat-as-planner hang `78c671a`; deadline≠invalid
+   model `193262b`; triple-brain LLM intent router, no greeting
+   hardcode `6668a06`). Wave2 (`f60fa9b`): mixed chat+task fail-closed
+   segmentation, parallel supervisor (max 5, chat lane, single
+   actuator lease, steer fan-out, single-run delegation), on-screen
+   answers on Windows.
+2. **Verification:** 1156 passed / 0 failed / 18 ignored Linux
+   (commit-reported). Windows app/agent/providers build still
+   UNPROVEN (R-36). No Lenovo run of `f60fa9b` recorded.
+3. **Benchmarks:** none. Latency **UNPROVEN** in both directions —
+   router/segmenter add serial LLM calls; parallel thinking may save
+   wall time. R-15 baseline still owed.
+4. **Owner verdict:** final 10h bundle installed early 31 Dec →
+   auto-clicking/mouse override/chat-as-job; after wave1 fixes →
+   stable/much more stable but not sufficient (confusion, weak
+   listening, cursor blink, invisible mouse action). Wave2 verdict
+   **PENDING**. Owner-confirmed capabilities still **1 of 25**.
+5. **Register/matrix:** R-37–R-41 added (R-40 OPEN, R-41 WATCH);
+   matrix rows 23–25 IMPLEMENTED-UNPROVEN, no upgrades.
+6. **Next:** bundle wave1–2 cumulatively, Lenovo proof of routing /
+   mixed utterance / parallel tasks / captions / mouse visibility,
+   measure router+segmenter latency and mis-split rate, record owner
+   verdict verbatim before any row moves.

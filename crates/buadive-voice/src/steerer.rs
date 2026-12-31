@@ -217,6 +217,32 @@ impl IncrementalWordSteerer {
             return (SteerDecision::Stop { raw: trimmed.to_string() }, SteerSignal::Stop);
         }
 
+        // Pure backchannel while a task runs ("hmm", "theek hai",
+        // "हाँ") is acknowledged, never steered: no planning turn,
+        // no ack event, and it must not consume the stride. A clause
+        // growing out of it ("hmm, open chrome") is not backchannel
+        // and steers normally.
+        if !self.has_started
+            && !self.correction_signalled
+            && crate::audience::backchannel(trimmed)
+        {
+            self.prev_hypothesis_words = words.clone();
+            return (SteerDecision::None, SteerSignal::PrepareSession);
+        }
+
+        // A stop/discard clause at the end of the same breath
+        // ("search cats. Stop.", "open chrome. Never mind.") has
+        // emergency priority over the instruction before it, even
+        // when the decoder delivers both in one burst.
+        if tail_stop(trimmed) || tail_discard(trimmed) {
+            if self.stop_signalled {
+                return (SteerDecision::None, SteerSignal::Stop);
+            }
+            self.stop_signalled = true;
+            self.revision += 1;
+            return (SteerDecision::Stop { raw: trimmed.to_string() }, SteerSignal::Stop);
+        }
+
         // Correction revision signal first, payload later: pause pending work
         // the moment the prefix is stable instead of holding the whole
         // correction until final silence. SteerSignal::Hold is the existing
@@ -260,6 +286,22 @@ impl IncrementalWordSteerer {
                     );
                 }
             }
+        }
+
+        // A hold clause at the end of the same breath ("open
+        // chrome. Wait.") pauses pending work once per marker; the
+        // clause before it stays in the hypothesis and steers with
+        // whatever follows the hold instead of being dropped.
+        if tail_hold(trimmed) && self.last_correction_end < words.len() {
+            self.correction_signalled = true;
+            self.last_correction_end = words.len();
+            self.signalled_hypothesis = words.clone();
+            self.prev_hypothesis_words = words.clone();
+            self.revision += 1;
+            return (
+                SteerDecision::Hold { raw: trimmed.to_string() },
+                SteerSignal::Hold,
+            );
         }
 
         match signal {
@@ -512,6 +554,14 @@ impl IncrementalWordSteerer {
             // repeats re-cut the same head forever. The first emit
             // waits for two payload words past the lead.
             stride_target = stride_target.max(preparatory_lead_len(complete_words) + 2);
+            if self.correction_signalled {
+                // The first slice after a Hold must carry payload past
+                // the marker: a marker-only slice ("no, i said") fails
+                // the audience re-gate in capture, and every longer
+                // hypothesis re-cut the same slice, so the correction
+                // payload never steered until final silence.
+                stride_target = stride_target.max(self.last_correction_end + 1);
+            }
         }
         if complete_words.len() < stride_target.max(prev_len + 1) {
             return SteerDecision::None;
@@ -859,6 +909,28 @@ fn lead_run_len(words: &[String], include_actually: bool) -> usize {
             &["i", "would", "like", "you", "to"][..],
             &["one", "more", "thing"][..],
             &["go", "ahead", "and"][..],
+            &["while", "that", "loads"][..],
+            &["while", "it", "loads"][..],
+            &["while", "thats", "loading"][..],
+            &["while", "that", "is", "loading"][..],
+            &["in", "the", "meantime"][..],
+            &["after", "that"][..],
+            &["before", "that"][..],
+            &["once", "thats", "done"][..],
+            &["once", "done"][..],
+            &["when", "done"][..],
+            &["uske", "baad"][..],
+            &["iske", "baad"][..],
+            &["tab", "tak"][..],
+            &["उसके", "बाद"][..],
+            &["इसके", "बाद"][..],
+            &["theek", "hai"][..],
+            &["thik", "hai"][..],
+            &["sahi", "hai"][..],
+            &["ठीक", "है"][..],
+            &["सही", "है"][..],
+            &["got", "it"][..],
+            &["thank", "you"][..],
             &["bua", "dive"][..],
             &["sky", "dive"][..],
         ]
@@ -873,7 +945,9 @@ fn lead_run_len(words: &[String], include_actually: bool) -> usize {
             rest[0].as_str(),
             "uh" | "um" | "erm" | "ah" | "oh" | "hey" | "hi" | "hello" | "yo" | "ok"
                 | "okay" | "please" | "just" | "now" | "so" | "well" | "and" | "also"
-                | "then" | "but" | "arre" | "arey" | "aray" | "bhai" | "yaar" | "dekho"
+                | "then" | "but" | "hmm" | "hm" | "yeah" | "yep" | "yup" | "right"
+                | "sure" | "haan" | "han" | "ji" | "meanwhile" | "thanks" | "हाँ" | "हां"
+                | "हम्म" | "जी" | "arre" | "arey" | "aray" | "bhai" | "yaar" | "dekho"
                 | "suno" | "achha" | "accha" | "acha" | "matlab" | "अरे" | "भाई"
                 | "यार" | "देखो" | "सुनो" | "अच्छा" | "मतलब"
         ) || matches!(rest[0].as_str(), "dive" | "skydive" | "buadive")
@@ -902,21 +976,41 @@ pub(crate) fn stop_phrase(raw: &str) -> bool {
     }
     let norm = buadive_core::hindi::normalize(raw);
     let mut words: Vec<&str> = norm.split_whitespace().collect();
-    while words.len() > 1
-        && matches!(
-            words[0],
-            "please" | "okay" | "ok" | "hey" | "arre" | "arey" | "bhai" | "yaar" | "acha"
-                | "achha" | "accha" | "just" | "now" | "no" | "wait" | "matlab" | "suno"
-                | "dekho" | "अरे" | "भाई" | "यार" | "अच्छा" | "मतलब" | "सुनो" | "देखो"
-        )
-    {
-        words.remove(0);
+    // Backchannel before the stop ("hmm stop", "theek hai band
+    // karo", "yeah, ruko") is the same stop shouted after an
+    // acknowledgement; it must not mask the cancellation.
+    loop {
+        if words.len() > 2
+            && matches!(
+                (words[0], words[1]),
+                ("theek", "hai") | ("thik", "hai") | ("sahi", "hai") | ("ठीक", "है")
+                    | ("सही", "है") | ("got", "it") | ("thank", "you")
+            )
+        {
+            words.drain(..2);
+            continue;
+        }
+        if words.len() > 1
+            && matches!(
+                words[0],
+                "please" | "okay" | "ok" | "hey" | "arre" | "arey" | "bhai" | "yaar" | "acha"
+                    | "achha" | "accha" | "just" | "now" | "no" | "wait" | "matlab" | "suno"
+                    | "dekho" | "hmm" | "hm" | "yeah" | "yep" | "yup" | "haan" | "han" | "ji"
+                    | "right" | "sure" | "fine" | "cool" | "great" | "thanks" | "understood"
+                    | "bilkul" | "अरे" | "भाई" | "यार" | "अच्छा" | "मतलब" | "सुनो" | "देखो"
+                    | "हाँ" | "हां" | "हम्म" | "जी"
+            )
+        {
+            words.remove(0);
+            continue;
+        }
+        break;
     }
     while words.len() > 1
         && matches!(
             words[words.len() - 1],
-            "please" | "na" | "abhi" | "bhai" | "yaar" | "now" | "प्लीज़" | "ना" | "अभी"
-                | "भाई" | "यार"
+            "please" | "na" | "abhi" | "bhai" | "yaar" | "now" | "haan" | "han" | "ji"
+                | "प्लीज़" | "ना" | "अभी" | "भाई" | "यार" | "हाँ" | "हां" | "जी"
         )
     {
         words.pop();
@@ -995,6 +1089,139 @@ fn tail_correction_end(words: &[String], from: usize) -> Option<usize> {
     })
 }
 
+
+/// Strip a leading acknowledgement ("hmm", "acha", "theek hai",
+/// "got it") so the control/correction phrase behind it decides.
+/// Ambiguous words ("right", "sure") only strip before a control or
+/// correction opener, so "right click" keeps its meaning.
+fn strip_backchannel_lead(text: &str) -> &str {
+    let mut rest = text;
+    loop {
+        let Some((first_word, after_first)) = rest.split_once(' ') else { return rest };
+        let first = first_word.trim_end_matches(',');
+        let second = after_first.split(' ').next().unwrap_or("").trim_end_matches(',');
+        if matches!(
+            (first, second),
+            ("theek", "hai") | ("thik", "hai") | ("sahi", "hai") | ("got", "it")
+                | ("thank", "you")
+        ) {
+            rest = after_first
+                .split_once(' ')
+                .map(|(_, tail)| tail)
+                .unwrap_or("");
+            if rest.is_empty() {
+                return text;
+            }
+            continue;
+        }
+        let plain = matches!(
+            first,
+            "hmm" | "hm" | "yeah" | "yep" | "yup" | "haan" | "han" | "ji" | "acha"
+                | "accha" | "achha" | "okay" | "ok" | "uh" | "um" | "erm" | "thanks"
+        );
+        let ambiguous = matches!(first, "right" | "sure" | "fine" | "cool" | "great")
+            && matches!(
+                second,
+                "wait" | "hold" | "stop" | "cancel" | "actually" | "no" | "sorry" | "ek"
+                    | "zara" | "ruko" | "band" | "nahi"
+            );
+        if plain || ambiguous {
+            rest = after_first;
+            continue;
+        }
+        return rest;
+    }
+}
+
+/// Last clause segment after a sentence/comma boundary, with a
+/// spoken prefix before it: ("search cats. Stop.", "stop"). A
+/// control phrase there governs the whole utterance with stop/hold
+/// priority, however much instruction precedes it in the same
+/// breath. Reported speech has no boundary ("he said stop") and
+/// never matches.
+fn tail_segment(raw: &str) -> Option<&str> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', ';', ':', '।', '॥', '…']);
+    let (pos, sep) = trimmed
+        .char_indices()
+        .rev()
+        .find(|(_, c)| matches!(c, '.' | '!' | '?' | ',' | ';' | ':' | '।' | '॥'))?;
+    let prefix = &trimmed[..pos];
+    let segment = trimmed[pos + sep.len_utf8()..].trim();
+    (prefix.chars().any(char::is_alphanumeric)
+        && segment.chars().any(char::is_alphanumeric))
+    .then_some(segment)
+}
+
+/// Tail clause is a stop phrase: "chrome kholo. Ruko."
+pub(crate) fn tail_stop(raw: &str) -> bool {
+    tail_segment(raw).is_some_and(stop_phrase)
+}
+
+/// Tail clause discards what preceded it: "open chrome. Never mind."
+pub(crate) fn tail_discard(raw: &str) -> bool {
+    tail_segment(raw).is_some_and(|segment| {
+        matches!(
+            segment
+                .trim_end_matches(['.', '!', '?', ',', ';', ':', '।', '॥', '…'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "never mind" | "nevermind" | "forget it" | "cancel that" | "scratch that"
+                | "rehne do" | "jaane do" | "chhod do" | "रहने दो" | "जाने दो" | "छोड़ दो"
+        )
+    })
+}
+
+/// Whole-utterance resume phrase: the keyword control lane's
+/// missing half (hybrid wave 8). Stop/hold already fire tier-0 on a
+/// partial, but "continue" while paused fell through to the steerer
+/// and cost a planner turn — while paused, the one state where the
+/// word is unambiguous. Capture only consults this when the hub is
+/// actually paused, so media meanings ("resume the video",
+/// "continue watching") are never captured by it: those are longer
+/// utterances and do not match the whole-utterance forms here.
+/// Unlike stop, resume must not bypass the echo guard or speaker
+/// verification in capture: our own feedback saying "continuing"
+/// must never unpause the task it is reporting on.
+pub(crate) fn resume_command(raw: &str) -> bool {
+    let norm = buadive_core::hindi::normalize(raw);
+    let mut words: Vec<&str> = norm.split_whitespace().collect();
+    while words.len() > 1
+        && matches!(
+            words[0],
+            "please" | "okay" | "ok" | "hey" | "arre" | "bhai" | "yaar" | "acha"
+                | "achha" | "haan" | "ji" | "now" | "अरे" | "भाई" | "यार" | "अच्छा"
+                | "हाँ" | "जी"
+        )
+    {
+        words.remove(0);
+    }
+    while words.len() > 1
+        && matches!(
+            words[words.len() - 1],
+            "please" | "now" | "na" | "abhi" | "bhai" | "yaar" | "प्लीज़" | "ना"
+                | "अभी" | "भाई" | "यार"
+        )
+    {
+        words.pop();
+    }
+    matches!(
+        words.join(" ").as_str(),
+        "resume" | "continue" | "keep going" | "go on" | "carry on"
+            | "continue karo" | "resume karo" | "aage badho" | "aage chalo"
+            | "jaari rakho" | "jari rakho" | "chalte raho" | "chalo"
+            | "आगे बढ़ो" | "आगे चलो" | "जारी रखो" | "चलते रहो" | "चलो"
+            | "lanjut" | "lanjutkan" | "teruskan" | "continua"
+    )
+}
+
+/// Tail clause is a hold phrase: "open chrome. Wait."
+pub(crate) fn tail_hold(raw: &str) -> bool {
+    tail_segment(raw)
+        .is_some_and(|segment| classify_speech_signal(segment) == SteerSignal::Hold)
+}
+
 /// Classifies an utterance or partial transcript into its Dive 2 steering signal.
 pub fn classify_speech_signal(raw: &str) -> SteerSignal {
     let clean = raw
@@ -1002,6 +1229,25 @@ pub fn classify_speech_signal(raw: &str) -> SteerSignal {
         .trim_end_matches(['.', '!', '?', ',', ';', ':', '।', '॥', '…'])
         .to_ascii_lowercase()
         .replace('’', "'");
+    // "hmm wait" / "acha ek minute": the acknowledgement lead must
+    // not mask the control phrase behind it. It only decides
+    // stop/hold; payload classification keeps the original words
+    // ("okay scroll down" is still a local head, not filler).
+    let stripped = strip_backchannel_lead(&clean);
+    if stripped != clean {
+        let control = buadive_core::to_english(stripped);
+        let control = control.as_deref().unwrap_or(stripped);
+        if stop_phrase(control) {
+            return SteerSignal::Stop;
+        }
+        if matches!(
+            control,
+            "wait" | "hold on" | "hold up" | "wait a second" | "wait a minute"
+                | "wait a moment" | "ek minute" | "zara ruko" | "thoda ruko" | "hold karo"
+        ) {
+            return SteerSignal::Hold;
+        }
+    }
     let translated = buadive_core::to_english(&clean);
     let clean = translated.as_deref().unwrap_or(&clean);
     let text = clean.strip_prefix("please ").unwrap_or(clean).trim();
@@ -1215,6 +1461,14 @@ fn correction_prefix_len(words: &[String]) -> Option<usize> {
         &["no", "no"][..],
         &["wait", "wait"][..],
         &["hold", "on"][..],
+        &["sorry", "i", "meant"][..],
+        &["sorry", "i", "mean"][..],
+        &["what", "i", "meant", "was"][..],
+        &["what", "i", "meant"][..],
+        &["change", "that", "to"][..],
+        &["change", "it", "to"][..],
+        &["instead", "of"][..],
+        &["rather", "than"][..],
         &["scratch", "this"][..],
         &["cancel", "that"][..],
         &["forget", "this"][..],
@@ -1237,6 +1491,11 @@ fn correction_prefix_len(words: &[String]) -> Option<usize> {
         &["never", "mind"][..],
         &["i", "meant"][..],
         &["actually"][..],
+        &["sorry"][..],
+        &["galat"][..],
+        &["गलत"][..],
+        &["instead"][..],
+        &["rather"][..],
         &["nevermind"][..],
         // Hindi correction/hold openings: "nahi, dusra wala …" pauses pending
         // work on the opening, the payload steers as the next revision.
@@ -1265,8 +1524,34 @@ fn correction_prefix_len(words: &[String]) -> Option<usize> {
         &["नहीं"][..],
     ] {
         if head(pat) {
+            // A bare apology / "instead" with nothing after it yet is
+            // not a correction; the payload word must be present.
+            if matches!(pat, ["sorry"] | ["galat"] | ["गलत"] | ["instead"] | ["rather"])
+                && norm.len() <= pat.len()
+            {
+                continue;
+            }
             return Some(skip + pat.len());
         }
+    }
+    // "not chrome, firefox": marker is the rejected target; a
+    // payload word after it must exist ("not now" is a deferral).
+    if norm.first().map(String::as_str) == Some("not")
+        && norm.len() >= 3
+        && !matches!(
+            norm[1].as_str(),
+            "now" | "today" | "yet" | "sure" | "really" | "again" | "going" | "coming"
+                | "here" | "there"
+        )
+    {
+        return Some(skip + 2);
+    }
+    // "chrome nahi dusra wala": rejected target, then replacement.
+    if norm.len() >= 3
+        && matches!(norm[1].as_str(), "nahi" | "nahin" | "नहीं")
+        && matches!(norm[2].as_str(), "dusra" | "दूसरा")
+    {
+        return Some(skip + 2);
     }
     // "No, use Chrome" / "Wait, open Firefox": correction marker + imperative
     // verb (but not "wait for ..." instructions).
@@ -2039,13 +2324,15 @@ mod tests {
         assert!(matches!(d, SteerDecision::Hold { .. }));
         assert_eq!(s.revision(), 1);
         assert!(!s.has_started(), "payload has not steered yet");
-        // Payload follows as the next revision at the normal stride.
+        // Payload follows as the next revision, carrying a payload
+        // word past the marker: a marker-only slice ("no, i said")
+        // fails capture's audience re-gate and re-cuts forever.
         let (d2, sig2) = s.on_partial_adaptive("no, i said switch to chrome instead", false);
         assert_eq!(sig2, SteerSignal::Speech);
         assert!(matches!(
             d2,
             SteerDecision::EmitPartial { ref full, is_initial: true, .. }
-                if full == "no, i said"
+                if full == "no, i said switch"
         ));
         assert_eq!(s.revision(), 2);
 
@@ -2391,4 +2678,78 @@ mod tests {
             assert_eq!(norm_token(a), norm_token(b), "{a:?} vs {b:?}");
         }
     }
+    #[test]
+    fn backchannel_never_steers_and_clause_growing_out_of_it_does() {
+        for text in ["hmm", "okay", "got it", "thank you", "theek hai", "haan", "हाँ",
+                     "ठीक है", "acha theek hai", "okay okay"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (d, sig) = s.on_partial_adaptive(text, true);
+            assert_eq!(d, SteerDecision::None, "{text}");
+            assert_eq!(sig, SteerSignal::PrepareSession, "{text}");
+            assert!(!s.has_started(), "{text}");
+        }
+        // The clause behind the acknowledgement steers normally.
+        let mut s = IncrementalWordSteerer::new(3);
+        let _ = s.on_partial_adaptive("hmm", true);
+        let (d, _) = s.on_partial_adaptive("hmm open chrome please ", true);
+        assert!(matches!(d, SteerDecision::EmitPartial { .. }), "{d:?}");
+        // Answers are not backchannel.
+        assert!(!crate::audience::backchannel("yes"));
+        assert!(!crate::audience::backchannel("no"));
+        assert!(!crate::audience::backchannel("okay stop"));
+    }
+
+    #[test]
+    fn tail_control_clause_has_priority_over_the_clause_before_it() {
+        for text in ["search cats. Stop.", "chrome kholo. Ruko.", "open chrome, stop",
+                     "open chrome. Never mind.", "yeah stop", "hmm stop", "theek hai band karo"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (d, sig) = s.on_partial_adaptive(text, true);
+            assert_eq!(sig, SteerSignal::Stop, "{text}: {d:?}");
+            assert!(matches!(d, SteerDecision::Stop { .. }), "{text}: {d:?}");
+            // Re-emitted stop never re-dispatches.
+            assert_eq!(s.on_partial_adaptive(text, true).0, SteerDecision::None, "{text}");
+        }
+        // Reported speech and stop-as-object are not control clauses.
+        for text in ["he said stop", "stop the music", "don't stop", "search cats, stop the music"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            assert_ne!(s.on_partial_adaptive(text, true).1, SteerSignal::Stop, "{text}");
+        }
+        // Tail hold pauses once; the clause before it is preserved
+        // in the hypothesis and steers with what follows.
+        let mut s = IncrementalWordSteerer::new(3);
+        let (d, sig) = s.on_partial_adaptive("open chrome. Wait.", true);
+        assert_eq!(sig, SteerSignal::Hold, "{d:?}");
+        assert!(matches!(d, SteerDecision::Hold { .. }), "{d:?}");
+        let (d, _) = s.on_partial_adaptive("open chrome. Wait. Firefox kholo please ", true);
+        assert!(
+            matches!(&d, SteerDecision::EmitPartial { full, .. } if full.contains("chrome") && full.contains("Firefox")),
+            "{d:?}"
+        );
+        assert_eq!(classify_speech_signal("hmm wait"), SteerSignal::Hold);
+        assert_eq!(classify_speech_signal("acha ek minute"), SteerSignal::Hold);
+        assert_eq!(classify_speech_signal("right, wait"), SteerSignal::Hold);
+        assert_ne!(classify_speech_signal("right click"), SteerSignal::Hold);
+    }
+
+    #[test]
+    fn natural_correction_openings_signal_hold_before_payload() {
+        for text in ["sorry, use chrome", "sorry firefox wala kholo", "not chrome, firefox",
+                     "instead of chrome, firefox", "rather firefox please",
+                     "galat, chrome kholo", "what i meant was chrome",
+                     "change that to firefox", "hmm actually use chrome",
+                     "chrome nahi dusra wala kholo"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            let (d, sig) = s.on_partial_adaptive(text, true);
+            assert_eq!(sig, SteerSignal::Hold, "{text}: {d:?}");
+            assert!(matches!(d, SteerDecision::Hold { .. }), "{text}: {d:?}");
+            assert!(!s.has_started(), "{text}: payload must not steer yet");
+        }
+        // Bare apology / deferral is not a correction.
+        for text in ["sorry", "not now"] {
+            let mut s = IncrementalWordSteerer::new(3);
+            assert_ne!(s.on_partial_adaptive(text, true).1, SteerSignal::Hold, "{text}");
+        }
+    }
+
 }

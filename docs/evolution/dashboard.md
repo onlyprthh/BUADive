@@ -366,3 +366,69 @@ do not close anything.
   Workspace **1105 passed / 0 failed**. Cumulative genuine 10h
   reached at bundle creation. Single bundle buadive-final.bundle
   (base 083aa98). Local only, no push. Lenovo/owner proof PENDING.
+
+## Hybrid wave 1–2 append (31 Dec 2026, head `f60fa9b`) — supersedes "Where we are" above
+
+Post-10h owner loop: owner installed the final 10h bundle on the Lenovo
+early 31 Dec and reported auto-clicking before send, mouse override,
+and chat-vs-job confusion; after the first root fixes his verdict was
+stable/much more stable but **not sufficient** — confused on some work,
+speech/listening weak, cursor blinks, mouse action not visible. He then
+ordered the hybrid campaign (research best verified parts, build hybrid,
+nothing hard-coded, performance never drops). Plan:
+`docs/research/hybrid-model-plan.md`.
+
+| | |
+|---|---|
+| Current head | `f60fa9b` (hybrid wave2) |
+| Hybrid wave1 | `0aece8b` kill auto-submit/chat-as-job/self-click loop, mouse override off; `78c671a` kill chat-as-planner hang (fast chat path, global turn budget); `193262b` deadline error = timeout, not invalid model; `6668a06` triple brain — LLM intent router decides chat/task/steer, greeting hardcode removed |
+| Hybrid wave2 | `f60fa9b` on-screen answers everywhere (caption/placement compile on Windows, "Answers on screen" toggle ungated from `cfg(unix)`, executor waits fade+travel+dwell); mixed chat+task segmentation (fail-closed segmenter) with parallel supervisor (max 5 tasks, chat lane, single actuator lease, steer inboxes, isolated sub-harness runs, steer/stop fan-out; segmenter failure delegates to single-run path) |
+| Workspace tests | **1156 passed / 0 failed / 18 ignored** Linux at `f60fa9b` (commit-reported; wave1 counts not recorded in commit messages — not invented here) |
+| Windows build | Still **UNPROVEN** for app/agent/providers (R-36); wave2 caption code now compiles for Windows target per commit, that is compile evidence only |
+| Latency | **UNPROVEN** — no Lenovo timing exists for router, segmenter, chat lane, parallel tasks, or captions; wave1–2 add LLM calls (router, segmenter) whose cost is unmeasured (R-15, R-41) |
+| Owner-confirmed capabilities | Still **1 of 25** (matrix rows 23–25 added; no status upgraded on Linux tests) |
+| Register | 41 rows (R-37–R-41 added hybrid wave1–2) |
+| Lenovo proof (hybrid wave1–2) | **PENDING** — owner verdict on `f60fa9b` not yet recorded; last verdict (pre-wave2) was "stable but not sufficient" |
+
+Top risks unchanged (R-06 mouse visibility, R-10 speech, R-11 vision,
+R-15 no latency baseline) plus R-41: router+segmenter latency and
+parallel-task actuator contention are new unmeasured surfaces.
+
+## Hybrid wave 9 append (31 Dec 2026) — adversarial hunt + profiling
+
+Elapsed ~23 min (06:21–06:44 IST). Roots killed: ellipsis
+endpoint seal, edge-connector segment cover, negated resume
+unpause, dead steer inbox, chip cap hiding newest task,
+out-of-range ordinal guessing, Devanagari/short-name identity,
+generic pause not holding, echo set-match, unbounded
+plan_chunks/chat history, disabled same-identity click swallow,
+consequential prefix drift. Perf (Linux VM microbench, not
+Lenovo/latency): assess_turn 27.7µs→0.24µs complete, AEC frame
+1.57ms→0.68ms, plan_chunks 127µs→7.5µs. Workspace **1202
+passed / 0 failed / 18 ignored** Linux (1198 at `d862c36`).
+Residuals: unbounded supervisor queue + dependent-in-slot wait,
+read-only shared-surface contention, 2-of-3 echo threshold.
+**Lenovo proof PENDING, latency UNPROVEN, owner-confirmed
+unchanged.** Detail: version-history + benchmarks wave 9.
+
+## Hybrid wave 10 append (31 Dec 2026) — wave9 residuals
+
+Bounded supervisor admission (20 waiting tasks / 8 chat, visible
+refusal), dependent tasks wait outside slots
+(`WaitingForDependency`, captured predecessor outcomes),
+read-only tools serialise by shared-state effect (capture/inspect
+lease; wait/watch observe-only polling + brief binding lease),
+echo ordered-subsequence at 3/4, first-segment pending-agenda
+dependency queues/delegates instead of racing. Register R-46.
+**Lenovo proof PENDING, latency UNPROVEN, owner-confirmed
+unchanged.** Workspace **1209 passed / 0 failed / 18 ignored**
+Linux. Detail: version-history wave 10.
+
+## Hybrid final bug-hunt append (31 Dec 2026)
+Narrow checkpoint-first lanes (R-47 process fix applied): modulated-hum
+VAD wedge, generic-pause coordinator hold, negative-monitor centre
+off-by-one (UIA+cursor), provider child orphan on timeout/cancel —
+each failing-test-first, root-fixed. Workspace **1214 passed / 0
+failed** Linux. Bundle buadive-hybrid-final.bundle + GitHub source
+snapshot pushed. **Lenovo proof PENDING, latency UNPROVEN,
+owner-confirmed 1/25 unchanged — not claimed proven.**

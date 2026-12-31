@@ -16,6 +16,9 @@ pub struct SimpleVad {
     steady_frames: usize,
     steady_ref_rms: f32,
     steady_limit_frames: usize,
+    /// Consecutive frames below the learned floor. Downward floor
+    /// tracking waits for a sustained run of these (see `process`).
+    below_floor_frames: usize,
 }
 
 impl SimpleVad {
@@ -33,6 +36,7 @@ impl SimpleVad {
             // ~6 s of level-steady "speech" is ambient hum, not a voice:
             // real speech amplitude varies syllable to syllable.
             steady_limit_frames: (6_000 / frame_ms.max(1)).max(60) as usize,
+            below_floor_frames: 0,
         }
     }
 
@@ -43,6 +47,7 @@ impl SimpleVad {
         self.in_speech = false;
         self.steady_frames = 0;
         self.steady_ref_rms = 0.0;
+        self.below_floor_frames = 0;
     }
 
     pub fn reset(&mut self) {
@@ -63,6 +68,7 @@ impl SimpleVad {
         };
         self.steady_frames = 0;
         self.steady_ref_rms = 0.0;
+        self.below_floor_frames = 0;
     }
 
     pub fn is_in_speech(&self) -> bool {
@@ -106,6 +112,7 @@ impl SimpleVad {
         if voiced {
             self.speech_frames += 1;
             self.silence_frames = 0;
+            self.below_floor_frames = 0;
             // Trigger immediately on the first voiced frame (backed by 384ms pre-speech ring buffer)
             self.in_speech = true;
             if self.steady_ref_rms > 0.0
@@ -132,24 +139,49 @@ impl SimpleVad {
             }
             (true, rms, false)
         } else {
-            self.steady_frames = 0;
-            self.steady_ref_rms = 0.0;
-            // Asymmetric ambient floor tracking: drop down quickly in silence, rise very slowly in steady hum
+            // Decay the steady evidence, never reset it on one quiet
+            // frame: amplitude-modulated hum dips below the threshold
+            // for a frame every few seconds, and a reset there meant
+            // the hum escape could never accumulate its ~6 s while
+            // the dip was too short to endpoint on silence either --
+            // in_speech stuck true forever. A real pause still
+            // drains the evidence frame by frame, and the silence
+            // endpoint below clears whatever remains, so steady
+            // speech cannot accumulate across utterances.
+            self.steady_frames = self.steady_frames.saturating_sub(1);
+            if self.steady_frames == 0 {
+                self.steady_ref_rms = 0.0;
+            }
+            // Asymmetric ambient floor tracking: drop down quickly in
+            // sustained silence, rise very slowly in steady hum. The
+            // downward step is 20% a frame, so it must not run on a
+            // single below-floor frame: one dip in modulated hum
+            // crashed the just-learned floor enough for the hum to
+            // re-trigger as speech, restarting the phantom cycle.
+            // A frame is not ambient evidence; a silence-limit run
+            // of them is, and genuine silence still relearns fast.
             if rms < self.noise_floor {
-                self.noise_floor = (self.noise_floor * 0.80 + rms * 0.20).clamp(0.0003, 0.55);
-            } else if !self.in_speech {
-                // Upward tracking must be glacial AND capped where the
-                // threshold just clears this ambient (floor = rms/1.8,
-                // as the steady-hum escape learns it). Tracking toward
-                // rms itself converged over minutes of always-listening
-                // and raised the threshold to 2.1x ambient, deafening
-                // soft speech over a learned hum for the whole session.
-                // A genuinely louder ambient still escapes via the
-                // steady-hum path above.
-                let target = (rms / 1.8).clamp(0.0003, 0.55);
-                if self.noise_floor < target {
+                self.below_floor_frames += 1;
+                if self.below_floor_frames >= self.silence_limit_frames {
                     self.noise_floor =
-                        (self.noise_floor * 0.9999 + target * 0.0001).clamp(0.0003, 0.55);
+                        (self.noise_floor * 0.80 + rms * 0.20).clamp(0.0003, 0.55);
+                }
+            } else {
+                self.below_floor_frames = 0;
+                if !self.in_speech {
+                    // Upward tracking must be glacial AND capped where the
+                    // threshold just clears this ambient (floor = rms/1.8,
+                    // as the steady-hum escape learns it). Tracking toward
+                    // rms itself converged over minutes of always-listening
+                    // and raised the threshold to 2.1x ambient, deafening
+                    // soft speech over a learned hum for the whole session.
+                    // A genuinely louder ambient still escapes via the
+                    // steady-hum path above.
+                    let target = (rms / 1.8).clamp(0.0003, 0.55);
+                    if self.noise_floor < target {
+                        self.noise_floor =
+                            (self.noise_floor * 0.9999 + target * 0.0001).clamp(0.0003, 0.55);
+                    }
                 }
             }
 
@@ -159,6 +191,8 @@ impl SimpleVad {
                     self.in_speech = false;
                     self.speech_frames = 0;
                     self.silence_frames = 0;
+                    self.steady_frames = 0;
+                    self.steady_ref_rms = 0.0;
                     return (false, rms, true);
                 }
             } else {
@@ -225,6 +259,52 @@ mod tests {
         }
         // ...but louder, varying speech above it does.
         assert!(vad.process(&vec![0.09f32; 512]).0);
+    }
+
+    #[test]
+    fn hum_with_periodic_quiet_dips_still_escapes() {
+        // Amplitude-modulated hum (fan/AC cycling) dips below the
+        // threshold for a frame every few seconds. That dip is far
+        // shorter than the silence limit, so the phantom utterance
+        // never endpoints on silence -- and resetting the steady
+        // evidence on the dip meant the hum escape never fired
+        // either: in_speech stuck true forever, segmenting nothing.
+        let mut vad = SimpleVad::new(450, 32);
+        let hum = vec![0.03f32; 512];
+        let dip = vec![0.0004f32; 512];
+        let mut ended = false;
+        for _ in 0..20 {
+            for _ in 0..100 {
+                if vad.process(&hum).2 {
+                    ended = true;
+                }
+            }
+            if vad.process(&dip).2 {
+                ended = true;
+            }
+            if ended {
+                break;
+            }
+        }
+        assert!(ended, "dipping hum must still end the phantom utterance");
+        assert!(!vad.is_in_speech());
+        for _ in 0..50 {
+            assert!(!vad.process(&hum).0, "learned hum must stay non-voiced");
+        }
+        assert!(
+            vad.process(&vec![0.09f32; 512]).0,
+            "louder speech above the learned hum must still trigger"
+        );
+        // Genuine sustained silence (the hum actually stopped) still
+        // relearns the floor downward, so soft speech triggers again.
+        for _ in 0..100 {
+            vad.process(&dip);
+        }
+        assert!(
+            vad.process(&vec![0.01f32; 512]).0,
+            "soft speech after sustained silence must trigger (floor {})",
+            vad.noise_floor()
+        );
     }
 
     #[test]
