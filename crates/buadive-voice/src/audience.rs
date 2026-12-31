@@ -47,6 +47,77 @@ fn words(raw: &str) -> String {
     out
 }
 
+
+/// Pure backchannel ("hmm", "okay", "theek hai", "हाँ"): acknowledged
+/// by a human listener, never an instruction. The core supervisor
+/// classifier is the single vocabulary for roman forms; it shreds
+/// Devanagari (vowel signs are not alphanumeric there), so the
+/// Devanagari acknowledgement tokens are composed here instead of
+/// forking the roman tables. "yes"/"no" are answers, never
+/// backchannel, in either classifier.
+pub(crate) fn backchannel(raw: &str) -> bool {
+    if buadive_core::supervisor::is_ignorable_backchannel(raw, false) {
+        return true;
+    }
+    let line = words(raw);
+    !line.is_empty()
+        && line.split_whitespace().all(|token| {
+            matches!(
+                token,
+                "ji" | "haan" | "han" | "theek" | "thik" | "acha" | "accha" | "achha"
+                    | "hai" | "sahi" | "bilkul" | "hmm" | "hm" | "yeah" | "okay" | "ok"
+                    | "right" | "sure" | "हाँ" | "हां" | "ठीक" | "है" | "अच्छा" | "हम्म"
+                    | "जी" | "बिल्कुल" | "सही"
+            )
+        })
+}
+
+/// Backchannel / dependency lead with no instruction of its own:
+/// "hmm, open chrome", "after that open chrome", "while that loads
+/// open spotify", "uske baad youtube kholo". Stripping it lets the
+/// payload decide; the bare lead alone strips to empty and stays
+/// silent, and a report behind it ("yeah, she said open it") still
+/// fails every payload check below.
+fn strip_lead_run(mut line: &str) -> &str {
+    loop {
+        let stripped = [
+            "while that loads ", "while it loads ", "while that's loading ",
+            "while that is loading ", "while it's loading ", "in the meantime ",
+            "meanwhile ", "after that ", "before that ", "once that's done ",
+            "once that is done ", "once done ", "when that's done ", "when done ",
+            "uske baad ", "iske baad ", "tab tak ", "उसके बाद ", "इसके बाद ", "तब तक ",
+            "theek hai ", "thik hai ", "sahi hai ", "ठीक है ", "सही है ", "got it ",
+            "thank you ", "thanks ",
+            "hmm ", "hm ", "yeah ", "yep ", "yup ", "right ", "sure ", "okay ", "ok ",
+            "haan ", "han ", "ji ", "acha ", "accha ", "achha ", "हाँ ", "हां ",
+            "अच्छा ", "हम्म ", "जी ", "uh ", "um ", "erm ", "ah ", "oh ", "well ",
+        ]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix));
+        match stripped {
+            Some(rest) => line = rest,
+            None => return line,
+        }
+    }
+}
+
+/// Bare hold ("wait", "ek minute", "hmm wait"): pauses pending work
+/// with the same priority a stop cancels it. Without this the
+/// partial gate rejected it and only the final decode acted -- as a
+/// cancellation, the opposite of what was said.
+pub(crate) fn hold_phrase(raw: &str) -> bool {
+    let line = words(raw);
+    let line = strip_lead_run(strip_preparatory_lead(&line));
+    let line = line.strip_prefix("please ").unwrap_or(line);
+    let line = line.strip_suffix(" please").unwrap_or(line);
+    matches!(
+        line,
+        "wait" | "hold on" | "hold up" | "wait a second" | "wait a minute"
+            | "wait a moment" | "ek minute" | "ek second" | "zara ruko" | "thoda ruko"
+            | "hold karo" | "एक मिनट" | "ज़रा रुको" | "थोड़ा रुको"
+    )
+}
+
 pub fn addressed(raw: &str) -> bool {
     payload(&words(raw)).is_some()
 }
@@ -63,6 +134,30 @@ fn follow_up_line(line: &str) -> bool {
     // "भाई मतलब ...") is the same follow-up as the bare marker;
     // checking the raw line only recognised hand-listed pairs.
     let line = strip_vocative_lead(line);
+    if [
+        "after that ", "before that ", "while that loads ", "while it loads ",
+        "in the meantime ", "meanwhile ", "uske baad ", "उसके बाद ",
+    ]
+    .iter()
+    .any(|prefix| line.starts_with(prefix))
+    {
+        return true;
+    }
+    // "<target> nahi, <replacement>" / "<target> ki jagah ...":
+    // the correction marker is mid-line, not a prefix.
+    {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() >= 3 && matches!(tokens[1], "nahi" | "nahin" | "नहीं") {
+            return true;
+        }
+        if [" ki jagah ", " ke bajaye ", " की जगह ", " के बजाय "]
+            .iter()
+            .any(|phrase| line.contains(phrase))
+        {
+            return true;
+        }
+    }
+    let line = strip_lead_run(line);
     [
         "actually ",
         "i meant ",
@@ -82,6 +177,19 @@ fn follow_up_line(line: &str) -> bool {
         "one more thing ",
         "make it ",
         "make that ",
+        "sorry ",
+        "not ",
+        "galat ",
+        "what i meant ",
+        "instead of ",
+        "after that ",
+        "before that ",
+        "while that loads ",
+        "while it loads ",
+        "in the meantime ",
+        "meanwhile ",
+        "uske baad ",
+        "उसके बाद ",
         // Hindi correction / dependency openings.
         "nahi ",
         "nahin ",
@@ -119,6 +227,12 @@ fn follow_up_line(line: &str) -> bool {
 }
 
 pub fn can_steer_early(raw: &str, active: bool) -> bool {
+    if backchannel(raw) {
+        return false;
+    }
+    if active && hold_phrase(raw) {
+        return true;
+    }
     let line = words(raw);
     if let Some(request) = payload(&line) {
         return request.split_whitespace().count() >= 2;
@@ -130,6 +244,9 @@ pub fn can_steer_early(raw: &str, active: bool) -> bool {
 // Display an intended request even when its destination is incomplete or
 // the action must wait for final speech. Never display a bystander's aside.
 pub(crate) fn show_partial(raw: &str, active: bool, user_activated: bool) -> bool {
+    if backchannel(raw) {
+        return false;
+    }
     let line = words(raw);
     payload(&line).is_some()
         || ((active || user_activated)
@@ -143,6 +260,12 @@ pub(crate) fn accept_final(raw: &str, active: bool) -> bool {
     let line = words(raw);
     if !active {
         return !side_conversation_line(&line, raw);
+    }
+    if backchannel(raw) {
+        return false;
+    }
+    if hold_phrase(raw) {
+        return true;
     }
     if payload(&line).is_some() || buadive_core::app_command::parse(raw).is_some()
         || buadive_core::to_english(raw).is_some()
@@ -197,7 +320,88 @@ fn instruction(mut line: &str) -> bool {
     // "ruko") is an instruction, as is a Hindi correction/hold opening
     // ("nahi dusra wala …", "ek minute …"). A bare dependency lead
     // ("phir milte hain") is not.
-    line = strip_preparatory_lead(line);
+    loop {
+        let stripped = strip_lead_run(strip_preparatory_lead(line));
+        if stripped == line {
+            break;
+        }
+        line = stripped;
+    }
+    // Explicit correction forms whose payload is a bare target:
+    // "sorry, firefox", "not chrome, firefox", "galat, chrome
+    // kholo", "chrome nahi, firefox", "chrome ki jagah firefox".
+    // A report behind the same opener ("sorry, sam is coming",
+    // "not now") carries no such payload and stays out.
+    if let Some(rest) = ["sorry ", "galat ", "गलत "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+    {
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if imperative(rest)
+            || buadive_core::hindi::command(rest).is_some()
+            || matches!(
+                first,
+                "use" | "switch" | "make" | "do" | "play" | "add" | "change" | "replace"
+                    | "remove" | "delete" | "dusra" | "दूसरा" | "not" | "mera" | "मेरा"
+                    | "one" | "two" | "three" | "four" | "five" | "six" | "seven"
+                    | "eight" | "nine" | "ten" | "blue" | "red" | "green" | "black"
+                    | "white" | "yellow" | "pink" | "purple" | "orange"
+            )
+            || rest.starts_with("i meant")
+            || rest.starts_with("i mean")
+            || rest.starts_with("the other")
+            || !rest.contains(' ')
+            || rest.ends_with(" wala")
+            || rest.ends_with(" wali")
+            || rest.ends_with(" वाला")
+            || rest.ends_with(" वाली")
+            || rest.ends_with(" one")
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = line.strip_prefix("not ") {
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if !matches!(
+            first,
+            "" | "now" | "today" | "yet" | "sure" | "really" | "again" | "going"
+                | "coming" | "here" | "there"
+        ) {
+            return true;
+        }
+    }
+    {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        // "<target> nahi, <replacement>": the replacement decides.
+        if tokens.len() >= 3
+            && matches!(tokens[1], "nahi" | "nahin" | "नहीं")
+            && !matches!(
+                tokens[0],
+                "yeh" | "ye" | "woh" | "wo" | "this" | "that" | "it" | "main" | "mein"
+            )
+        {
+            let rest = tokens[2..].join(" ");
+            if !rest.contains(' ')
+                || imperative(&rest)
+                || buadive_core::hindi::command(&rest).is_some()
+                || matches!(tokens[2], "dusra" | "दूसरा")
+            {
+                return true;
+            }
+        }
+        // "<target> ki jagah / ke bajaye <replacement>".
+        for phrase in [" ki jagah ", " ke bajaye ", " की जगह ", " के बजाय "] {
+            if let Some((_, rest)) = line.split_once(phrase) {
+                if !rest.is_empty()
+                    && (imperative(rest)
+                        || buadive_core::hindi::command(rest).is_some()
+                        || !rest.contains(' '))
+                {
+                    return true;
+                }
+            }
+        }
+    }
     if buadive_core::hindi::command(line).is_some() {
         return true;
     }
@@ -259,7 +463,8 @@ fn instruction(mut line: &str) -> bool {
     // number or color as its entire payload. Exclude reports and reactions.
     let Some(rest) = [
         "actually ", "i meant ", "i mean ", "i said ", "no ", "wait ", "rather ",
-        "instead ", "with ", "plus ", "except ", "not the ", "nej ", "vent ",
+        "instead ", "with ", "plus ", "except ", "not the ",
+        "what i meant was ", "what i meant ", "nej ", "vent ",
         "jeg mente ", "jeg sagde ", "i stedet ", "med ", "uden ", "det skal være ",
     ].iter().find_map(|prefix| line.strip_prefix(prefix)) else {
         return false;
@@ -290,7 +495,11 @@ pub fn direct_request(raw: &str) -> bool {
     if side_conversation_line(&line, raw) {
         return false;
     }
-    let line = strip_preparatory_lead(&line);
+    let line = strip_lead_run(strip_preparatory_lead(&line));
+    let line = ["sorry ", "galat ", "गलत "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .unwrap_or(line);
     if imperative(line) {
         return true;
     }
@@ -429,6 +638,13 @@ fn side_conversation_line(text: &str, raw: &str) -> bool {
         "also ",
         "no ",
         "wait ",
+        "sorry ",
+        "galat ",
+        "गलत ",
+        "hmm ",
+        "yeah ",
+        "right ",
+        "meanwhile ",
         "okay ",
         "ok ",
         "og ",
@@ -519,6 +735,13 @@ fn side_conversation_line(text: &str, raw: &str) -> bool {
                 | "first"
                 | "instead"
                 | "sure"
+                | "sorry"
+                | "galat"
+                | "गलत"
+                | "hmm"
+                | "yeah"
+                | "right"
+                | "meanwhile"
                 | "arre"
                 | "arey"
                 | "aray"
@@ -888,4 +1111,62 @@ mod tests {
         // Fullwidth IME output is the same clause, not a new language.
         assert!(can_steer_early("ｏｐｅｎ ｙｏｕｔｕｂｅ ａｎｄ search cats", false));
     }
+    #[test]
+    fn backchannel_dependency_and_correction_clauses_route_while_task_runs() {
+        // Pure acknowledgement never steers, shows, or finalizes
+        // during a task -- including the Hindi forms that used to
+        // read as commands. Idle, it remains ordinary chat.
+        for text in ["hmm", "okay", "got it", "thank you", "theek hai", "haan",
+                     "हाँ", "ठीक है", "acha theek hai", "okay okay"] {
+            assert!(backchannel(text), "{text}");
+            assert!(!can_steer_early(text, true), "{text}");
+            assert!(!accept_final(text, true), "{text}");
+            assert!(!show_partial(text, true, true), "{text}");
+        }
+        assert!(accept_final("thank you", false));
+        assert!(!backchannel("yes") && !backchannel("no") && !backchannel("okay stop"));
+
+        // Dependency / parallel clauses and acknowledgement-led
+        // clauses carry a real instruction behind the lead; they
+        // used to be dropped whole while a task ran.
+        for text in ["after that open chrome", "while that loads open spotify",
+                     "in the meantime open chrome", "uske baad youtube kholo",
+                     "hmm open chrome", "yeah youtube kholo", "got it, open chrome",
+                     "theek hai chrome kholo"] {
+            assert!(can_steer_early(text, true), "{text}");
+            assert!(accept_final(text, true), "{text}");
+        }
+        assert!(follow_up("after that open chrome"));
+        // Bare leads and reports behind them stay silent.
+        for text in ["after that", "while that loads", "yeah, she said open it",
+                     "hmm, he tried to open a terminal"] {
+            assert!(!can_steer_early(text, true), "{text}");
+            assert!(!accept_final(text, true), "{text}");
+        }
+
+        // Natural corrections reach the running task.
+        for text in ["sorry, use chrome", "sorry, firefox", "not chrome, firefox",
+                     "galat, chrome kholo", "chrome nahi, firefox",
+                     "chrome ki jagah firefox kholo", "what i meant was chrome",
+                     "instead of chrome, firefox"] {
+            assert!(can_steer_early(text, true), "{text}");
+            assert!(accept_final(text, true), "{text}");
+            assert!(follow_up(text), "follow-up: {text}");
+        }
+        for text in ["sorry, sam is coming tomorrow", "not now", "sorry mom, pass the salt"] {
+            assert!(!can_steer_early(text, true), "{text}");
+            assert!(!accept_final(text, true), "{text}");
+        }
+        assert!(direct_request("sorry, open chrome"));
+        assert!(direct_request("hmm open youtube"));
+
+        // Bare hold steers with hold priority during a task only.
+        for text in ["wait", "please wait", "hmm wait", "ek minute", "zara ruko"] {
+            assert!(hold_phrase(text), "{text}");
+            assert!(can_steer_early(text, true), "{text}");
+            assert!(accept_final(text, true), "{text}");
+            assert!(!can_steer_early(text, false), "{text}");
+        }
+    }
+
 }

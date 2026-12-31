@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{BSTR, Interface, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
@@ -240,6 +240,33 @@ impl Backend {
     pub fn foreground_window_info(&self) -> Result<WindowInfo> {
         let hwnd = unsafe { GetForegroundWindow() };
         Ok(window_info_from_hwnd(hwnd, true))
+    }
+
+    /// Topmost element at a screen point, system-wide: an overlay
+    /// from another window covering the intended centre is exactly
+    /// what this must catch, so `hwnd` does not scope it. Never
+    /// binds into `element_cache` — a probe is evidence, not a
+    /// registration. Any COM failure is `Ok(None)` (no evidence),
+    /// never a new click failure mode on sparse/canvas surfaces.
+    pub fn element_at_point(&self, _hwnd: isize, x: i32, y: i32) -> Result<Option<UiNode>> {
+        let Ok(elem) = (unsafe {
+            self.automation
+                .ElementFromPointBuildCache(POINT { x, y }, &self.cache_req)
+        }) else {
+            return Ok(None);
+        };
+        // `extract_node` clips to a viewport; the probe's viewport
+        // is the point's neighbourhood, saturating at screen edges.
+        let viewport = Rect {
+            left: x.saturating_sub(4096),
+            top: y.saturating_sub(4096),
+            right: x.saturating_add(4096),
+            bottom: y.saturating_add(4096),
+        };
+        Ok(extract_node(&elem, 0, &viewport).map(|(mut node, _)| {
+            node.id.clear();
+            node
+        }))
     }
 }
 

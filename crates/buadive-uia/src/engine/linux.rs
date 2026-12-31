@@ -93,6 +93,22 @@ impl Backend {
     pub fn foreground_window_info(&self) -> Result<WindowInfo> {
         Ok(foreground_window().unwrap_or_default())
     }
+    /// Innermost element containing the point in `hwnd` (`0` =
+    /// foreground). AT-SPI has no system-wide point query, so this
+    /// is window-scoped; the worker's `point` mode is read-only —
+    /// a probe never binds or evicts a cached target. Any worker
+    /// failure is `Ok(None)` (no evidence), matching the other
+    /// backends.
+    pub fn element_at_point(&self, hwnd: isize, x: i32, y: i32) -> Result<Option<UiNode>> {
+        let nodes: Vec<UiNode> = match self.worker.call(json!(["nodes", hwnd, 256, "point", [x, y]])) {
+            Ok(nodes) => nodes,
+            Err(_) => return Ok(None),
+        };
+        Ok(crate::types::innermost_at_point(&nodes, x, y).cloned().map(|mut node| {
+            node.id.clear();
+            node
+        }))
+    }
     pub fn query_focused(&self) -> Result<Option<UiNode>> {
         let nodes: Vec<UiNode> = self.worker.call(json!(["nodes", 0, 1, "focus", null]))?;
         Ok(nodes.into_iter().next())

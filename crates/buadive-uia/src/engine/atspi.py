@@ -376,6 +376,11 @@ def matches(n, mode, arg):
             and r["top"] <= arg["bottom"]
             and r["bottom"] >= arg["top"]
         )
+    if mode == "point":
+        # Half-open, like every rect here: the pixel at right/bottom
+        # belongs to the neighbouring control.
+        r = n["rect"]
+        return r["left"] <= arg[0] < r["right"] and r["top"] <= arg[1] < r["bottom"]
     return True
 
 
@@ -405,7 +410,8 @@ def live_target(key):
 
 def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
     global serial
-    observe = read_only or (mode == "observe" and arg)
+    # "point" probes are read-only evidence: never bind a cache id.
+    observe = read_only or mode == "point" or (mode == "observe" and arg)
     if mode == "subtree":
         target, _ = live_target(arg)
         root, hwnd = target.obj, target.hwnd
@@ -426,7 +432,7 @@ def nodes(hwnd, limit, mode, arg, *, wins=None, read_only=False):
             if target.owner != roots.get(target.hwnd):
                 del cache[key]
     queue = deque([root])
-    deadline = time.monotonic() + (0.7 if mode == "focus" else 1.5)
+    deadline = time.monotonic() + (0.7 if mode in ("focus", "point") else 1.5)
     result = []
     for _ in range(2500):
         if not queue or len(result) >= limit or time.monotonic() > deadline:

@@ -27,9 +27,14 @@ impl Rect {
     }
 
     pub fn center(&self) -> (i32, i32) {
+        // Floor division, not truncation: the centre is the
+        // glide/click point and must stay inside the half-open rect.
+        // Truncating a negative odd sum rounds toward zero, landing
+        // a 1px control on a left/upper monitor on its exclusive
+        // right/bottom edge (the neighbour's first pixel).
         (
-            ((self.left as i64 + self.right as i64) / 2) as i32,
-            ((self.top as i64 + self.bottom as i64) / 2) as i32,
+            (self.left as i64 + self.right as i64).div_euclid(2) as i32,
+            (self.top as i64 + self.bottom as i64).div_euclid(2) as i32,
         )
     }
 
@@ -223,6 +228,154 @@ pub fn verify_live_target(
     TargetVerification::Matched {
         center: live_rect.center(),
     }
+}
+
+/// Verdict of the UIA-first point check run immediately before a
+/// hardware/touch dispatch at `(x, y)`: what does the accessibility
+/// tree say is *actually* under the point right now
+/// (`ElementFromPoint` / `AXUIElementCopyElementAtPosition` /
+/// AT-SPI point query), versus the control the step intends?
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointValidation {
+    /// The element at the point is the intended control (or its
+    /// label/icon child, or a container wrapping it).
+    Match,
+    /// No positive evidence either way: no element at the point
+    /// (canvas/sparse tree), or only a non-interactive container.
+    /// A coordinate click may proceed — refusing here would break
+    /// every canvas/board/drawing surface UIA cannot see into.
+    NoConflict,
+    /// Positive evidence the point now lands on a different,
+    /// protected, or disabled control. Dispatching would click
+    /// that control while reporting the intended one.
+    Refused { reason: String },
+}
+
+/// Identity check for a click point. `expected` is the resolved
+/// control when the step targeted one by id/name/badge (its rect
+/// already re-verified live); `None` for a pure coordinate/visual
+/// point. `at_point` is the live element under the point, if the
+/// platform could name one.
+///
+/// Refusal needs positive evidence, never mere absence: an overlay
+/// menu item, a reordered list row, or a dialog button covering the
+/// intended centre is a different *interactive* control with a
+/// different identity. A text/icon child inside the intended rect,
+/// a wrapping pane/document, and an empty answer are not.
+pub fn validate_point_identity(
+    expected: Option<&UiNode>,
+    at_point: Option<&UiNode>,
+    x: i32,
+    y: i32,
+) -> PointValidation {
+    let Some(at) = at_point else {
+        return PointValidation::NoConflict;
+    };
+    // A backend answer whose rect does not contain the point is no
+    // evidence about the point (stale/clipped geometry).
+    if !at.rect.contains_point(x, y) {
+        return PointValidation::NoConflict;
+    }
+    if at.is_protected {
+        return PointValidation::Refused {
+            reason: format!(
+                "point ({x},{y}) lands on protected field '{}'; refusing coordinate dispatch",
+                at.name.trim()
+            ),
+        };
+    }
+    // A disabled interactive control swallows the click and would
+    // report a success that never happened — including when it is
+    // the intended control itself, disabled since the snapshot
+    // (same id/name matching below must not resurrect it).
+    // Consequential-label consent is the caller's check on `at.name`.
+    if at.is_interactive() && !at.is_enabled {
+        return PointValidation::Refused {
+            reason: format!(
+                "point ({x},{y}) lands on disabled {} '{}'; the click would be swallowed",
+                at.role,
+                at.name.trim()
+            ),
+        };
+    }
+    let Some(expected) = expected else {
+        return PointValidation::NoConflict;
+    };
+
+    // Same automation id is the same control however it is labelled.
+    if !expected.automation_id.trim().is_empty()
+        && expected
+            .automation_id
+            .trim()
+            .eq_ignore_ascii_case(at.automation_id.trim())
+    {
+        return PointValidation::Match;
+    }
+    let expected_name = expected.name.trim();
+    let at_name = at.name.trim();
+    let same_name = !expected_name.is_empty() && expected_name.eq_ignore_ascii_case(at_name);
+    if same_name && expected.role.eq_ignore_ascii_case(&at.role) {
+        return PointValidation::Match;
+    }
+    // Label/icon child of the intended control: inside its rect and
+    // not itself a differently-named interactive control. An
+    // interactive overlay button inside a big card's rect fails
+    // this and falls through to refusal below.
+    let at_inside_expected = !expected.rect.is_empty()
+        && at.rect.left >= expected.rect.left
+        && at.rect.top >= expected.rect.top
+        && at.rect.right <= expected.rect.right
+        && at.rect.bottom <= expected.rect.bottom;
+    if at_inside_expected && (!at.is_interactive() || at_name.is_empty() || same_name) {
+        return PointValidation::Match;
+    }
+    // Wrapping container/document the platform returned instead of
+    // the control itself: no conflicting identity.
+    if !at.is_interactive() {
+        return PointValidation::NoConflict;
+    }
+    // Same geometry, label dropped by the provider: the same icon
+    // button, not an overlay. Centres within the co-located-twin
+    // tolerance used everywhere else (4px).
+    let (ex, ey) = expected.center();
+    let (ax, ay) = at.center();
+    if at_name.is_empty()
+        && expected.role.eq_ignore_ascii_case(&at.role)
+        && (ex as i64 - ax as i64).abs() <= 4
+        && (ey as i64 - ay as i64).abs() <= 4
+    {
+        return PointValidation::Match;
+    }
+    if !at.is_enabled {
+        return PointValidation::Refused {
+            reason: format!(
+                "disabled {} '{}' covers the centre of '{}' at ({x},{y}); refresh controls before clicking",
+                at.role, at_name, expected_name
+            ),
+        };
+    }
+    PointValidation::Refused {
+        reason: format!(
+            "point ({x},{y}) now lands on {} '{}', not the intended {} '{}' (overlay or reorder); refresh controls before clicking",
+            at.role, at_name, expected.role, expected_name
+        ),
+    }
+}
+
+/// The control a point probe resolves to among candidates whose
+/// rects contain the point: interactive first, then smallest area
+/// (the innermost control, never its wrapping container). Half-open
+/// rects, so a point on a shared edge belongs to exactly one
+/// neighbour. Deterministic on ties (role, then name) so repeated
+/// probes of stacked twins answer the same way.
+pub fn innermost_at_point<'a>(nodes: &'a [UiNode], x: i32, y: i32) -> Option<&'a UiNode> {
+    nodes
+        .iter()
+        .filter(|n| n.rect.contains_point(x, y))
+        .min_by(|a, b| {
+            (!a.is_interactive(), a.rect.area(), &a.role, &a.name)
+                .cmp(&(!b.is_interactive(), b.rect.area(), &b.role, &b.name))
+        })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1343,6 +1496,23 @@ mod tests {
     }
 
     #[test]
+    fn rect_center_stays_inside_half_open_rect_on_negative_monitors() {
+        // The centre is the glide/click point. Truncating division
+        // rounds a negative odd sum toward zero, putting the centre
+        // of a 1px control on a left/upper monitor on its exclusive
+        // right/bottom edge — the neighbouring control's first pixel.
+        for rect in [
+            Rect { left: -1, top: -1, right: 0, bottom: 0 },
+            Rect { left: -1801, top: -901, right: -1800, bottom: -900 },
+            Rect { left: -3, top: -3, right: 0, bottom: 0 },
+        ] {
+            let (x, y) = rect.center();
+            assert!(rect.contains_point(x, y), "centre ({x},{y}) outside {rect:?}");
+        }
+        assert_eq!(Rect { left: -1, top: -1, right: 0, bottom: 0 }.center(), (-1, -1));
+    }
+
+    #[test]
     fn layer_first_prompt_prioritizes_overlays_and_redacts_protected_fields() {
         let snap = UiSnapshot {
             window: WindowInfo {
@@ -2003,5 +2173,142 @@ mod tests {
         assert!(prompt.contains("+8 more"), "{prompt}");
         assert!(!prompt.contains("\nINJECTED"), "{prompt}");
         assert!(prompt.len() < 4000, "prompt {} bytes", prompt.len());
+    }
+
+    fn point_node(role: &str, name: &str, rect: Rect) -> UiNode {
+        UiNode {
+            role: role.into(),
+            name: name.into(),
+            rect,
+            actions: if matches!(role, "btn" | "link" | "edit" | "item" | "menu") {
+                vec![UiAction::Invoke]
+            } else {
+                Vec::new()
+            },
+            is_enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn point_identity_refuses_overlay_and_reorder_but_not_children_or_canvas() {
+        let save = point_node("btn", "Save", Rect { left: 100, top: 100, right: 180, bottom: 140 });
+        let (x, y) = save.center();
+        // The control itself, its label child, and a wrapping pane.
+        assert_eq!(validate_point_identity(Some(&save), Some(&save), x, y), PointValidation::Match);
+        let label = point_node("text", "Save", Rect { left: 120, top: 110, right: 160, bottom: 130 });
+        assert_eq!(validate_point_identity(Some(&save), Some(&label), x, y), PointValidation::Match);
+        let pane = point_node("pane", "Toolbar", Rect { left: 0, top: 0, right: 800, bottom: 200 });
+        assert_eq!(
+            validate_point_identity(Some(&save), Some(&pane), x, y),
+            PointValidation::NoConflict
+        );
+        // Canvas/sparse: no element at the point is not a refusal.
+        assert_eq!(validate_point_identity(Some(&save), None, x, y), PointValidation::NoConflict);
+        assert_eq!(validate_point_identity(None, None, x, y), PointValidation::NoConflict);
+        // Overlay menu item / reordered row covering the centre:
+        // positive evidence of a different interactive control.
+        let delete = point_node("menu", "Delete", Rect { left: 90, top: 90, right: 220, bottom: 150 });
+        assert!(matches!(
+            validate_point_identity(Some(&save), Some(&delete), x, y),
+            PointValidation::Refused { .. }
+        ));
+        // A small differently-named button inside a big card rect is
+        // an overlay, not a label child.
+        let card = point_node("btn", "Report", Rect { left: 0, top: 0, right: 400, bottom: 300 });
+        let close = point_node("btn", "Close", Rect { left: 180, top: 130, right: 220, bottom: 170 });
+        assert!(matches!(
+            validate_point_identity(Some(&card), Some(&close), 200, 150),
+            PointValidation::Refused { .. }
+        ));
+        // Same automation id wins over a relabel; same geometry with
+        // the label dropped is the same icon.
+        let mut by_id = save.clone();
+        by_id.automation_id = "saveBtn".into();
+        let mut relabelled = delete.clone();
+        relabelled.automation_id = "SAVEBTN".into();
+        assert_eq!(
+            validate_point_identity(Some(&by_id), Some(&relabelled), x, y),
+            PointValidation::Match
+        );
+        let icon = point_node("btn", "", save.rect);
+        assert_eq!(validate_point_identity(Some(&save), Some(&icon), x, y), PointValidation::Match);
+        // An answer whose rect excludes the point is no evidence.
+        let elsewhere = point_node("btn", "Delete", Rect { left: 500, top: 500, right: 580, bottom: 540 });
+        assert_eq!(
+            validate_point_identity(Some(&save), Some(&elsewhere), x, y),
+            PointValidation::NoConflict
+        );
+    }
+
+    #[test]
+    fn point_identity_refuses_protected_and_disabled_under_coordinate_clicks() {
+        let mut password = point_node("edit", "Password", Rect { left: 0, top: 0, right: 200, bottom: 40 });
+        password.is_protected = true;
+        assert!(matches!(
+            validate_point_identity(None, Some(&password), 100, 20),
+            PointValidation::Refused { .. }
+        ));
+        let mut disabled = point_node("btn", "Submit", Rect { left: 0, top: 0, right: 200, bottom: 40 });
+        disabled.is_enabled = false;
+        assert!(matches!(
+            validate_point_identity(None, Some(&disabled), 100, 20),
+            PointValidation::Refused { .. }
+        ));
+        // A disabled cover over the intended control refuses too,
+        // while an enabled coordinate point on a plain control is
+        // the caller's consent decision, not an identity refusal.
+        let save = point_node("btn", "Save", Rect { left: 0, top: 0, right: 200, bottom: 40 });
+        assert!(matches!(
+            validate_point_identity(Some(&save), Some(&disabled), 100, 20),
+            PointValidation::Refused { .. }
+        ));
+        assert_eq!(
+            validate_point_identity(None, Some(&save), 100, 20),
+            PointValidation::NoConflict
+        );
+        // The intended control itself, disabled since the snapshot:
+        // same name/role (or automation id) must not resurrect it
+        // into a Match whose click is silently swallowed.
+        let mut disabled_save = save.clone();
+        disabled_save.is_enabled = false;
+        assert!(matches!(
+            validate_point_identity(Some(&save), Some(&disabled_save), 100, 20),
+            PointValidation::Refused { .. }
+        ));
+        let mut by_id = save.clone();
+        by_id.automation_id = "saveBtn".into();
+        let mut disabled_by_id = disabled_save.clone();
+        disabled_by_id.automation_id = "saveBtn".into();
+        assert!(matches!(
+            validate_point_identity(Some(&by_id), Some(&disabled_by_id), 100, 20),
+            PointValidation::Refused { .. }
+        ));
+    }
+
+    #[test]
+    fn innermost_at_point_picks_the_control_not_its_container_or_neighbour() {
+        let nodes = vec![
+            point_node("pane", "Window", Rect { left: 0, top: 0, right: 800, bottom: 600 }),
+            point_node("btn", "Save", Rect { left: 100, top: 100, right: 180, bottom: 140 }),
+            point_node("text", "Save", Rect { left: 120, top: 110, right: 160, bottom: 130 }),
+            point_node("btn", "Open", Rect { left: 180, top: 100, right: 260, bottom: 140 }),
+            point_node("btn", "Ghost", Rect::default()),
+        ];
+        // Interactive beats the smaller label and the big container.
+        assert_eq!(innermost_at_point(&nodes, 140, 120).map(|n| n.name.as_str()), Some("Save"));
+        // Half-open edge: x=180 is Open's first pixel, not Save's last.
+        assert_eq!(innermost_at_point(&nodes, 180, 120).map(|n| n.name.as_str()), Some("Open"));
+        assert!(innermost_at_point(&nodes, 900, 900).is_none());
+        // Negative multi-monitor coordinates resolve the same way.
+        let left_monitor = vec![point_node(
+            "btn",
+            "Save",
+            Rect { left: -1800, top: -900, right: -1720, bottom: -860 },
+        )];
+        assert_eq!(
+            innermost_at_point(&left_monitor, -1760, -880).map(|n| n.name.as_str()),
+            Some("Save")
+        );
     }
 }

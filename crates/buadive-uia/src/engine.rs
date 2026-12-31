@@ -26,7 +26,9 @@ pub use platform::enumerate_visible_windows;
 #[cfg(windows)]
 pub use platform::window_info_from_hwnd;
 #[cfg(target_os = "macos")]
-pub use platform::{foreground_window, window_at, window_element, window_info, window_pid};
+pub use platform::{
+    blocking_own_window_at, foreground_window, window_at, window_element, window_info, window_pid,
+};
 
 /// Tri-state outcome of an invoke-style activation.
 ///
@@ -502,6 +504,12 @@ enum UiaCommand {
     ForegroundWindow {
         reply: oneshot::Sender<Result<WindowInfo>>,
     },
+    ElementAtPoint {
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        reply: oneshot::Sender<Result<Option<UiNode>>>,
+    },
 }
 
 impl UiaCommand {
@@ -529,6 +537,7 @@ impl UiaCommand {
             UiaCommand::Scroll { reply, .. } => reply.is_closed(),
             UiaCommand::VerifyTarget { reply, .. } => reply.is_closed(),
             UiaCommand::ForegroundWindow { reply } => reply.is_closed(),
+            UiaCommand::ElementAtPoint { reply, .. } => reply.is_closed(),
         }
     }
 }
@@ -727,7 +736,21 @@ fn dispatch(backend: &mut Backend, cmd: UiaCommand) {
         UiaCommand::ForegroundWindow { reply } => {
             let _ = reply.send(backend.foreground_window_info());
         }
+        UiaCommand::ElementAtPoint { hwnd, x, y, reply } => {
+            let _ = reply.send(backend.element_at_point(hwnd, x, y).map(strip_probe_id));
+        }
     }
+}
+
+/// A point probe is evidence, not a binding: it must never mint an
+/// invocable id or replace a snapshot/query registration, whatever
+/// a backend handed back. Stripping at this single dispatch choke
+/// point keeps that true for every platform.
+fn strip_probe_id(node: Option<UiNode>) -> Option<UiNode> {
+    node.map(|mut node| {
+        node.id.clear();
+        node
+    })
 }
 
 impl UiaEngine {
@@ -1145,6 +1168,29 @@ impl UiaEngine {
             })
             .map_err(|_| anyhow!("UIA worker disconnected"))?;
         Self::await_reply(rx, "verify_target", Duration::from_millis(1200)).await
+    }
+
+    /// Live element under a screen point (`ElementFromPoint` on
+    /// Windows, `AXUIElementCopyElementAtPosition` on macOS, an
+    /// AT-SPI point query on Linux), for UIA-first grounding
+    /// validation immediately before a hardware/touch dispatch.
+    /// `hwnd` scopes the Linux query (`0` = foreground); Windows and
+    /// macOS answer topmost-at-point system-wide, which is what
+    /// catches an overlay from another window. `Ok(None)` means the
+    /// platform could not name an element there (canvas, sparse
+    /// tree, no accessibility) — no evidence, not a refusal. The
+    /// returned node carries no id: a probe never binds.
+    pub async fn element_at_point(
+        &self,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+    ) -> Result<Option<UiNode>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(UiaCommand::ElementAtPoint { hwnd, x, y, reply })
+            .map_err(|_| anyhow!("UIA worker disconnected"))?;
+        Self::await_reply(rx, "element_at_point", Duration::from_millis(1200)).await
     }
 
     /// Lightweight `<1ms` foreground window identity check (for privacy exclusions & focus guards).
@@ -1683,6 +1729,9 @@ pub fn is_self_window(info: &WindowInfo) -> bool {
     matches!(
         title_low.as_str(),
         "bua dive"
+            | "bua dive answer"
+            | "bua dive — confirm"
+            | "bua dive - confirm"
             | "buadive"
             | "buadive cursor"
             | "buadive dynamic notch"
@@ -2250,6 +2299,28 @@ mod tests {
         // and evicted q9_512 instead.
         assert!(cache.contains_key("q9_512"), "recent generation survives");
         assert!(cache.contains_key("q10_1"));
+    }
+
+    #[test]
+    fn point_probe_never_mints_or_replaces_a_bound_id() {
+        // Coordinate registry: a probe answer is evidence only. Even
+        // if a backend hands back a snapshot-shaped id, dispatch
+        // strips it, so the probe can neither be invoked nor shadow
+        // the live `e1` binding the planner still holds.
+        let mut cache: HashMap<String, (i32, Rect)> = HashMap::new();
+        bind_element(&mut cache, "e1".into(), 1, Rect::default());
+        bind_element(&mut cache, "q3_1".into(), 2, Rect::default());
+        let probe = strip_probe_id(Some(UiNode {
+            id: "e1".into(),
+            role: "btn".into(),
+            name: "Delete".into(),
+            ..Default::default()
+        }))
+        .expect("probe node survives");
+        assert!(probe.id.is_empty(), "probe carries no invocable id");
+        assert_eq!(cache.get("e1").map(|(v, _)| *v), Some(1), "snapshot binding untouched");
+        assert_eq!(cache.get("q3_1").map(|(v, _)| *v), Some(2), "query binding untouched");
+        assert!(strip_probe_id(None).is_none());
     }
 }
 

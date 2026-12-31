@@ -162,6 +162,43 @@ pub fn window_at(x: i32, y: i32) -> Option<(isize, i32)> {
         .map(|w| (w.id, w.pid))
 }
 
+/// Title of BUA Dive's own interactive window that would receive
+/// a press at `(x, y)`, if any — the self-click guard's hit test.
+/// Front-to-back: the first containing window decides. An app
+/// window on top means the press lands there (`None`); our
+/// click-through panels (caption, ghost cursor, annotations —
+/// `ignoresMouseEvents`) are skipped because the press passes
+/// through them; any other own window (notch, confirm, companion,
+/// or an unrecognised own surface, fail-closed) blocks. Unlike
+/// [`window_at`], own overlays are not filtered out: that filter
+/// let a press land on the notch while the check passed against
+/// the app underneath.
+pub fn blocking_own_window_at(x: i32, y: i32) -> Option<String> {
+    const CLICK_THROUGH: &[&str] = &[
+        "bua dive answer",
+        "buadive cursor",
+        "buadive annotations",
+        "buadive screen annotations",
+        "buadive dive lens",
+    ];
+    let own = std::process::id() as i32;
+    for w in on_screen() {
+        if !(w.rect.left..w.rect.right).contains(&x)
+            || !(w.rect.top..w.rect.bottom).contains(&y)
+        {
+            continue;
+        }
+        if w.pid != own {
+            return None;
+        }
+        if CLICK_THROUGH.contains(&w.title.trim().to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        return Some(if w.title.is_empty() { w.owner } else { w.title });
+    }
+    None
+}
+
 /// On-screen windows, front to back. Minimized windows are absent: launching their app restores them.
 pub fn enumerate_visible_windows() -> Vec<WindowInfo> {
     let front = foreground().map(|(w, _)| w.id);
@@ -973,6 +1010,29 @@ impl Backend {
 
     pub fn foreground_window_info(&self) -> Result<WindowInfo> {
         Ok(foreground_window().unwrap_or_default())
+    }
+
+    /// Topmost element at a global point, system-wide (an overlay
+    /// from another app is exactly what this must catch), so `hwnd`
+    /// does not scope it. Never binds into `elements`. Untrusted
+    /// Accessibility or no element there is `Ok(None)` — no
+    /// evidence, not a new click failure mode.
+    pub fn element_at_point(&self, _hwnd: isize, x: i32, y: i32) -> Result<Option<UiNode>> {
+        if !ax::trusted() {
+            return Ok(None);
+        }
+        let Some(el) = ax::element_at_position(x, y) else {
+            return Ok(None);
+        };
+        let Some(raw) = Raw::read(&el, &self.attributes) else {
+            return Ok(None);
+        };
+        let (mut node, _) = describe(&el, &raw, 0);
+        if node.rect.is_empty() {
+            return Ok(None);
+        }
+        node.id.clear();
+        Ok(Some(node))
     }
 }
 

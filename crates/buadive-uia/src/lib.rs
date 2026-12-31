@@ -16,11 +16,14 @@ pub use helper::{
     UIA_HELPER_TIMEOUT,
 };
 pub use types::{
-    dedup_colocated_nodes, verify_live_target, BrowserTab, Rect, TargetVerification, UiAction,
-    UiLayer, UiNode, UiSnapshot, WindowInfo,
+    dedup_colocated_nodes, innermost_at_point, validate_point_identity, verify_live_target,
+    BrowserTab, PointValidation, Rect, TargetVerification, UiAction, UiLayer, UiNode, UiSnapshot,
+    WindowInfo,
 };
 pub use watcher::{UiaChangeSignal, UiaEventWatcher};
 #[cfg(target_os = "macos")]
-pub use engine::{foreground_window, window_at, window_element, window_info, window_pid};
+pub use engine::{
+    blocking_own_window_at, foreground_window, window_at, window_element, window_info, window_pid,
+};
 #[cfg(target_os = "linux")]
 pub use engine::{foreground_window, window_at, window_info, manage_window,desktop_action};
