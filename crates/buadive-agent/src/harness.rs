@@ -1053,11 +1053,45 @@ impl AgentHarness {
         if input.is_final
             && pinned_hwnd.is_none()
             && route == buadive_core::BrainRoute::Chat
-            && !route_needs_screen
             && !has_pending
         {
             let history: Vec<SessionTurn> = resume.map(|p| p.history.clone()).unwrap_or_default();
-            let (summary, success) = self.chat_brain_reply(&cfg, &history, &input.text, true, None).await;
+            // Screen chat is bounded perception, not planner work:
+            // capture once (tool), feed result+image to chat brain
+            // (model), one effort-None turn answers. Previously
+            // needs_screen excluded this lane, so "can you see my
+            // screen" entered the full planner loop with no image
+            // ever attached and thought forever.
+            let (screen_ctx, screen_images) = if route_needs_screen {
+                let text_only = crate::model_profile::is_text_only_model(&cfg.provider, &cfg.model);
+                let snap = self.preparer.fresh_snapshot(Duration::from_millis(800));
+                let mut images = Vec::new();
+                let mut note = String::from("TOOL RESULT screenshot/inspect: ");
+                match &snap {
+                    Some(s) => {
+                        note.push_str(&format!("foreground {} ({}) hwnd={}. ", s.window.title, s.window.process_name, s.window.hwnd));
+                        if text_only {
+                            note.push_str("Model is text-only: no pixels attached, answer honestly from window/DOM info, do not claim seeing pixels. ");
+                        } else if let Ok(shot) = buadive_cursor::capture_screenshot_bound(
+                            buadive_cursor::ScreenResolution::P480,
+                            buadive_cursor::ScreenshotScope::Window, &[], Some(s.window.hwnd)) {
+                            note.push_str(&format!("captured {}x{} screenshot attached. Describe what you actually see. ", shot.img_width, shot.img_height));
+                            images.push(ChatImage { mime_type: shot.mime_type, base64_data: shot.base64_data });
+                        } else {
+                            note.push_str("screenshot capture failed; answer honestly from window info. ");
+                        }
+                        let dom: Vec<String> = s.nodes.iter().take(40)
+                            .filter(|n| !n.name.trim().is_empty())
+                            .map(|n| format!("{}:{}", n.role, n.name)).collect();
+                        if !dom.is_empty() { note.push_str(&format!("Visible controls: {}", dom.join(", "))); }
+                    }
+                    None => note.push_str("no foreground snapshot available; say honestly you could not capture the screen right now."),
+                }
+                self.traces.push_event(&run_id, TraceEvent::new(offset,
+                    TraceEventKind::ToolResult, "screenshot", note.clone()));
+                (Some(note), images)
+            } else { (None, Vec::new()) };
+            let (summary, success) = self.chat_brain_reply(&cfg, &history, &input.text, true, screen_ctx.as_deref(), screen_images).await;
             let used_provider = true;
             let total_ms = started.elapsed().as_millis() as u64;
             self.traces.finish_attempt(&run_id, attempt_id,

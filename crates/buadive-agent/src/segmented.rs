@@ -71,7 +71,7 @@ use anyhow::Result;
 use buadive_core::segments::{plan_segments, segmenter_system_prompt, segmenter_user_prompt, try_parse_segments, SegmentAction, SegmentControlAction, SegmentPlan};
 use buadive_core::supervisor::{TaskId, TaskOutcome, TaskState};
 use buadive_core::{AppConfig, RunTrace, SteerEvent, SteerSignal, SteerSource, SteeringHub, TraceEvent, TraceEventKind};
-use buadive_providers::{TurnDelta, TurnRequest};
+use buadive_providers::{ChatImage, TurnDelta, TurnRequest};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -814,6 +814,7 @@ impl AgentHarness {
         text: &str,
         announce: bool,
         context: Option<&str>,
+        images: Vec<ChatImage>,
     ) -> (String, bool) {
         if announce {
             let mut st = self.live_status.write();
@@ -843,7 +844,7 @@ impl AgentHarness {
         let req = TurnRequest {
             system_prompt: "You are BUA Dive, a friendly desktop assistant. Reply in plain text, short and direct, in the user's language (Hindi/Hinglish/English as they used). No JSON, no tool calls, no planning narration.".into(),
             prompt,
-            images: Vec::new(),
+            images,
             model: cfg.model.clone(),
             effort: buadive_core::ReasoningEffort::None,
             codex_fast: false,
@@ -1170,7 +1171,7 @@ impl AgentHarness {
         state.accounting.expect_chat();
         let id = self.supervisor.spawn_chat("chat segment", move |_ctx| async move {
             let (summary, success) = chat_harness
-                .chat_brain_reply(&chat_cfg, &history, &text, announce, context.as_deref())
+                .chat_brain_reply(&chat_cfg, &history, &text, announce, context.as_deref(), Vec::new())
                 .await;
             let _ = tx.send(Component::Chat { key, summary: summary.clone(), success });
             if success { TaskOutcome::Completed } else { TaskOutcome::Failed(summary) }
