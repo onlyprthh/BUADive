@@ -1503,6 +1503,9 @@ fn run_continuous_listening(
     // One cancellation per utterance, however many partial/final forms
     // of "stop" the decoder emits for it.
     let mut stop_dispatched = false;
+    // Resume keyword already unpaused this utterance; its final
+    // must not steer as a new task ("continue" is not a request).
+    let mut resume_dispatched = false;
     // Early speaker verification for partial steering: with the
     // speaker filter on, every partial used to wait for the final
     // (silence endpoint + full verify) because the verdict only
@@ -1689,6 +1692,7 @@ fn run_continuous_listening(
                             speech_epoch = hub.cancel_epoch();
                             active_at_onset = hub_task_active(hub);
                             stop_dispatched = false;
+                            resume_dispatched = false;
                             speaker_partial_ok = false;
                             speaker_try_at_len = 0;
                         }
@@ -1854,6 +1858,18 @@ fn run_continuous_listening(
                     }
                     let stop = !matches!(route, ConfirmRoute::Confirm(_))
                         && is_immediate_stop(&last_partial);
+                    // Keyword control lane, resume half: tier-0 on
+                    // the partial, but only while actually paused
+                    // (the state where "continue" is unambiguous)
+                    // and never on our own echo — feedback saying
+                    // "continuing" must not unpause its own task.
+                    // Unlike stop it also respects speaker
+                    // verification at dispatch below.
+                    let resume = !stop
+                        && route == ConfirmRoute::Steer
+                        && (hub.is_paused() || resume_dispatched)
+                        && crate::steerer::resume_command(&last_partial)
+                        && !speech_guard.is_likely_self_echo(&last_partial, false);
                     if speaker_partial_due(
                         speaker_verifier.requires_verification(),
                         speaker_partial_ok,
@@ -1874,7 +1890,7 @@ fn run_continuous_listening(
                     if speech_guard.should_cancel_for_transcript(&last_partial, stop) {
                         speech_guard.cancel_on_barge_in();
                     }
-                    let blocked = route != ConfirmRoute::Steer || stop || speech_guard.is_likely_self_echo(&last_partial, false)
+                    let blocked = route != ConfirmRoute::Steer || stop || resume || speech_guard.is_likely_self_echo(&last_partial, false)
                         || speech_epoch != hub.cancel_epoch();
                     // Audience gating is shared logic on every platform:
                     // a bystander's speech must never steer on Windows
@@ -1899,7 +1915,8 @@ fn run_continuous_listening(
                     // the partial actually reached steering/ack/nav.
                     let delivered = outcome != PartialOutcome::Blocked
                         || matches!(route, ConfirmRoute::Confirm(_))
-                        || stop;
+                        || stop
+                        || resume;
                     agreement.record(text_changed, decode_revision, delivered);
 
                     // While the confirmation card is waiting for a spoken Yes/No, route speech
@@ -1911,6 +1928,16 @@ fn run_continuous_listening(
                             tracing::info!("Voice cancel keyword detected");
                             hub.request_cancel();
                             stop_dispatched = true;
+                        }
+                    } else if resume {
+                        if !resume_dispatched
+                            && speech_epoch == hub.cancel_epoch()
+                            && (!speaker_verifier.requires_verification()
+                                || speaker_partial_ok)
+                        {
+                            tracing::info!("Voice resume keyword detected");
+                            hub.set_paused(false);
+                            resume_dispatched = true;
                         }
                     } else if steering {
                         let corrected_out = if contextual_correction {
@@ -2056,7 +2083,40 @@ fn run_continuous_listening(
                 && !steerer.has_started() && stt.decoded_through_pause()
                 && !crate::audience::side_conversation(&last_partial)
                 && hub_accepts_short_pause(hub, &last_partial);
-            let vad_done = ended || quiet_frames >= silence_limit || navigation_done;
+            // Smart-Turn-pattern endpointing (turn.rs): a clearly
+            // complete turn seals after a short quiet window, a
+            // clearly incomplete one holds the VAD endpoint for a
+            // bounded thinking pause, anything else keeps the
+            // configured silence exactly. Shortening additionally
+            // waits for a decode that includes the speech tail, the
+            // same gate the navigation short pause uses; extension
+            // needs no gate (waiting only helps the decode). A
+            // confirmation answer is never moved either way.
+            // Assessment only runs once the pause is long enough
+            // for the decision to matter (never per frame while
+            // speaking); before that the configured silence stands
+            // and no endpoint can fire anyway.
+            let turn_required = if quiet_frames
+                >= crate::turn::COMPLETE_QUIET_FRAMES.min(silence_limit)
+                && confirm.route(confirm_stamp) == ConfirmRoute::Steer
+            {
+                let required =
+                    crate::turn::required_quiet_frames(&last_partial, silence_limit);
+                if required < silence_limit && !stt.decoded_through_pause() {
+                    silence_limit
+                } else {
+                    required
+                }
+            } else {
+                silence_limit
+            };
+            // `ended` is the VAD's own silence-limit signal: it is
+            // suppressed only while an incomplete turn holds past
+            // that limit (quiet_frames then endpoints at the
+            // extended requirement), never otherwise.
+            let vad_done = navigation_done
+                || quiet_frames >= turn_required
+                || (ended && turn_required <= silence_limit);
             let max_len = speech_frames >= 900;
             // A cap split is a segment boundary, not an utterance
             // end, unless speech also ended naturally this frame.
@@ -2103,7 +2163,7 @@ fn run_continuous_listening(
                 if !chosen_raw.is_empty()
                     && speech_guard.should_cancel_for_transcript(
                         &chosen_raw,
-                        is_cancel_command(&chosen_raw),
+                        is_cancel_command(&chosen_raw) || hold_command(&chosen_raw),
                     )
                 {
                     speech_guard.cancel_on_barge_in();
@@ -2151,6 +2211,61 @@ fn run_continuous_listening(
                     drop_continuation = true;
                     if !stop_dispatched && speech_epoch == hub.cancel_epoch() {
                         hub.request_cancel();
+                    }
+                } else if held_word.is_empty()
+                    && route == ConfirmRoute::Steer
+                    && (hub.is_paused() || resume_dispatched)
+                    && crate::steerer::resume_command(&chosen_raw)
+                    && !speech_guard.is_likely_self_echo(&chosen_raw, false)
+                {
+                    // Final-only resume (endpoint before any partial
+                    // decoded): unpause here, verified like a final
+                    // steer, instead of sending "continue" to the
+                    // planner as a new task while paused. When the
+                    // partial already resumed, this only seals it.
+                    drop_continuation = true;
+                    if speech_epoch == hub.cancel_epoch()
+                        && speaker_verifier
+                            .verify(utterance_pcm.as_slice(), false)
+                            .should_accept_for_capture()
+                    {
+                        hub.set_paused(false);
+                        accepted_next = true;
+                        ui.write().last_heard = chosen_raw.clone();
+                    }
+                } else if held_word.is_empty()
+                    && route == ConfirmRoute::Steer
+                    && (active_at_onset || hub_task_active(hub))
+                    && hold_command(&chosen_raw)
+                {
+                    // "Wait" pauses pending work with hold priority;
+                    // it is not a cancellation. The partial path
+                    // already signalled Hold, so a final-only decode
+                    // (short word, endpoint before any partial) must
+                    // do the same instead of cancelling the task.
+                    drop_continuation = true;
+                    if speech_epoch == hub.cancel_epoch() {
+                        hub.set_paused(true);
+                        accepted_next = true;
+                        ui.write().last_heard = chosen_raw.clone();
+                        let mut ev = SteerEvent::voice_final(
+                            chosen_raw.clone(),
+                            chosen_raw.split_whitespace().count(),
+                        )
+                        .in_session(session)
+                        .in_utterance(utterance)
+                        .with_revision(steerer.revision() + 1)
+                        .with_intent_generation(hub.intent_generation())
+                        .with_audio_sample_offset(session_samples_16k)
+                        .with_signal(SteerSignal::Hold)
+                        .with_raw_transcript(chosen_raw.clone());
+                        if let Some(onset) = utterance_onset_ms {
+                            ev = ev.with_speech_onset_ms(onset);
+                        }
+                        if let Some(lv) = last_voiced_ms {
+                            ev = ev.with_last_voiced_ms(lv);
+                        }
+                        partials.send_final(ev, speech_epoch);
                     }
                 } else if route == ConfirmRoute::Steer
                     && !sealed_raw.is_empty()
@@ -2207,6 +2322,24 @@ fn run_continuous_listening(
                         partials.send_final(ev, speech_epoch);
                     }
                 }
+                if route == ConfirmRoute::Steer
+                    && !cap_split
+                    && steerer_started
+                    && !accepted_next
+                    && partials.event.is_none()
+                    && !is_cancel_command(&chosen_raw)
+                    && !hold_command(&chosen_raw)
+                {
+                    // Partials already steered, but the final was
+                    // rejected (backchannel tail, aside, echo,
+                    // speaker): seal the dispatched clause with an
+                    // utterance-end instead of leaving the agent
+                    // waiting out its lost-stream timeout.
+                    seal_teardown_utterance(
+                        hub, steerer, &steerable_partial, session, utterance,
+                        speech_epoch, true,
+                    );
+                }
                 if route == ConfirmRoute::Quarantine && partials.event.is_none() {
                     // Partials dispatched before the card intervened
                     // still get their utterance-end seal, from the
@@ -2257,6 +2390,7 @@ fn run_continuous_listening(
                 last_partial.clear();
                 agreement.reset(stt.decode_revision());
                 stop_dispatched = false;
+                resume_dispatched = false;
                 stream_active = false;
                 speech_frames = 0;
                 quiet_frames = 0;
@@ -2588,6 +2722,13 @@ impl PartialCapture<'_> {
             // Sealed navigation clause owns the ending; the remainder
             // waits for the final by design, so this is terminal for
             // partials, not a block to redeliver against.
+            return PartialOutcome::Delivered;
+        }
+        if audience::backchannel(text) {
+            // Pure acknowledgement while a task runs: consumed with
+            // no ack, no steering, and no agreement redelivery. A
+            // clause growing out of it arrives as changed text and
+            // attempts normally.
             return PartialOutcome::Delivered;
         }
         if frame.continuation_accepted {
@@ -3126,6 +3267,7 @@ fn stop_payload_follows(text: &str) -> bool {
                     | "isko" | "please" | "yes" | "yeah" | "okay"
                     | "ok" | "theek" | "hai" | "na" | "abhi" | "bhai" | "yaar" | "arre"
                     | "just" | "now" | "haan" | "han" | "acha" | "achha" | "matlab"
+                    | "never" | "mind" | "forget" | "scratch" | "that" | "this"
                     | "रुको" | "बंद" | "करो" | "कर" | "दो" | "सब" | "कुछ" | "बस" | "खत्म"
                     | "हाँ" | "हां" | "ठीक" | "है" | "ना" | "अभी" | "भाई" | "यार" | "अरे"
                     | "मतलब" | "रहने" | "जाने" | "छोड़"
@@ -3148,7 +3290,8 @@ fn is_immediate_stop(text: &str) -> bool {
         // Hindi hold / never-mind openings can introduce a correction payload.
         | "ek minute" | "zara ruko" | "thoda ruko" | "hold karo" | "rehne do" | "jaane do"
         | "chhod do" | "एक मिनट" | "ज़रा रुको" | "थोड़ा रुको" | "रहने दो" | "जाने दो" | "छोड़ दो")
-        && is_cancel_command(text)
+        && (crate::steerer::tail_stop(text)
+            || (is_cancel_command(text) && !crate::steerer::tail_discard(text)))
 }
 
 #[test]
@@ -3166,7 +3309,10 @@ fn is_cancel_command(text: &str) -> bool {
     // English/Hindi stop phrases, repetitions included ("ruko ruko",
     // "sab band kar do"), share one definition with the steerer so the
     // partial-cancel path and the steering path can never disagree.
-    if crate::steerer::stop_phrase(text) {
+    if crate::steerer::stop_phrase(text)
+        || crate::steerer::tail_stop(text)
+        || crate::steerer::tail_discard(text)
+    {
         return true;
     }
     let clean: String = text
@@ -3175,10 +3321,9 @@ fn is_cancel_command(text: &str) -> bool {
         .collect::<String>()
         .trim()
         .to_ascii_lowercase();
-    // Translated Hold signals retain their existing steering semantics.
-    if matches!(clean.as_str(), "wait" | "hold on" | "hold up") {
-        return true;
-    }
+    // "wait" / "hold on" pause pending work (hold_command); they
+    // never cancel it. Cancelling here made the outcome depend on
+    // whether a partial decoded before the endpoint.
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
         .or_else(|| buadive_core::hindi::command(text))
@@ -3189,6 +3334,7 @@ fn is_cancel_command(text: &str) -> bool {
     // not a cancel here — only the English forms above cancel.
     let mut command = clean.as_str();
     let prefixes = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just ",
+        "yeah ", "hmm ", "haan ", "acha ", "theek hai ", "got it ", "right ", "sure ",
         "skydive ", "sky dive ", "bua dive ", "buadive ", "dive "].into_iter();
     let prefixes = prefixes.chain(["hej ", "nej "]);
     while let Some(rest) = prefixes.clone().find_map(|p| command.strip_prefix(p)) {
@@ -3207,14 +3353,48 @@ fn is_cancel_command(text: &str) -> bool {
         | "cancel all" | "stop everything" | "stop right now")
 }
 
+/// Bare or tail-clause hold ("wait", "ek minute", "open chrome.
+/// Wait."): pause pending work with hold priority, never cancel.
+fn hold_command(text: &str) -> bool {
+    crate::audience::hold_phrase(text) || crate::steerer::tail_hold(text)
+}
+
+#[test]
+fn resume_keyword_lane_matches_whole_utterance_only() {
+    // Tier-0 while paused; capture gates on hub.is_paused(), so
+    // these forms only ever unpause, never capture media speech.
+    for text in [
+        "Continue", "resume.", "keep going", "Okay, continue please",
+        "aage badho", "jaari rakho", "आगे बढ़ो", "जारी रखो", "bhai chalo",
+    ] {
+        assert!(crate::steerer::resume_command(text), "{text}");
+    }
+    // Longer requests containing the word are not the keyword lane:
+    // they steer normally (and "resume the video" is media control).
+    for text in [
+        "resume the video", "continue watching", "continue the drawing",
+        "open chrome and continue", "chalo chrome kholo", "continuing",
+    ] {
+        assert!(!crate::steerer::resume_command(text), "{text}");
+    }
+}
+
 #[test]
 fn natural_stop_phrases_cancel_but_other_uses_of_stop_do_not() {
     for text in ["Stop.", "Okay, stop.", "No, wait, stop it!", "Stop please", "stop drawing",
                  "Hey Skydive, stop!", "Stop everything", "stop stop stop stop"] {
         assert!(is_cancel_command(text), "{text}");
     }
-    for text in ["Wait!", "Never mind.", "Don't do that"] {
+    for text in ["Never mind.", "Don't do that"] {
         assert!(is_cancel_command(text), "{text}");
+    }
+    // Wait pauses with hold priority; it never cancels, whether it
+    // arrives as a partial or only as the final decode.
+    for text in ["Wait!", "Hold on", "please wait", "hmm wait", "ek minute",
+                 "open chrome. Wait.", "chrome kholo. Zara ruko."] {
+        assert!(!is_cancel_command(text), "{text}");
+        assert!(hold_command(text), "{text}");
+        assert!(!is_immediate_stop(text), "{text}");
     }
     for text in ["Stop the music", "Don't stop", "Open the bus stop page", "Okay"] {
         assert!(!is_cancel_command(text), "{text}");
@@ -3840,4 +4020,46 @@ fn zero_rate_or_channel_mic_is_an_error_not_garbage_audio() {
     assert!(validate_stream_config(192_000, 8).is_ok());
     assert!(validate_stream_config(768_000, 2).is_err());
     assert!(validate_stream_config(48_000, 256).is_err());
+}
+
+#[test]
+fn tail_stop_clause_cancels_and_backchannel_partial_is_consumed() {
+    for text in ["search cats. Stop.", "chrome kholo. Ruko.", "open chrome, stop",
+                 "open chrome. Never mind.", "yeah stop", "hmm stop"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    assert!(is_immediate_stop("search cats. Stop."));
+    assert!(!is_immediate_stop("open chrome. Never mind."));
+    for text in ["he said stop", "stop the music", "don't stop"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+    assert!(!stop_payload_follows("stop never mind"));
+
+    // Backchannel during a task: no ack, no steering, consumed so
+    // the agreement gate does not redeliver it every decode.
+    let hub = SteeringHub::new();
+    hub.set_task_active(true);
+    let mut rx = hub.subscribe();
+    let ui = RwLock::new(VoiceUiState::default());
+    let mut steerer = IncrementalWordSteerer::new(3);
+    let mut partials = PartialCapture { hub: &hub, event: None, event_epoch: None, prepared: false };
+    let frame = PartialFrame {
+        blocked: false, user_activated: true, active_at_onset: true,
+        speech_epoch: hub.cancel_epoch(), session: 31, utterance: 32,
+        session_samples_16k: 8000, utterance_onset_ms: Some(20),
+        last_voiced_ms: Some(500), continuation_accepted: false,
+    };
+    for text in ["hmm", "theek hai", "हाँ", "got it"] {
+        assert_eq!(
+            partials.on_partial(&ui, &mut steerer, "", text, frame),
+            PartialOutcome::Delivered, "{text}"
+        );
+        assert!(ui.read().partial_transcript.is_empty(), "{text}");
+    }
+    assert!(rx.try_recv().is_err(), "backchannel must not ack or steer");
+    // A clause growing out of the acknowledgement steers.
+    assert_eq!(
+        partials.on_partial(&ui, &mut steerer, "hmm", "hmm open chrome", frame),
+        PartialOutcome::Steering
+    );
 }
