@@ -483,6 +483,34 @@ static CONFIRM_STATE: OnceLock<Mutex<Option<ActiveConfirm>>> = OnceLock::new();
 static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
 #[cfg(windows)]
+static CONFIRM_REG_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn confirm_reg_id() -> u64 {
+    let existing = CONFIRM_REG_ID.load(std::sync::atomic::Ordering::Acquire);
+    if existing != 0 {
+        return existing;
+    }
+    let id = buadive_cursor::register_own_window(
+        "Confirm card",
+        buadive_cursor::OwnWindowRect::from_xywh(0, 0, 0, 0),
+        true,
+    );
+    buadive_cursor::set_own_window_visible(id, false);
+    match CONFIRM_REG_ID.compare_exchange(
+        0, id,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => id,
+        Err(winner) => {
+            buadive_cursor::unregister_own_window(id);
+            winner
+        }
+    }
+}
+
+#[cfg(windows)]
 fn state_slot() -> &'static Mutex<Option<ActiveConfirm>> {
     CONFIRM_STATE.get_or_init(|| Mutex::new(None))
 }
@@ -496,6 +524,8 @@ struct ConfirmGuard {
 impl Drop for ConfirmGuard {
     fn drop(&mut self) {
         set_confirm_dialog_hwnd(0);
+        #[cfg(windows)]
+        buadive_cursor::set_own_window_visible(confirm_reg_id(), false);
         if let Some(ref v) = self.voice {
             v.set_confirm_intercept(false);
             if self.started_mic_temporarily {
@@ -824,6 +854,14 @@ fn present_confirm_window(hwnd: HWND) {
     let left = (screen_w - w) / 2;
     let top = (78.0 * st.scale).round() as i32;
     drop(guard);
+    // Self-click guard registry: the card is interactive own UI;
+    // a coordinate press on it must be refused before dispatch
+    // (the hwnd gate alone only fires when the planner aimed at
+    // the card itself, not when it aimed underneath it).
+    buadive_cursor::update_own_window_rect(
+        confirm_reg_id(),
+        buadive_cursor::OwnWindowRect::from_xywh(left, top, w, h),
+    );
 
     unsafe {
         let hdc_mem = CreateCompatibleDC(None);

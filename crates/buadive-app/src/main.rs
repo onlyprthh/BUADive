@@ -912,7 +912,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool, update_succes
             // without the gate, never polled on a timer. Such a run
             // re-triggers the attempt on the next drained event.
             if !held.is_empty() && !dispatch_gate_runs.active() {
-                if runner.status().running {
+                if runner.is_running() {
                     // Unannounced external run still going: fall
                     // through and keep draining until it ends.
                 } else if let Some(ev) = held.pop_front(runner.hub.cancel_epoch()) {
@@ -947,7 +947,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool, update_succes
             let ev = match received {
                 Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
-                    if held.is_empty() && !dispatch_gate_runs.active() && !runner.status().running {
+                    if held.is_empty() && !dispatch_gate_runs.active() && !runner.is_running() {
                         let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
                         tokio::spawn(async move {
@@ -957,6 +957,11 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool, update_succes
                     continue;
                 }
                 Ok(ev) if ev.signal == SteerSignal::UtteranceEnd || !ev.text_changed => continue,
+                // Partials never start an idle run (except allowlisted
+                // DirectLocal nav heads): typing/speaking is not sending.
+                Ok(ev) if ev.is_user_intent() && !ev.is_final
+                    && ev.signal != SteerSignal::DirectLocal
+                    && !runner.is_running() => continue,
                 Ok(ev) if ev.is_user_intent() => ev,
                 // Stop (or any cancel) invalidates held speech from
                 // before it; purge now instead of at pop time so the
@@ -994,7 +999,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool, update_succes
             // arriving intent, only when the gate is idle.
             let externally_running = !held.is_empty()
                 || dispatch_gate_runs.active()
-                || runner.status().running;
+                || runner.is_running();
             match dispatch_gate(externally_running, false) {
                 DispatchGate::Hold => {
                     let epoch = runner.hub.cancel_epoch();
