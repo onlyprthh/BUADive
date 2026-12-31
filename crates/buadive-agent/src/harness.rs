@@ -37,6 +37,69 @@ pub enum Activity {
     Verifying,
 }
 
+/// Lifecycle of one parallel (segmented) task, as shown on its
+/// notch chip. Distinct from `Activity`: a queued/paused/finished
+/// task has no meaningful activity, and a finished chip must stay
+/// readable until the coordinator run ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TaskChipState {
+    #[default]
+    Running,
+    Queued,
+    WaitingForActuator,
+    Paused,
+    Done,
+    Failed,
+}
+
+impl TaskChipState {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Running => "●",
+            Self::Queued => "…",
+            Self::WaitingForActuator => "◐",
+            Self::Paused => "⏸",
+            Self::Done => "✓",
+            Self::Failed => "✗",
+        }
+    }
+    pub fn is_finished(self) -> bool {
+        matches!(self, Self::Done | Self::Failed)
+    }
+}
+
+/// One parallel task's notch chip: which task, what it is doing
+/// right now (its own tool/thinking caption, projected by the
+/// segmented coordinator from the sub-run's isolated status), and
+/// its lifecycle. Label and caption are stored redacted — they are
+/// rendered on screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskChip {
+    pub label: String,
+    pub caption: String,
+    pub state: TaskChipState,
+    pub activity: Activity,
+}
+
+impl TaskChip {
+    /// `✓ youtube kholo: Done` — one chip as a single line, for the
+    /// compact notch, the expanded detail drawer and tool row text.
+    pub fn line(&self) -> String {
+        if self.caption.trim().is_empty() {
+            format!("{} {}", self.state.glyph(), self.label)
+        } else {
+            format!("{} {}: {}", self.state.glyph(), self.label, self.caption)
+        }
+    }
+}
+
+/// All chips as one line (`● youtube: Clicking… · ◐ spotify: …`).
+/// Empty when no parallel tasks, so single-run rendering is
+/// untouched.
+pub fn task_chips_summary(chips: &[TaskChip]) -> String {
+    chips.iter().map(TaskChip::line).collect::<Vec<_>>().join(" · ")
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LiveStatus {
     pub activity: Activity,
@@ -64,6 +127,11 @@ pub struct LiveStatus {
     pub output_quiet: bool,
     /// The answer so far, while the model is still writing it. Not yet accepted as the reply.
     pub draft_text: String,
+    /// Per-task chips while segmented parallel tasks run (empty
+    /// for single-run/chat). The coordinator projects each
+    /// sub-run's own caption here so every parallel task is
+    /// visible in the notch, not just a coordinator count.
+    pub task_chips: Vec<TaskChip>,
     /// Compact network warning badge shown in Notch & Companion when internet is degraded/offline
     pub network_badge: Option<String>,
     /// Actionable user-facing network guidance when internet health drops
@@ -78,7 +146,7 @@ impl LiveStatus {
         (self.running && (self.activity == *activity || brief_hold)).then_some((*activity, text))
     }
 
-    fn publish_reply(&mut self, text: &str) {
+    pub(crate) fn publish_reply(&mut self, text: &str) {
         #[cfg(target_os = "linux")]
         if silent_voice_reply(text, false) {
             self.output_text.clear();
@@ -100,7 +168,7 @@ impl LiveStatus {
     /// executes: store only the redacted form, so a dictated secret
     /// never sits on screen in clear. (The run's real goal stays in
     /// `input.text`; traces redact at their own boundary.)
-    fn set_goal(&mut self, goal: &str) {
+    pub(crate) fn set_goal(&mut self, goal: &str) {
         self.goal = buadive_core::redact_secrets(goal);
     }
 
@@ -215,16 +283,16 @@ pub struct AgentRunOutcome {
     pub success: bool,
     pub summary: String,
     pub steps_taken: usize,
-    pending_tasks: Vec<Paused>,
+    pub(crate) pending_tasks: Vec<Paused>,
     /// Active task's done-evidence, restored only when the next
     /// utterance continues this task (same rule as Paused).
-    evidence: agenda::DoneEvidence,
+    pub(crate) evidence: agenda::DoneEvidence,
     /// Zero-retry marks from this run, restored into the next
     /// run's gate when the session resumes: a dispatched Send
     /// must stay dispatched across utterances, not just within
     /// one run invocation.
-    consequential_marks: Vec<(u64, isize)>,
-    cancel_epoch: u64,
+    pub(crate) consequential_marks: Vec<(u64, isize)>,
+    pub(crate) cancel_epoch: u64,
     pub task_record: Option<TaskRecord>,
     pub total_ms: u64,
 }
@@ -245,6 +313,22 @@ pub struct AgentHarness {
     pub context_sync: Option<Arc<dyn Fn(&str, Vec<String>) + Send + Sync>>,
     /// Optional native confirmation hook for consequential actions (e.g. un-bypassable Win32 Confirm dialog).
     pub confirm_handler: Option<ConfirmHandler>,
+    /// Wave-2 mixed-utterance supervisor: at most 5 task segments run
+    /// in parallel, chat on its own lane, one actuator lease. Clones
+    /// share it, so segment sub-harnesses coordinate with each other.
+    pub supervisor: buadive_core::supervisor::Supervisor,
+    /// 0 for a user utterance (segmented first); 1 for a segment
+    /// sub-run, which must never re-segment itself.
+    pub(crate) segment_depth: u8,
+    /// Route already decided by the segmenter for a sub-run; skips
+    /// the intent brain so a task segment cannot be reclassified.
+    pub(crate) pre_routed_route: Option<buadive_core::BrainRoute>,
+    /// Background context for a segment sub-run's planner prompt
+    /// (chat pieces from the same utterance, recent conversation,
+    /// predecessor/sibling segments). Kept out of the goal text:
+    /// the goal drives routing, local reflex and captions, and
+    /// context folded into it would be executed as instruction.
+    pub(crate) prompt_context: Option<String>,
 }
 
 /// Confirmation dialogs are a single shared surface: serialize every
@@ -510,7 +594,7 @@ fn commit_reflex_step(
 /// newest 14 turns at every push site, not only on one exit path,
 /// so a continuous run's history (and every clone of it) stays
 /// bounded however the run ends.
-fn push_history_turn(history: &mut Vec<SessionTurn>, turn: SessionTurn) {
+pub(crate) fn push_history_turn(history: &mut Vec<SessionTurn>, turn: SessionTurn) {
     history.push(turn);
     if history.len() > 14 {
         let drop_n = history.len() - 14;
@@ -562,6 +646,10 @@ impl AgentHarness {
             observer: crate::observer::ObservationRing::new(),
             context_sync: None,
             confirm_handler: None,
+            supervisor: buadive_core::supervisor::Supervisor::new(),
+            segment_depth: 0,
+            pre_routed_route: None,
+            prompt_context: None,
         }
     }
 
@@ -694,6 +782,12 @@ impl AgentHarness {
         self.live_status.read().clone()
     }
 
+    /// Cheap running check: `status()` clones every caption/
+    /// history string, and poll loops called it just for this bool.
+    pub fn is_running(&self) -> bool {
+        self.live_status.read().running
+    }
+
     pub fn set_status_text(&self, text: impl Into<String>) {
         self.live_status.write().status_text = buadive_core::redact_secrets(&text.into());
     }
@@ -738,6 +832,46 @@ impl AgentHarness {
     ) -> Result<AgentRunOutcome> {
         let started = Instant::now();
         input.text = input.text.trim().to_string();
+        // Wave 2: a final utterance is segmented first (chat/task/
+        // steer/control pieces, tasks in parallel under the
+        // supervisor). `None` = segmenter untrusted or a shape the
+        // single-run path owns (pending-task steer/control,
+        // screen-chat): fall through to the existing triple brain.
+        if self.segment_depth == 0
+            && input.is_final
+            && pinned_hwnd.is_none()
+            && input.signal != buadive_core::SteerSignal::DirectLocal
+            && !input.text.is_empty()
+        {
+            let mut fallback_route = None;
+            if let Some(outcome) = self
+                .run_segmented(&input, &cfg, resume.cloned(), steer_rx, &mut fallback_route)
+                .await
+            {
+                return outcome;
+            }
+            if let Some(route) = fallback_route {
+                // Segmenter already paid the router call; do not pay
+                // the intent brain again on the delegate path.
+                let mut delegated = self.clone();
+                delegated.pre_routed_route = Some(route);
+                return delegated
+                    .run_single(input, cfg, pinned_hwnd, resume, steer_rx, started)
+                    .await;
+            }
+        }
+        self.run_single(input, cfg, pinned_hwnd, resume, steer_rx, started).await
+    }
+
+    /// The single-run triple-brain path. Segment sub-runs call this
+    /// directly (pre-routed, depth 1) so they never re-segment and
+    /// the future types stay acyclic for supervisor spawning.
+    pub(crate) async fn run_single(
+        &self, mut input: SteerEvent, cfg: AppConfig, pinned_hwnd: Option<isize>,
+        resume: Option<&AgentRunOutcome>, steer_rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+        started: Instant,
+    ) -> Result<AgentRunOutcome> {
+        input.text = input.text.trim().to_string();
         {
             let mut status = self.live_status.write();
             anyhow::ensure!(!status.running, "Another task is already active");
@@ -760,6 +894,10 @@ impl AgentHarness {
             status.tool_caption = None;
             status.action_flash = None;
             status.output_updated_at = None;
+            // A single run owns the notch alone; parallel chips
+            // from a previous segmented run must not linger. (A
+            // segment sub-run's own status starts empty anyway.)
+            status.task_chips.clear();
         }
         // RAII guard guarantees `live_status.running` ALWAYS resets to `false` and any open
         // D4.0 attempt span is closed explicitly as `Incomplete` on ANY early return, error,
@@ -862,6 +1000,118 @@ impl AgentHarness {
         };
         self.traces.push_event(&run_id, event);
 
+        // Triple brain. Brain 1 (intent): one fast LLM turn, effort None,
+        // tiny structured prompt, classifies chat/task/steer/control/
+        // unclear. Brain 2 (chat): plain-text reply, no tools. Brain 3
+        // (planner): the desktop agent below. No keyword/greeting hardcode
+        // decides the lane; if brain 1 times out or errors, policy falls
+        // back to the fail-closed heuristic. Partials and DirectLocal
+        // (already acted deterministically) skip brain 1.
+        let has_pending = resume.is_some_and(|p| !p.pending_tasks.is_empty());
+        let verdict = if self.pre_routed_route.is_some() {
+            None
+        } else if input.is_final
+            && pinned_hwnd.is_none()
+            && input.signal != buadive_core::SteerSignal::DirectLocal
+            && !input.text.trim().is_empty()
+        {
+            let account = cfg.account_id(&cfg.provider);
+            let providers = self.providers.for_account(account)
+                .with_cli_isolation(cfg.cli_isolation_enabled());
+            let req = TurnRequest {
+                system_prompt: buadive_core::intent_brain_system_prompt().into(),
+                prompt: buadive_core::intent_brain_user_prompt(
+                    &input.text, has_pending,
+                    resume.and_then(|p| p.history.last()).map(|t| t.goal.as_str())),
+                images: Vec::new(),
+                model: cfg.model.clone(),
+                effort: buadive_core::ReasoningEffort::None,
+                codex_fast: false,
+                new_session: true,
+            };
+            let turn = providers.send_turn(&cfg.provider, cfg.api(), &req, None);
+            let result = tokio::select! {
+                biased;
+                _ = self.hub.cancelled() => None,
+                r = tokio::time::timeout(Duration::from_secs(6), turn) => Some(r),
+            };
+            match result {
+                Some(Ok(Ok(resp))) => buadive_core::parse_intent_verdict(&strip_think_blocks(&resp.raw_text)),
+                _ => None,
+            }
+        } else { None };
+        let route = self.pre_routed_route.unwrap_or_else(|| buadive_core::decide_route(verdict, input.intent(), has_pending));
+        let route_needs_screen = verdict.is_some_and(|v| v.needs_screen)
+            || buadive_core::chat_needs_screen(&input.text);
+        self.traces.push_event(&run_id, TraceEvent::new(offset,
+            TraceEventKind::LocalDecision, "Intent brain",
+            format!("route={route:?} verdict={verdict:?} fallback={:?}", input.intent())));
+
+        // Brain 2 (chat): never pays for UIA capture, DOM prompt, tool
+        // contract, thinking, or planner retries. ONE text-only turn,
+        // effort None, hard 15s bound, error surfaced honestly.
+        if input.is_final
+            && pinned_hwnd.is_none()
+            && route == buadive_core::BrainRoute::Chat
+            && !route_needs_screen
+            && !has_pending
+        {
+            let history: Vec<SessionTurn> = resume.map(|p| p.history.clone()).unwrap_or_default();
+            let (summary, success) = self.chat_brain_reply(&cfg, &history, &input.text, true, None).await;
+            let used_provider = true;
+            let total_ms = started.elapsed().as_millis() as u64;
+            self.traces.finish_attempt(&run_id, attempt_id,
+                if self.hub.is_cancelled() { AttemptOutcome::Cancelled }
+                else if success { AttemptOutcome::Completed } else { AttemptOutcome::Failed },
+                total_ms, Some(summary.clone()));
+            self.traces.finish_run(&run_id, success, &summary);
+            {
+                let mut st = self.live_status.write();
+                st.running = false;
+                st.activity = Activity::Idle;
+                st.draft_text.clear();
+                st.thinking_text.clear();
+                st.publish_reply(&summary);
+                st.status_text = if success {
+                    format!("Done ({}ms): {}", total_ms, buadive_core::redact_secrets(&summary))
+                } else {
+                    buadive_core::redact_secrets(&summary)
+                };
+            }
+            if !input.text.trim().is_empty() && success {
+                self.executor.memory.append_session_turn(&input.text, &summary);
+            }
+            self.traces.push_event(&run_id, TraceEvent::new(offset,
+                TraceEventKind::StatusUpdate, "Ready", "").with_duration(total_ms));
+            let mut history = resume.map(|p| p.history.clone()).unwrap_or_default();
+            let mut total_history_turns = resume.map_or(0, |p| p.total_history_turns);
+            if success {
+                push_history_turn(&mut history, SessionTurn { goal: input.text.clone(), summary: summary.clone() });
+                total_history_turns += 1;
+            }
+            return Ok(AgentRunOutcome {
+                latest_input: input,
+                run_id,
+                used_provider,
+                provider_turns_in_session: if used_provider { 1 } else { 0 },
+                model_signature: format!("{}:{}:none:{:?}", cfg.provider.id(), cfg.model, cfg.account_id(&cfg.provider)),
+                model_label: cfg.model_pill_label(),
+                history,
+                total_history_turns,
+                compacted: resume.and_then(|p| p.compacted.clone()),
+                recent_actions: Vec::new(),
+                success,
+                summary,
+                steps_taken: 0,
+                pending_tasks: resume.map(|p| p.pending_tasks.clone()).unwrap_or_default(),
+                evidence: resume.map(|p| p.evidence.clone()).unwrap_or_default(),
+                consequential_marks: resume.map(|p| p.consequential_marks.clone()).unwrap_or_default(),
+                task_record: resume.and_then(|p| p.task_record.clone()),
+                total_ms,
+                cancel_epoch: self.hub.cancel_epoch(),
+            });
+        }
+
         // Capture initial foreground (or pinned sandbox) UIA DOM (reusing fresh SessionPreparer cache!)
         // Race against `hub.cancelled()` so pressing Stop during a heavy browser UIA scan aborts in <1ms!
         let mut last_snap: Option<UiSnapshot> = match pinned_hwnd {
@@ -881,11 +1131,21 @@ impl AgentHarness {
             }
             None => match self.preparer.fresh_snapshot(Duration::from_millis(350)) {
                 Some(cached) => Some(cached),
-                None => tokio::select! {
-                    biased;
-                    _ = self.hub.cancelled() => None,
-                    snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
-                },
+                None => {
+                    let snap = tokio::select! {
+                        biased;
+                        _ = self.hub.cancelled() => None,
+                        snap = self.executor.uia.snapshot_foreground(90) => snap.ok(),
+                    };
+                    // Share with parallel segment siblings via
+                    // the preparer cache: the next sub-run to
+                    // start reuses this walk instead of queueing
+                    // another serial one on the UIA worker.
+                    if let Some(ref snap) = snap {
+                        self.preparer.store_snapshot(snap.clone());
+                    }
+                    snap
+                }
             },
         };
 
@@ -931,6 +1191,8 @@ impl AgentHarness {
             });
         }
         let mut exec_gate = ExecutionGate::new();
+        exec_gate.set_chat_only(route == buadive_core::BrainRoute::Chat);
+        exec_gate.set_allow_self(pinned_hwnd.is_some());
         if let Some(prev) = resume.filter(|prev| prev.run_id == run_id) {
             exec_gate.restore_consequential_marks(&prev.consequential_marks);
         }
@@ -3083,6 +3345,21 @@ impl AgentHarness {
                     turn_prompt.push_str(&session_mem);
                 }
             }
+            // Segment sub-run context (chat pieces, recent
+            // conversation, predecessor/siblings): first turn and
+            // every fresh provider session, like session memory —
+            // a rollover must not silently lose why the task was
+            // phrased the way it was.
+            if round == 1 || needs_session {
+                if let Some(context) = self.prompt_context.as_deref()
+                    .filter(|c| !c.trim().is_empty())
+                {
+                    turn_prompt.push_str(context);
+                    if !context.ends_with('\n') {
+                        turn_prompt.push('\n');
+                    }
+                }
+            }
             if let Some(prev) = continuation.filter(|prev| prev.success && input.extends(&prev.latest_input)) {
                 turn_prompt.push_str(&format!(
                     "Already executed during this sentence: {}. Continue from the current screen without repeating it.\n",
@@ -4663,7 +4940,7 @@ impl AgentHarness {
                                 {
                                     early.failed = true;
                                 }
-                                progress.input_failed(&s_act.step.tool);
+                                progress.input_failed(&s_act.step);
                                 self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::Error,
                                     "Stream action failed", err.to_string())
                                     .with_duration(stream_started.elapsed().as_millis() as u64));
@@ -7026,7 +7303,7 @@ impl AgentHarness {
                                 }
                             }
                             Err(err) => {
-                                progress.input_failed(&planned.tool);
+                                progress.input_failed(&planned);
                                 escalation.record_stuck(strong_model);
                                 self.live_status.write().action_flash = None;
                                 let emsg = format!("Error in {}: {err:#}", planned.tool);
@@ -8596,10 +8873,12 @@ impl Progress {
         changed
     }
 
-    fn input_failed(&mut self, tool: &str) {
+    fn input_failed(&mut self, action: &PlannedStep) {
         self.input_since_capture = false;
-        // Let the planner see the error once, without retrying the input here.
-        if Self::visual_input(tool) && self.idle == 3 && !self.recovery_granted {
+        // Failed actions count as unproven repeats: identical
+        // stale_target clicks must trip repeat_block, not loop forever.
+        self.observe(action, false);
+        if Self::visual_input(&action.tool) && self.idle == 3 && !self.recovery_granted {
             self.recovery_granted = true;
             self.idle -= 1;
         }
@@ -9057,9 +9336,9 @@ mod progress_visual_tests {
             progress.observe_input(&PlannedStep { tool: "screenshot".into(), args }, false, false, Some(frame(20)));
         }
         assert!(!progress.stalled("play"));
-        progress.input_failed("click");
+        progress.input_failed(&PlannedStep{tool:"click".into(),args:serde_json::json!({"id":"e1"})});
         assert!(!progress.stalled("play"));
-        progress.input_failed("click");
+        progress.input_failed(&PlannedStep{tool:"click".into(),args:serde_json::json!({"id":"e1"})});
         let mut stalled = false;
         for _ in 0..8 { if progress.stalled("play") { stalled = true; break; } }
         assert!(stalled);
@@ -9076,6 +9355,25 @@ fn public_plan(raw: &str) -> Option<String> {
 
 /// The text of a top-level `"done"` answer, as far as it has arrived. A `done` step inside a batch
 /// doesn't count: the steps before it haven't run yet.
+/// Drop <think>...</think> a thinking model may inline in chat text.
+pub(crate) fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        match rest.find("<think>") {
+            None => { out.push_str(rest); break; }
+            Some(start) => {
+                out.push_str(&rest[..start]);
+                match rest[start..].find("</think>") {
+                    Some(end) => rest = &rest[start + end + "</think>".len()..],
+                    None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
 fn partial_answer(raw: &str) -> Option<String> {
     let mut rest = raw[raw.find('{')? + 1..].trim_start();
     loop {
