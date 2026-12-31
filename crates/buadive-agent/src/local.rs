@@ -89,13 +89,9 @@ fn command(goal: &str) -> String {
         .replace("play? ", "play ")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn launch(goal: &str) -> Option<(&'static str, Value)> {
-    launch_with_catalog(goal, None)
-}
-
-pub fn launch_with_catalog(goal: &str, apps: Option<&AppCatalog>) -> Option<(&'static str, Value)> {
-    launch_with_catalog_state(goal, true, apps)
+    launch_with_catalog_state(goal, true, None)
 }
 
 fn known_site_url(name: &str) -> Option<&'static str> {

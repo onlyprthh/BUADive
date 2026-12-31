@@ -41,6 +41,15 @@ impl SessionPreparer {
             .map(|(_, s)| s.clone())
     }
 
+    /// Whether a cached snapshot is younger than `max_age`,
+    /// without cloning it.
+    pub fn has_fresh_snapshot(&self, max_age: Duration) -> bool {
+        self.cached_snapshot
+            .lock()
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed() <= max_age)
+    }
+
     pub fn store_snapshot(&self, snap: UiSnapshot) {
         *self.cached_snapshot.lock() = Some((Instant::now(), snap));
     }
@@ -168,7 +177,9 @@ mod tests {
                 .title,
             "Calculator"
         );
+        assert!(prep.has_fresh_snapshot(Duration::from_secs(2)));
         prep.invalidate_snapshot();
+        assert!(!prep.has_fresh_snapshot(Duration::from_secs(2)));
         assert!(prep.fresh_snapshot(Duration::from_secs(2)).is_none());
     }
 }
