@@ -151,6 +151,20 @@ pub fn rect(origin: CGPoint, size: CGSize) -> Rect {
     }
 }
 
+/// Topmost accessibility element at a global point, system-wide.
+pub fn element_at_position(x: i32, y: i32) -> Option<Element> {
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(CALL_TIMEOUT_SECS) };
+    let mut out: *const AXUIElement = std::ptr::null();
+    let err = unsafe {
+        system.copy_element_at_position(x as f32, y as f32, NonNull::from(&mut out))
+    };
+    if err != AXError::Success {
+        return None;
+    }
+    NonNull::new(out.cast_mut()).map(|p| unsafe { CFRetained::from_raw(p) })
+}
+
 pub fn window_id(el: &AXUIElement) -> Option<isize> {
     let mut id = 0u32;
     (unsafe { _AXUIElementGetWindow(el, &mut id) } == 0 && id != 0).then_some(id as isize)

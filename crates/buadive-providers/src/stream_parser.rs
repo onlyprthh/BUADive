@@ -798,17 +798,14 @@ const CONSEQUENTIAL_LABELS: &[&str] = &[
     "खरीदें", "खरीदो", "भुगतान करें", "भुगतान", "पोस्ट करें", "प्रकाशित करें", "टिप्पणी करें",
 ];
 
-/// The same for labels that go on: "Send message", "Kup teraz".
-const CONSEQUENTIAL_PREFIXES: &[&str] = &[
-    "send ", "delete ", "buy ", "pay ",
-    // Polish
-    "wyślij ", "opublikuj ", "kup ", "zamawiam ", "zapłać ", "usuń ", "skasuj ",
-    // Romanian, without diacritics
-    "trimite ", "trimiteti ", "publica ", "posteaza ", "cumpara ", "cumparati ", "plateste ", "platiti ",
-    "sterge ", "stergeti ", "elimina ", "eliminati ",
-    // Hindi
-    "भेजें ", "हटाएं ", "मिटाएं ", "खरीदें ", "भुगतान ", "पोस्ट ", "संदेश भेज",
-];
+/// Prefix stems that are not themselves whole labels: "Buy …"
+/// (only "buy now" is a whole label), Hindi verb stems whose
+/// polite form is the label ("पोस्ट करें" / "संदेश भेजें").
+/// Every whole label above also matches as a prefix followed by a
+/// space, derived in `is_consequential_label` — the hand-kept
+/// parallel list drifted and missed "Post comment", "Publish
+/// now", "Remove item" and every Romanian/Hindi continuation.
+const CONSEQUENTIAL_PREFIX_STEMS: &[&str] = &["buy ", "पोस्ट ", "संदेश भेज"];
 
 /// Whether a control with this label sends, publishes, buys or deletes something.
 pub fn is_consequential_label(label: &str) -> bool {
@@ -823,7 +820,12 @@ pub fn is_consequential_label(label: &str) -> bool {
     {
         return false;
     }
-    CONSEQUENTIAL_LABELS.contains(&low) || CONSEQUENTIAL_PREFIXES.iter().any(|p| low.starts_with(p))
+    CONSEQUENTIAL_LABELS.contains(&low)
+        || CONSEQUENTIAL_LABELS.iter().any(|label| {
+            low.strip_prefix(label)
+                .is_some_and(|rest| rest.starts_with(' '))
+        })
+        || CONSEQUENTIAL_PREFIX_STEMS.iter().any(|p| low.starts_with(p))
 }
 
 /// Whether Enter in a text box with this label sends a message or comment.
@@ -837,30 +839,65 @@ pub fn is_message_field(label: &str) -> bool {
 
 /// Identifies actions that transmit, publish, purchase, or permanently delete so the ExecutionGate
 /// requires explicit authorization and NEVER auto-retries them!
+///
+/// Deterministic in effect, not in planner spelling: every argument
+/// shape and alias the executor accepts (`keys`/`key`/`combo`, string
+/// or array, any modifier order, spacing or case) classifies the
+/// same, exactly as the consent policy judges it. An exact-string
+/// match here let "enter+ctrl" or `{"combo":"ctrl+enter"}` send a
+/// message with no authorization and auto-retry armed.
 pub fn is_consequential_step(tool: &str, args: &Value) -> bool {
     match tool {
-        "click" => args.get("name").and_then(|v| v.as_str()).is_some_and(is_consequential_label),
+        // select/toggle/expand fall back to a plain click when the
+        // control lacks the pattern, so their label is judged too.
+        "click" | "select" | "toggle" | "expand" => {
+            args.get("name").and_then(|v| v.as_str()).is_some_and(is_consequential_label)
+        }
         "type_text" => {
-            // Pressing Enter inside a message/comment composer transmits immediately
-            let enter = args
-                .get("press_enter")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            // Enter inside a message/comment composer transmits
+            // immediately — including a line break typed as Enter.
+            let enter = args.get("press_enter").and_then(|v| v.as_bool()).unwrap_or(false)
+                || args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|t| t.contains(['\n', '\r']));
             enter && args.get("name").and_then(|v| v.as_str()).is_some_and(is_message_field)
         }
-        "hotkey" => {
-            let keys = args
-                .get("keys")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            matches!(
-                keys.as_str(),
-                "ctrl+enter" | "shift+delete" | "cmd+enter" | "cmd+return" | "command+enter" | "cmd+option+delete"
-            )
+        "hotkey" | "press" | "press_key" | "keypress" | "key" => {
+            let parts = hotkey_parts(args);
+            let has = |names: &[&str]| parts.iter().any(|p| names.contains(&p.as_str()));
+            let send = has(&["enter", "return"])
+                && has(&["ctrl", "control", "cmd", "command", "win", "super", "meta", "lwin"]);
+            let permanent_delete = has(&["delete", "del"])
+                && (has(&["shift"])
+                    || (has(&["cmd", "command", "win", "super", "meta", "lwin"])
+                        && has(&["alt", "option", "opt"])));
+            send || permanent_delete
         }
+        // Holding Delete/Backspace deletes for as long as it is held.
+        "hold_key" => hotkey_parts(args)
+            .iter()
+            .any(|p| matches!(p.as_str(), "delete" | "del" | "backspace" | "bksp")),
         _ => false,
     }
+}
+
+/// The key set of a hotkey step in every shape the executor accepts:
+/// `keys`/`key`/`combo`, a "+"-joined string or an array of names,
+/// normalized to trimmed lowercase parts. Order and spacing are
+/// planner spelling, not effect.
+fn hotkey_parts(args: &Value) -> Vec<String> {
+    let val = args.get("keys").or_else(|| args.get("key")).or_else(|| args.get("combo"));
+    let raw: Vec<String> = match val {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(arr)) => arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    };
+    raw.iter()
+        .flat_map(|s| s.split('+'))
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 #[derive(Default)]
@@ -1172,6 +1209,19 @@ mod tests {
         for label in ["", "Cancel", "Sender", "Send to back", "Kupony", "Payment methods"] {
             assert!(!is_consequential_label(label), "{label}");
         }
+        // Every whole label also matches with a continuation: the
+        // hand-kept prefix list missed these exact shapes.
+        for label in [
+            "Post comment", "Publish now", "Remove item", "Remove from cart",
+            "Comment now", "Submit order now", "Buy now please",
+            "Skomentuj teraz", "Comenteaza acum", "Distribuie acum te rog",
+        ] {
+            assert!(is_consequential_label(label), "{label}");
+        }
+        // Word-boundary only: plurals/nouns sharing the stem are not.
+        for label in ["Posts", "Comments", "Removed items", "Publisher", "Postpone"] {
+            assert!(!is_consequential_label(label), "{label}");
+        }
     }
 
     #[test]
@@ -1203,6 +1253,45 @@ mod tests {
             assert!(is_consequential_step("hotkey", &serde_json::json!({"keys": keys})), "{keys}");
         }
         assert!(!is_consequential_step("hotkey", &serde_json::json!({"keys": "cmd+c"})));
+    }
+
+    #[test]
+    fn consequential_policy_is_spelling_invariant() {
+        // Every shape/alias/order the executor accepts classifies
+        // the same; authorization must not depend on planner spelling.
+        for args in [
+            serde_json::json!({"keys": "enter+ctrl"}),
+            serde_json::json!({"keys": "Ctrl + Enter"}),
+            serde_json::json!({"combo": "control+return"}),
+            serde_json::json!({"key": "cmd+enter"}),
+            serde_json::json!({"keys": ["ctrl", "enter"]}),
+            serde_json::json!({"keys": "delete+shift"}),
+            serde_json::json!({"keys": "shift+del"}),
+            serde_json::json!({"keys": "option+cmd+delete"}),
+        ] {
+            assert!(is_consequential_step("hotkey", &args), "{args}");
+        }
+        for args in [
+            serde_json::json!({"keys": "shift+enter"}),
+            serde_json::json!({"keys": "alt+enter"}),
+            serde_json::json!({"keys": "ctrl+shift+c"}),
+            serde_json::json!({"keys": "delete"}),
+        ] {
+            assert!(!is_consequential_step("hotkey", &args), "{args}");
+        }
+        // Click-family fallbacks and typed line breaks send too.
+        assert!(is_consequential_step("toggle", &serde_json::json!({"name": "Send"})));
+        assert!(is_consequential_step("select", &serde_json::json!({"name": "Delete"})));
+        assert!(is_consequential_step(
+            "type_text",
+            &serde_json::json!({"name": "Type a message", "text": "hi\n"})
+        ));
+        assert!(!is_consequential_step(
+            "type_text",
+            &serde_json::json!({"name": "Type a message", "text": "hi"})
+        ));
+        assert!(is_consequential_step("hold_key", &serde_json::json!({"key": "Backspace"})));
+        assert!(!is_consequential_step("hold_key", &serde_json::json!({"key": "a"})));
     }
 
     #[test]

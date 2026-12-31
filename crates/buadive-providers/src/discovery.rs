@@ -864,6 +864,12 @@ pub fn spawn_cli_command(exe: &Path, args: &[&str]) -> Command {
     // Some CLI fallback paths inherit the parent environment directly.
     #[cfg(target_os = "linux")]
     cmd.env_remove("TYPESAFE_API_KEY");
+    // No provider child outlives its owner. Timeout/cancel paths
+    // drop the owning future/client (warm ACP initialize, model
+    // probes, one-shot turns); without this, the spawns that did
+    // not set it at their call site orphaned a live CLI process
+    // holding the account session on every failed connect.
+    cmd.kill_on_drop(true);
     cmd.args(args);
     cmd
 }
@@ -928,6 +934,52 @@ mod tests {
         assert!(cmd.as_std().get_envs().any(|(name, value)| {
             name == "TYPESAFE_API_KEY" && value.is_none()
         }));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn dropping_a_provider_child_kills_it_instead_of_orphaning_it() {
+        // Warm ACP connect drops its client (and child) when
+        // initialize/authenticate times out or the caller cancels,
+        // and the model probes drop theirs the same way. Codex,
+        // Claude and the one-shot runners set kill_on_drop at their
+        // call sites; the ACP/probe spawns did not, so each failed
+        // connect orphaned a live `agy acp`/`opencode acp` process
+        // holding the account session, with its reader/writer tasks
+        // keeping the pipes open forever.
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("buadive-killdrop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let cli = root.join("agy");
+        std::fs::write(&cli, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = spawn_cli_command(&cli, &["acp"]);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        drop(child);
+        let alive = |pid: u32| {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let mut gone = false;
+        for _ in 0..40 {
+            if !alive(pid) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !gone {
+            // Do not leak the sleeper from a failing run.
+            let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(gone, "provider child {pid} survived its owner dropping it");
     }
 
     #[cfg(not(windows))]
