@@ -29,7 +29,13 @@ unsafe extern "system" fn panel_wnd_proc(
 }
 
 /// Must be used only on the thread that created it.
-pub(crate) struct Panel(HWND);
+pub(crate) struct Panel {
+    hwnd: HWND,
+    /// Own-window registry id (self-click guard). Panels are
+    /// click-through, so this never blocks a press; it records
+    /// where our surfaces are for the guard's accounting.
+    reg_id: u64,
+}
 
 impl Panel {
     pub fn new(class: &str, title: &str) -> Result<Self> {
@@ -65,20 +71,27 @@ impl Panel {
             // Keep cursor/annotation overlays visible in screenshots and recordings;
             // WDA_EXCLUDEFROMCAPTURE would hide them from every capture tool, not just ours.
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-            let panel = Self(hwnd);
+            let reg_id = crate::input::register_own_window(
+                &title.to_string(), crate::input::OwnWindowRect::from_xywh(0, 0, 16, 16), false);
+            crate::input::set_own_window_visible(reg_id, false);
+            let panel = Self { hwnd, reg_id };
             panel.raise();
             Ok(panel)
         }
     }
 
     pub fn present(&self, x: i32, y: i32, pixmap: &Pixmap, opacity: f32) {
-        present_layered(self.0, x, y, pixmap, opacity);
+        crate::input::update_own_window_rect(
+            self.reg_id,
+            crate::input::OwnWindowRect::from_xywh(x, y, pixmap.width() as i32, pixmap.height() as i32),
+        );
+        present_layered(self.hwnd, x, y, pixmap, opacity);
     }
 
     pub fn raise(&self) {
         unsafe {
             let _ = SetWindowPos(
-                self.0,
+                self.hwnd,
                 HWND_TOPMOST,
                 0,
                 0,
@@ -90,8 +103,9 @@ impl Panel {
     }
 
     pub fn set_visible(&self, visible: bool) {
+        crate::input::set_own_window_visible(self.reg_id, visible);
         unsafe {
-            let _ = ShowWindow(self.0, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
         if visible {
             // Showing is not enough: another topmost window may have taken
@@ -104,8 +118,9 @@ impl Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
+        crate::input::unregister_own_window(self.reg_id);
         unsafe {
-            let _ = DestroyWindow(self.0);
+            let _ = DestroyWindow(self.hwnd);
         }
     }
 }

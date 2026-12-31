@@ -1,6 +1,5 @@
 pub mod annotate;
 pub mod apps;
-#[cfg(unix)]
 mod caption;
 pub mod clipboard;
 pub mod cv_watch;
@@ -11,7 +10,6 @@ pub mod overlay;
 mod panel;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod panel;
-#[cfg(unix)]
 mod placement;
 pub mod screenshot;
 pub mod som;
@@ -19,7 +17,6 @@ pub mod typography;
 
 pub use annotate::{clear_screen_annotations, show_screen_annotations, AnnotateAck, AnnotationItem};
 pub use apps::{AppCatalog, FileEntry, InstalledApp};
-#[cfg(unix)]
 pub use caption::{clear_caption, reading_time, show_caption, stream_caption};
 pub use clipboard::{
     clipboard_read, clipboard_write_files, clipboard_write_image_file, clipboard_write_image_rgba,
@@ -33,12 +30,14 @@ pub use cv_watch::{
 pub use input::{
     catmull_rom_resample, compute_eased_relative_steps, compute_relative_drag_steps,
     confirm_dialog_hwnd, cursor_pos, cursor_pos_fast, emergency_release_all_inputs,
-    ensure_foreground_pointer_allowed,
-    ensure_not_confirm_dialog, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
+    ensure_foreground_pointer_allowed, ensure_not_confirm_dialog, ensure_point_not_own_window,
+    own_window_at, register_own_window, set_own_window_visible, unregister_own_window,
+    update_own_window_rect, OwnWindowRect, focus_window_by_hwnd, foreground_window_rect, generate_arc_points,
     generate_ellipse_points, generate_star_points, held_inputs_count, hold_key, hover_point,
     is_confirm_dialog_protected, is_synthetic_escape_active, manage_window_hwnd, mouse_click,
     mouse_drag, mouse_drag_cancellable, mouse_drag_drop, mouse_drag_ext, mouse_draw_strokes,
-    mouse_scroll, relative_move, send_hotkey, set_confirm_dialog_hwnd, subdivide_polyline,
+    mouse_scroll, relative_move, send_hotkey, set_confirm_dialog_hwnd, set_realtime_pointer,
+    subdivide_polyline,
     type_unicode_text, BatchCursorScope, DragOptions, EaseCurve, MouseButton, WindowAction,
 };
 pub use lens::{

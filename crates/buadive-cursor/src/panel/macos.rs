@@ -107,6 +107,7 @@ struct Frame {
 
 pub(crate) struct Panel {
     id: u64,
+    reg_id: u64,
     /// Only the newest frame matters when the main thread falls behind.
     next: Arc<Mutex<Option<Frame>>>,
 }
@@ -116,11 +117,15 @@ impl Panel {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let title = title.to_string();
+        let reg_title = title.clone();
         on_main(move |mtm| {
             let panel = new_panel(mtm, &title);
             PANELS.with_borrow_mut(|all| all.insert(id, panel));
         });
-        Ok(Self { id, next: Arc::default() })
+        let reg_id = crate::input::register_own_window(
+            &reg_title, crate::input::OwnWindowRect::from_xywh(0, 0, 16, 16), false);
+        crate::input::set_own_window_visible(reg_id, false);
+        Ok(Self { id, reg_id, next: Arc::default() })
     }
 
     pub fn present(&self, x: i32, y: i32, pixmap: &Pixmap, opacity: f32) {
@@ -129,6 +134,11 @@ impl Panel {
 
     /// `scale` is how many pixels of the pixmap cover one point.
     pub fn present_scaled(&self, x: i32, y: i32, pixmap: &Pixmap, scale: f32, opacity: f32) {
+        let points = |pixels: u32| (pixels as f32 / scale).round() as i32;
+        crate::input::update_own_window_rect(
+            self.reg_id,
+            crate::input::OwnWindowRect::from_xywh(x, y, points(pixmap.width()), points(pixmap.height())),
+        );
         let frame = Frame { x, y, pixmap: pixmap.clone(), scale, opacity };
         if self.next.lock().replace(frame).is_some() {
             return; // The main thread has yet to draw the frame this one replaces.
@@ -148,6 +158,7 @@ impl Panel {
     }
 
     pub fn set_visible(&self, visible: bool) {
+        crate::input::set_own_window_visible(self.reg_id, visible);
         // orderFrontRegardless both shows and raises above other panels.
         self.with(move |panel| if visible { panel.orderFrontRegardless() } else { panel.orderOut(None) });
     }
@@ -165,6 +176,7 @@ impl Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
+        crate::input::unregister_own_window(self.reg_id);
         let id = self.id;
         on_main(move |_| {
             if let Some(panel) = PANELS.with_borrow_mut(|all| all.remove(&id)) {

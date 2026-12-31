@@ -381,13 +381,32 @@ pub fn fit(text: &str, px: f32, font: Option<&Font>, limit: f32) -> String {
         return text.into();
     }
     let ellipsis = measure_text("…", px, font);
+    // Accumulate advances char by char: re-measuring the growing
+    // prefix per char made a long word (a URL, a hash) quadratic.
+    // Arabic shaping (ligatures) is not a per-char sum, so that
+    // path keeps the prefix measure; its words are short.
+    if text.chars().any(is_arabic_base) {
+        let mut last_fit = 0;
+        for (i, ch) in text.char_indices() {
+            let next = i + ch.len_utf8();
+            if measure_text(&text[..next], px, font) + ellipsis > limit {
+                return format!("{}…", text[..last_fit].trim_end());
+            }
+            last_fit = next;
+        }
+        return text.into();
+    }
+    let mut width = 0.0f32;
     let mut last_fit = 0;
     for (i, ch) in text.char_indices() {
-        let next = i + ch.len_utf8();
-        if measure_text(&text[..next], px, font) + ellipsis > limit {
+        width += match font {
+            Some(f) => char_advance(f, ch, px),
+            None => px * 0.55,
+        };
+        if width + ellipsis > limit {
             return format!("{}…", text[..last_fit].trim_end());
         }
-        last_fit = next;
+        last_fit = i + ch.len_utf8();
     }
     text.into()
 }
@@ -498,33 +517,4 @@ mod tests {
         );
         assert!(pixmap.pixels().iter().any(|p| p.alpha() > 200));
     }
-}
-
-/// Text for any background: a contrasting outline keeps it readable without a box behind it.
-/// Position and size are in points.
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_outlined(pixmap: &mut Pixmap, font: &Font, text: &str, px: f32, scale: f32, x: f32, baseline: f32, face: (u8, u8, u8), edge: (u8, u8, u8)) {
-    let (x, y) = ((x * scale) as i32, (baseline * scale) as i32);
-    let radius = (1.6 * scale).round() as i32;
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            if (dx, dy) != (0, 0) && dx * dx + dy * dy <= radius * radius + 1 {
-                draw_text(pixmap, font, text, px * scale, x + dx, y + dy, edge);
-            }
-        }
-    }
-    draw_text(pixmap, font, text, px * scale, x, y, face);
-}
-
-#[cfg(unix)]
-#[test]
-fn outlined_text_has_a_light_face_and_dark_edge_but_no_box() {
-    let mut pixmap = Pixmap::new(200, 60).unwrap();
-    draw_outlined(&mut pixmap, inter(true).unwrap(), "Save", 15., 2., 10., 20., (255, 255, 255), (14, 14, 16));
-    let pixels = pixmap.pixels();
-    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() > 240));
-    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() < 30));
-    let clear = pixels.iter().filter(|p| p.alpha() == 0).count();
-    assert!(clear * 2 > pixels.len(), "only the letters should be drawn");
 }

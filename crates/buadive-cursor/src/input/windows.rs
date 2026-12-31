@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
@@ -72,6 +72,10 @@ fn glide_to(x: i32, y: i32) -> Result<()> {
             let path = glide_path(from, (x, y));
             let metrics = virtual_desktop_metrics();
             for (i, (px, py)) in path.iter().copied().enumerate() {
+                if i > 0 {
+                    // Yield mid-travel if the user grabbed their mouse.
+                    check_glide_human_override(from, (x, y))?;
+                }
                 send_inputs(&[mouse_abs_input_on(metrics, px, py, Default::default())])?;
                 note_synthetic_end(px, py);
                 std::thread::sleep(Duration::from_millis(glide_step_sleep_ms(i, path.len())));
@@ -148,6 +152,26 @@ impl PointerTarget {
                 return Err(anyhow!("Point ({x},{y}) is outside any visible window."));
             }
             let root = GetAncestor(hwnd, GA_ROOT);
+            // Self-click guard, topmost-at-point: WindowFromPoint is
+            // the window that would actually receive the press. If
+            // it belongs to this process (notch, confirm card,
+            // companion) the press is ours to refuse — whatever
+            // window the planner aimed at, and even with no expected
+            // window (expected == 0 used to skip every check). The
+            // sandbox target is a separate process and stays
+            // clickable; click-through panels never appear here
+            // (WS_EX_TRANSPARENT hit-tests through). The registry
+            // check covers surfaces the OS hit test cannot see.
+            super::ensure_point_not_own_window(x, y)?;
+            let mut root_pid = 0u32;
+            GetWindowThreadProcessId(root, Some(&mut root_pid));
+            if root_pid != 0 && root_pid == GetCurrentProcessId() {
+                return Err(anyhow!(
+                    "self_target: point ({x},{y}) is covered by BUA Dive's own window; \
+                     refusing to click our own UI — aim at the target app, or wait for \
+                     the overlay to clear"
+                ));
+            }
             let shell = is_windows_shell_surface(root);
             if expected != 0 {
                 let expected_hwnd = HWND(expected as *mut core::ffi::c_void);
@@ -193,7 +217,7 @@ impl PointerTarget {
 
 /// Re-resolve the press point immediately before a button-down /
 /// wheel dispatch. The pre-glide check goes stale during the visible
-/// glide (~60ms+): a window that moved, closed or was covered in
+/// glide (visible travel + dwell): a window that moved, closed or was covered in
 /// between would otherwise receive the press on whatever now sits at
 /// the point — the duplicate-close-button class. `WindowFromPoint`
 /// is one cheap hit-test, paid once per press, never per glide frame.
@@ -351,7 +375,8 @@ pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> 
     // Visible glide, then paced packets: hover dwell + press hold. One
     // zero-duration teleport packet is dropped by hover-armed controls.
     glide_to(x, y)?;
-    std::thread::sleep(Duration::from_millis(CLICK_HOVER_DWELL_MS));
+    std::thread::sleep(Duration::from_millis(click_hover_dwell_ms()));
+    ensure_pointer_still_at(x, y)?;
     let total = if double { 2 } else { 1 };
     for i in 0..total {
         // A failure after the first click landed must say so: a
@@ -545,6 +570,7 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     let _start = PointerTarget::at(window, fx, fy)?;
     if !use_relative && button == MouseButton::Left {
         let _end = PointerTarget::at(window, tx, ty)?;
+        super::ensure_segment_not_own_window((fx, fy), (tx, ty))?;
     }
     if window != 0 {
         let _ = focus_window_by_hwnd(window);
@@ -754,6 +780,10 @@ pub fn mouse_drag_drop_tracked(
     ty: i32,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<()> {
+    // Drop point + path: press target alone left dropping onto our
+    // own notch/confirm card unchecked.
+    super::ensure_point_not_own_window(tx, ty)?;
+    super::ensure_segment_not_own_window((fx, fy), (tx, ty))?;
     if src_hwnd != 0 {
         let _ = focus_window_by_hwnd(src_hwnd);
         std::thread::sleep(Duration::from_millis(35));
@@ -961,6 +991,10 @@ pub fn draw_paced(
         let last = dense[dense.len() - 1];
         let _ = PointerTarget::at(window, first.0, first.1)
             .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
+        for pair in dense.windows(2) {
+            super::ensure_segment_not_own_window(pair[0], pair[1])
+                .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
+        }
 
         glide_to(first.0, first.1)
             .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;

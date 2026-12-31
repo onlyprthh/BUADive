@@ -32,7 +32,7 @@ pub(super) fn cursor_pos() -> Option<(i32, i32)> {
 }
 
 /// Direct CGEvent location read, no IPC: cheap enough for the few
-/// polls inside one capped (<=55ms) glide window.
+/// polls inside one glide window (fade-in + travel + dwell).
 pub(super) fn cursor_pos_fast() -> Option<(i32, i32)> {
     cursor_pos()
 }
@@ -185,6 +185,10 @@ fn glide_to(x: i32, y: i32) -> Result<()> {
         Some(from) => {
             let path = glide_path(from, (x, y));
             for (i, (px, py)) in path.iter().copied().enumerate() {
+                if i > 0 {
+                    // Yield mid-travel if the user grabbed their mouse.
+                    check_glide_human_override(from, (x, y))?;
+                }
                 move_to(px, py)?;
                 note_synthetic_end(px, py);
                 pause(glide_step_sleep_ms(i, path.len()));
@@ -231,6 +235,14 @@ impl<F: Fn() -> bool> Watch<F> {
 /// The point must hit the observed app, including its popups and menus.
 fn check_target(expected: isize, x: i32, y: i32) -> Result<()> {
     require_access()?;
+    // Self-click guard: registry + topmost-at-point including our
+    // own windows. `window_at` below deliberately ignores own
+    // overlays, which let a press land on the notch while the
+    // check passed against the app underneath.
+    super::ensure_point_not_own_window(x, y)?;
+    if let Some(title) = buadive_uia::blocking_own_window_at(x, y) {
+        bail!("self_target: point ({x},{y}) is covered by BUA Dive's own {title}; refusing to click our own UI");
+    }
     let (id, pid) = buadive_uia::window_at(x, y)
         .ok_or_else(|| anyhow!("Point ({x},{y}) is outside any visible window."))?;
     if expected != 0 && id != expected && buadive_uia::window_pid(expected) != Some(pid) {
@@ -261,7 +273,7 @@ pub fn window_tap(window: isize, x: i32, y: i32) -> Result<()> {
     // as a >40px human mouse move to the override detector.
     let _guard = SyntheticPointerGuard::enter();
     let saved = cursor_pos();
-    let result = mouse_click(window, x, y, false, false);
+    let result = with_realtime_pointer(|| mouse_click(window, x, y, false, false));
     note_synthetic_end(x, y);
     if let (Some((sx, sy)), Some(current)) = (saved, cursor_pos()) {
         if at_synthetic_end(current, (x, y)) {
@@ -280,7 +292,8 @@ pub fn mouse_click(window: isize, x: i32, y: i32, right: bool, double: bool) -> 
     // callers still restore on scope drop.
     let _guard = SyntheticPointerGuard::enter();
     glide_to(x, y)?;
-    pause(CLICK_HOVER_DWELL_MS);
+    pause(click_hover_dwell_ms());
+    ensure_pointer_still_at(x, y)?;
     // Tracked Held press: an up that fails to post can no longer strand
     // a physically held button invisible to emergency Stop.
     let total = if double { 2 } else { 1 };
@@ -342,6 +355,7 @@ pub fn mouse_drag_cancellable<F: Fn() -> bool>(
     check_target(window, fx, fy)?;
     if !relative && button == MouseButton::Left {
         check_target(window, tx, ty)?;
+        super::ensure_segment_not_own_window((fx, fy), (tx, ty))?;
     }
     let keys = match opts.modifiers.map(str::trim).filter(|s| !s.is_empty()) {
         Some(m) => parse_keys(m)?,
@@ -439,6 +453,8 @@ pub fn mouse_drag_drop_tracked(
     ty: i32,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<()> {
+    super::ensure_point_not_own_window(tx, ty)?;
+    super::ensure_segment_not_own_window((fx, fy), (tx, ty))?;
     check_target(src_hwnd, fx, fy)?;
     focus_if_given(src_hwnd);
     let _guard = SyntheticPointerGuard::enter();
@@ -563,6 +579,10 @@ pub fn draw_paced(
         }
         check_target(window, first.0, first.1)
             .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
+        for pair in dense.windows(2) {
+            super::ensure_segment_not_own_window(pair[0], pair[1])
+                .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
+        }
         glide_to(first.0, first.1)
             .map_err(|e| draw_partial_error(drawn, strokes.len(), e))?;
         pause(8);

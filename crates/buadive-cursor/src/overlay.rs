@@ -14,27 +14,122 @@ const TIP: i32 = 40;
 /// out mid-task (the old 1.4s self-fade).
 const IDLE_HOLD: Duration = Duration::from_secs(10);
 const IDLE_FADE: Duration = Duration::from_millis(400);
-/// Hard cap on every cursor glide, whatever duration a caller asks for:
-/// presentation must never lag the action it points at.
-pub const MAX_GLIDE_MS: u64 = 55;
+/// Visible-travel floor/cap for a non-realtime glide. The old 55ms cap
+/// made the ghost effectively teleport (a few presented frames, most
+/// of them still fading in), so the user never saw where it went.
+/// Travel is distance-scaled between these bounds instead: long enough
+/// to follow with the eye, short enough not to stall the action.
+pub const MIN_VISIBLE_GLIDE_MS: u64 = 220;
+pub const MAX_GLIDE_MS: u64 = 450;
+/// Fade-in at the origin, completed BEFORE travel starts: a pointer
+/// that is still materialising while it moves reads as a flicker, not
+/// as something travelling. Skipped when already fully visible.
+pub const GLIDE_FADE_IN_MS: u64 = 90;
+/// Settled dwell at the target (blink/presenting phase) before the
+/// click it points at should fire.
+pub const GLIDE_DWELL_MS: u64 = 140;
+/// Realtime (`duration_ms == 0`) has no travel to veto during, but the
+/// click follows immediately, so the human-override detector still
+/// arms for this short window.
+const REALTIME_OVERRIDE_WINDOW_MS: u64 = 55;
+/// Blink phase while settled/presenting: first blink shortly after
+/// arrival (inside the dwell/ripple, so it is seen before the click),
+/// then periodically while the pointer holds at its target.
+const BLINK_FIRST_DELAY_MS: f32 = 160.;
+const BLINK_DURATION_MS: f32 = 180.;
+const BLINK_PERIOD_MS: f32 = 2_800.;
 
+/// Distance-scaled visible travel time: ~220ms for a short hop,
+/// easing up to the 450ms cap across a full screen. No travel at all
+/// for a target the pointer is already on (fade/blink/dwell still
+/// present it there).
+pub fn visible_travel_ms(distance_px: f64) -> u64 {
+    if !distance_px.is_finite() || distance_px <= 2.0 {
+        return 0;
+    }
+    let scaled = MIN_VISIBLE_GLIDE_MS as f64
+        + (MAX_GLIDE_MS - MIN_VISIBLE_GLIDE_MS) as f64 * (distance_px / 1800.0).sqrt().min(1.0);
+    (scaled.round() as u64).clamp(MIN_VISIBLE_GLIDE_MS, MAX_GLIDE_MS)
+}
+
+/// Normalise a caller's requested glide duration. `0` is realtime and
+/// stays `0` (instant, no travel); any non-zero request is floored to
+/// the visible minimum and capped, so a stale 42/55/180ms request can
+/// no longer make the ghost invisible.
 pub fn capped_glide_ms(duration_ms: u64) -> u64 {
-    duration_ms.min(MAX_GLIDE_MS)
+    if duration_ms == 0 {
+        0
+    } else {
+        duration_ms.clamp(MIN_VISIBLE_GLIDE_MS, MAX_GLIDE_MS)
+    }
+}
+
+/// Travel time for one glide: the distance-scaled visible duration,
+/// or the caller's (normalised) request when that is longer.
+fn travel_duration_ms(requested_ms: u64, distance_px: f64) -> u64 {
+    if requested_ms == 0 || distance_px <= 2.0 {
+        0
+    } else {
+        capped_glide_ms(requested_ms).max(visible_travel_ms(distance_px))
+    }
+}
+
+/// How long a caller should wait after `glide_to` before firing the
+/// action the pointer points at: fade-in, then travel, then the
+/// settled dwell/blink. Realtime waits nothing. (The executor's own
+/// wait is outside this crate; until it adopts this, the real
+/// pointer's visible glide + dwell in `input` covers the remainder,
+/// so the click still lands after the ghost settles.)
+pub fn glide_wait_ms(requested_ms: u64, distance_px: f64) -> u64 {
+    if requested_ms == 0 {
+        0
+    } else {
+        GLIDE_FADE_IN_MS + travel_duration_ms(requested_ms, distance_px) + GLIDE_DWELL_MS
+    }
+}
+
+/// Blink amount (0 = eyes open, 1 = eyes closed) `settled_ms` after
+/// arrival. Smooth in/out so it reads as a blink, not a flicker.
+fn blink_phase(settled_ms: f32) -> f32 {
+    if settled_ms < BLINK_FIRST_DELAY_MS {
+        return 0.;
+    }
+    let cycle = (settled_ms - BLINK_FIRST_DELAY_MS) % BLINK_PERIOD_MS;
+    if cycle >= BLINK_DURATION_MS {
+        0.
+    } else {
+        (std::f32::consts::PI * cycle / BLINK_DURATION_MS).sin()
+    }
+}
+
+/// Milliseconds from `settled_ms` until the next blink starts
+/// (0 while a blink is in progress).
+fn next_blink_delay_ms(settled_ms: f32) -> f32 {
+    if settled_ms < BLINK_FIRST_DELAY_MS {
+        return BLINK_FIRST_DELAY_MS - settled_ms;
+    }
+    let cycle = (settled_ms - BLINK_FIRST_DELAY_MS) % BLINK_PERIOD_MS;
+    if cycle < BLINK_DURATION_MS {
+        0.
+    } else {
+        BLINK_PERIOD_MS - cycle
+    }
 }
 
 /// Human mouse movement (px, Euclidean, cumulative from the glide
 /// baseline) that vetoes a glide: below this is jitter / a hand
-/// resting on the mouse; at or above it inside one capped glide
-/// window the user is deliberately taking the pointer back.
+/// resting on the mouse; at or above it inside one glide window
+/// (fade-in + travel + dwell) the user is deliberately taking the
+/// pointer back.
 pub const HUMAN_OVERRIDE_MIN_PX: i64 = 40;
 /// Poll cadence while a glide window is armed. The overlay already
 /// presents at ~72Hz during motion; this only caps the recv timeout
-/// so a settled ghost (short hop, motion done in 16ms of a 55ms
-/// window) still polls until the window closes.
+/// so a settled ghost (already at its target, presenting through the
+/// dwell) still polls until the window closes.
 const HUMAN_OVERRIDE_POLL: Duration = Duration::from_millis(8);
 
 /// "Mouse override" detector: armed ONLY by a GlideTo command, for
-/// exactly that glide's capped window. Follow (submitted gesture
+/// exactly that glide's presentation window. Follow (submitted gesture
 /// samples), Trace (annotation ink), Hide, idle and every other
 /// state are disarmed — the physical pointer is legitimately
 /// travelling or the user's own during those, and cancelling there
@@ -72,8 +167,11 @@ impl HumanOverrideDetector {
         }
     }
 
-    /// Arm for one glide. Zero duration has no window to veto in
-    /// (the click follows immediately), so it disarms.
+    /// Arm for one glide's whole presentation window (fade-in +
+    /// travel + dwell, as computed by `PointerMotion`). Zero
+    /// duration is realtime: no travel, but the click follows
+    /// immediately and the user grabbing the mouse must still win,
+    /// so it arms the short realtime veto window instead.
     pub(crate) fn arm(
         &mut self,
         now: Instant,
@@ -81,8 +179,14 @@ impl HumanOverrideDetector {
         pos: Option<(i32, i32)>,
         generation: u64,
     ) {
-        let duration_ms = capped_glide_ms(duration_ms);
-        if !self.enabled || duration_ms == 0 {
+        // Bound the window to the longest presentation this crate can
+        // produce, whatever a caller asks for.
+        let duration_ms = if duration_ms == 0 {
+            REALTIME_OVERRIDE_WINDOW_MS
+        } else {
+            duration_ms.min(MAX_GLIDE_MS + GLIDE_FADE_IN_MS + GLIDE_DWELL_MS)
+        };
+        if !self.enabled {
             self.disarm();
             return;
         }
@@ -213,6 +317,14 @@ enum CursorCmd {
         y: i32,
         duration_ms: u64,
         ripple: bool,
+        /// Where the ghost fades in before travelling when it has no
+        /// visible position of its own: the real pointer's position at
+        /// the call, so it materialises where the user's mouse is and
+        /// visibly travels from there instead of popping in at the
+        /// target. `None` in pointer-independent mode (a cue there
+        /// must not imply the user's mouse is involved), in realtime,
+        /// or when the pointer position is unreadable.
+        origin: Option<(i32, i32)>,
         /// Human-override baseline sampled at the glide_to call, not
         /// when the loop drains the queue: movement between call and
         /// drain is exactly the veto this exists to catch. `None`
@@ -287,13 +399,27 @@ impl CursorAnimator {
             self.hub.request_cancel();
             return false;
         }
-        let override_baseline = (self.human_override && !pointer_independent).then(|| {
+        // Realtime is signalled only through this duration (0), and
+        // the real pointer's glide in `input` has no mode parameter:
+        // publish it there so a realtime click's pointer does not pay
+        // the visible-travel pacing, and a visible glide's does.
+        // Pointer-independent cues never move the real pointer, so
+        // they must not flip its mode either.
+        if !pointer_independent {
+            crate::input::set_realtime_pointer(duration_ms == 0);
+        }
+        let snapshot = (!pointer_independent).then(|| {
             // Bracketed snapshot: a synthetic gesture completing
             // during the position read must not pair the stale
             // position with the post-gesture generation.
             let (pos, _active, generation) = crate::input::pointer_snapshot();
             (Instant::now(), pos, generation)
         });
+        let override_baseline = if self.human_override { snapshot } else { None };
+        let origin = match snapshot {
+            Some((_, pos, _)) if duration_ms > 0 => pos,
+            _ => None,
+        };
         // A dead loop (panel creation failed, thread ended) must not
         // report a glide that will never present or poll for human
         // override: the caller waits on this answer before clicking.
@@ -303,6 +429,7 @@ impl CursorAnimator {
                 y,
                 duration_ms: capped_glide_ms(duration_ms),
                 ripple,
+                origin,
                 override_baseline,
             })
             .is_ok()
@@ -454,9 +581,14 @@ struct Motion {
     from: Point,
     to: Point,
     velocity: Point,
+    /// Total presentation: fade-in phase + travel phase.
     duration: f32,
+    /// Leading phase spent fading in at `from` before travel starts.
+    fade_ms: f32,
     ripple: bool,
     tracking: bool,
+    /// Realtime glide: instant, no fade/travel/dwell presentation.
+    realtime: bool,
     initial_alpha: f32,
 }
 
@@ -465,18 +597,25 @@ struct Sample {
     velocity: Point,
     pulse: f32,
     alpha: f32,
+    /// Eye-blink amount while settled/presenting (0 while travelling).
+    blink: f32,
 }
 
 impl Motion {
     fn sample(&self, now: Instant) -> Sample {
         let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
-        let t = (ms / self.duration).min(1.);
+        let travel = (self.duration - self.fade_ms).max(1.);
+        // Travel clock starts only once the fade-in completes: the
+        // pointer materialises at its origin first, then moves.
+        let t = ((ms - self.fade_ms) / travel).clamp(0., 1.);
         let (dx, dy) = (self.to.0 - self.from.0, self.to.1 - self.from.1);
         // Cubic Hermite interpolation carries momentum through a change of target.
         // The perpendicular offset and its slope both vanish at each end.
+        // Smoothstep easing: gentle departure and arrival, so the eye
+        // can pick the pointer up and see where it settles.
         let u = t * t * (3. - 2. * t);
-        let du = 6. * t * (1. - t) / self.duration;
-        let carry = t * (1. - t).powi(2) * self.duration;
+        let du = 6. * t * (1. - t) / travel;
+        let carry = t * (1. - t).powi(2) * travel;
         let dc = (1. - t) * (1. - 3. * t);
         let arc = if self.tracking {
             0.
@@ -484,16 +623,26 @@ impl Motion {
             16. * 0.07f32.min(42. / dx.hypot(dy).max(1.))
         };
         let bend = arc * t * t * (1. - t).powi(2);
-        let db = 2. * arc * t * (1. - t) * (1. - 2. * t) / self.duration;
+        let db = 2. * arc * t * (1. - t) * (1. - 2. * t) / travel;
         let (vx, vy) = self.velocity;
         let arrival = ms - self.duration;
-        let fade_in = self.initial_alpha + (1. - self.initial_alpha) * (ms / 65.).min(1.);
+        let fade_t = if self.fade_ms > 0. {
+            (ms / self.fade_ms).min(1.)
+        } else {
+            1.
+        };
+        let fade_eased = fade_t * fade_t * (3. - 2. * fade_t);
+        let fade_in = self.initial_alpha + (1. - self.initial_alpha) * fade_eased;
         Sample {
             pos: (
                 self.from.0 + dx * u + vx * carry - dy * bend,
                 self.from.1 + dy * u + vy * carry + dx * bend,
             ),
-            velocity: (dx * du + vx * dc - dy * db, dy * du + vy * dc + dx * db),
+            velocity: if ms < self.fade_ms {
+                (0., 0.) // still materialising at the origin
+            } else {
+                (dx * du + vx * dc - dy * db, dy * du + vy * dc + dx * db)
+            },
             pulse: if self.ripple {
                 (arrival / 310.).clamp(0., 1.)
             } else {
@@ -503,6 +652,7 @@ impl Motion {
             // 1.4s decay made the pointer vanish mid-task while the agent
             // was still working (screenshot + model round-trip).
             alpha: fade_in,
+            blink: if self.tracking { 0. } else { blink_phase(arrival) },
         }
     }
 }
@@ -519,50 +669,109 @@ pub struct PointerMotion {
 
 impl PointerMotion {
     pub fn target(&mut self, now: Instant, x: i32, y: i32, ms: u64, ripple: bool) {
-        self.retarget(now, (x as f32, y as f32), ms, ripple, false);
+        self.retarget(now, (x as f32, y as f32), ms, ripple, false, None);
     }
 
-    fn retarget(&mut self, now: Instant, to: Point, ms: u64, ripple: bool, tracking: bool) {
+    /// Glide target with a fade-in origin (the real pointer's
+    /// position) for when the ghost has no visible position of its
+    /// own: it materialises there, then travels visibly to the target.
+    pub(crate) fn target_from(
+        &mut self,
+        now: Instant,
+        x: i32,
+        y: i32,
+        ms: u64,
+        ripple: bool,
+        origin: Option<(i32, i32)>,
+    ) {
+        self.retarget(
+            now,
+            (x as f32, y as f32),
+            ms,
+            ripple,
+            false,
+            origin.map(|(ox, oy)| (ox as f32, oy as f32)),
+        );
+    }
+
+    fn retarget(
+        &mut self,
+        now: Instant,
+        to: Point,
+        ms: u64,
+        ripple: bool,
+        tracking: bool,
+        origin: Option<Point>,
+    ) {
         self.idle_fade = None;
         let current = self.sample(now);
         self.ink.clear();
         let previous = self
             .last
             .filter(|(_, at)| now.saturating_duration_since(*at) < Duration::from_secs(5));
-        let from = current
-            .as_ref()
-            .filter(|s| s.alpha > 0.)
-            .map(|s| s.pos)
-            .or_else(|| previous.map(|(pt, _)| pt))
-            .unwrap_or(to);
+        let realtime = ms == 0 && !tracking;
+        // Realtime pops straight to the target: no origin, no travel.
+        let from = if realtime {
+            to
+        } else {
+            current
+                .as_ref()
+                .filter(|s| s.alpha > 0.)
+                .map(|s| s.pos)
+                .or_else(|| previous.map(|(pt, _)| pt))
+                .or(origin)
+                .unwrap_or(to)
+        };
         let distance = (to.0 - from.0).hypot(to.1 - from.1);
-        let duration = if distance < 1. || ms == 0 {
-            1.
+        let initial_alpha = current.as_ref().map_or(0., |s| s.alpha);
+        let (duration, fade_ms) = if realtime {
+            // Realtime: instant at the target, no fade/travel phases.
+            (1., 0.)
         } else if tracking {
             // One frame: follow samples are already-submitted gesture
             // points, so a longer smoothing lag trails the real pointer.
-            16.
+            (16., 0.)
         } else {
-            // Arrive within the capped glide the caller waits for. The
-            // old 62-360ms stretch meant the click fired while the
-            // ghost was still travelling — visible-pointer mismatch.
-            let cap = capped_glide_ms(ms) as f32;
-            let scaled = cap * (0.54 + distance.sqrt() / 47.).min(1.0);
-            scaled.clamp(16f32.min(cap), cap)
+            // Fade in at the origin first (only the part not already
+            // visible), then travel for the distance-scaled visible
+            // duration. Already at the target: fade + blink/dwell
+            // present it there, with no fake travel.
+            let fade = GLIDE_FADE_IN_MS as f32 * (1. - initial_alpha).clamp(0., 1.);
+            let travel = travel_duration_ms(ms, distance as f64) as f32;
+            ((fade + travel).max(1.), fade)
         };
         let (vx, vy) = current.as_ref().map_or((0., 0.), |s| s.velocity);
         // Limit overshoot when an abrupt reversal is very close to the old target.
-        let gain = (distance * 1.6 / (duration * vx.hypot(vy)).max(0.001)).min(1.);
+        let travel = (duration - fade_ms).max(1.);
+        let gain = (distance * 1.6 / (travel * vx.hypot(vy)).max(0.001)).min(1.);
         self.motion = Some(Motion {
             start: now,
             from,
             to,
             duration,
+            fade_ms,
             ripple,
             tracking,
-            velocity: (vx * gain, vy * gain),
-            initial_alpha: current.map_or(0., |s| s.alpha),
+            realtime,
+            velocity: if realtime { (0., 0.) } else { (vx * gain, vy * gain) },
+            // Tracking samples are already-submitted gesture points:
+            // present at full alpha immediately, or a follow starting
+            // from hidden would stay invisible (no fade phase).
+            initial_alpha: if realtime || tracking { 1. } else { initial_alpha },
         });
+    }
+
+    /// Whole presentation window a human-override veto must cover:
+    /// fade-in + travel + settled dwell. `0` for realtime (the
+    /// detector substitutes its short realtime window) and when
+    /// there is no glide.
+    fn glide_window_ms(&self) -> u64 {
+        match &self.motion {
+            Some(m) if !m.realtime && !m.tracking => {
+                m.duration.ceil() as u64 + GLIDE_DWELL_MS
+            }
+            _ => 0,
+        }
     }
 
     pub fn trace(&mut self, strokes: Vec<Ink>) {
@@ -571,7 +780,11 @@ impl PointerMotion {
         let (x, y) = ink.sample(0.).1;
         self.target(ink.start, x, y, ink.approach.as_millis() as u64, false);
         if let Some(m) = &mut self.motion {
+            // The pen must arrive exactly when the ink starts: fit
+            // fade-in + travel inside the approach window instead of
+            // letting the fade push arrival past it.
             m.duration = (ink.approach.as_secs_f32() * 1000.).max(1.);
+            m.fade_ms = m.fade_ms.min(m.duration * 0.4);
         }
         self.ink = strokes;
     }
@@ -594,9 +807,11 @@ impl PointerMotion {
                 from: (x as f32, y as f32),
                 to: (tx as f32, ty as f32),
                 duration: ink.approach.as_secs_f32() * 1000.,
+                fade_ms: 0.,
                 velocity: (0., 0.),
                 ripple: false,
                 tracking: false,
+                realtime: false,
                 initial_alpha: 1.,
             };
             return Some(transition.sample(now));
@@ -608,6 +823,7 @@ impl PointerMotion {
             velocity: (0., 0.),
             pulse: 0.,
             alpha: ((0.43 - elapsed) / 0.18).clamp(0., 1.),
+            blink: 0., // drawing, not presenting
         })
     }
 
@@ -632,19 +848,46 @@ impl PointerMotion {
         self.idle_fade.is_some()
     }
 
-    /// Arrived, ripple finished, no ink in progress: the held frame is
-    /// final and the overlay can stop presenting until the next command.
+    /// Arrived, ripple finished, no ink in progress, not mid-blink:
+    /// the held frame is final and the overlay can stop presenting
+    /// until the next command or the next blink (see
+    /// `next_blink_in`, which wakes the loop to present it).
     fn settled(&self, now: Instant) -> bool {
         let Some(m) = &self.motion else { return false };
         if !self.ink.is_empty() {
             return false; // ink pen-lift fade terminates the motion itself
         }
         let arrival_ms = now.saturating_duration_since(m.start).as_secs_f32() * 1000. - m.duration;
-        // Fade-in (65ms) outlasts a capped glide (<=55ms, short hops
-        // ~16ms): settling at arrival froze the held frame at partial
-        // alpha for the whole task. The held frame is final only
-        // once alpha is too.
-        arrival_ms >= if m.ripple { 310. } else { 0. } && m.sample(now).alpha >= 1.
+        // The held frame is final only once alpha is too: settling
+        // during fade-in froze the held pointer at partial alpha for
+        // the whole task. Likewise a blink in progress must keep
+        // presenting or the eyes freeze half-closed.
+        let sample = m.sample(now);
+        arrival_ms >= if m.ripple { 310. } else { 0. }
+            && sample.alpha >= 1.
+            && sample.blink == 0.
+    }
+
+    /// A blink is in progress right now (presenting phase).
+    fn blink_active(&self, now: Instant) -> bool {
+        self.ink.is_empty()
+            && self
+                .motion
+                .as_ref()
+                .is_some_and(|m| !m.tracking && m.sample(now).blink > 0.)
+    }
+
+    /// Time until the next blink starts, so a holding overlay can
+    /// sleep until then instead of presenting at frame rate forever.
+    fn next_blink_in(&self, now: Instant) -> Option<Duration> {
+        let m = self.motion.as_ref()?;
+        if m.tracking || !self.ink.is_empty() || self.fading() {
+            return None;
+        }
+        let settled_ms = now.saturating_duration_since(m.start).as_secs_f32() * 1000. - m.duration;
+        Some(Duration::from_secs_f32(
+            (next_blink_delay_ms(settled_ms) / 1000.).max(0.),
+        ))
     }
 
     pub fn frame(&mut self, now: Instant) -> Option<(i32, i32, Pixmap, f32)> {
@@ -664,7 +907,7 @@ impl PointerMotion {
             return None;
         }
         self.last = Some((sample.pos, now));
-        let frame = pointer_frame(sample.pulse, sample.velocity)?;
+        let frame = pointer_frame(sample.pulse, sample.velocity, sample.blink)?;
         Some((
             sample.pos.0.round() as i32 - TIP,
             sample.pos.1.round() as i32 - TIP,
@@ -722,9 +965,11 @@ fn overlay_loop(
         } else if pointer.motion.is_some() && !holding {
             next_frame.saturating_duration_since(now)
         } else if holding && !pointer.fading() {
-            // Wake at the idle deadline to start the fade.
-            (last_activity + IDLE_HOLD)
-                .saturating_duration_since(now)
+            // Wake at the idle deadline to start the fade, or at the
+            // next blink to present it, whichever comes first.
+            let idle_in = (last_activity + IDLE_HOLD).saturating_duration_since(now);
+            idle_in
+                .min(pointer.next_blink_in(now).unwrap_or(idle_in))
                 .min(Duration::from_millis(100))
         } else {
             Duration::from_millis(100)
@@ -760,16 +1005,28 @@ fn overlay_loop(
                             y,
                             duration_ms,
                             ripple,
+                            origin,
                             override_baseline,
                         } => {
-                            // GlideTo is the only arming command, with
-                            // the baseline/window from the call site.
+                            pointer.target_from(
+                                Instant::now(),
+                                x,
+                                y,
+                                duration_ms,
+                                ripple,
+                                origin,
+                            );
+                            // GlideTo is the only arming command. The
+                            // baseline is from the call site; the
+                            // window is the whole presentation just
+                            // computed (fade-in + travel + dwell), so
+                            // a veto anywhere in it cancels before
+                            // the click.
                             match override_baseline {
                                 Some((armed_at, baseline, generation)) => override_detector
-                                    .arm(armed_at, duration_ms, baseline, generation),
+                                    .arm(armed_at, pointer.glide_window_ms(), baseline, generation),
                                 None => override_detector.disarm(),
                             }
-                            pointer.target(Instant::now(), x, y, duration_ms, ripple);
                             raise_pending = true;
                             pending = None;
                             holding = false;
@@ -859,12 +1116,18 @@ fn overlay_loop(
             holding = false;
             next_frame = now;
         }
+        if holding && pointer.blink_active(now) {
+            // Blink phase while settled/presenting: resume presenting
+            // for the blink, then `settled` re-holds the frame.
+            holding = false;
+            next_frame = now;
+        }
         if (pointer.motion.is_some() && !holding) || pending.is_some() {
             if now < next_frame {
                 continue;
             }
             if let Some(target) = pending.take() {
-                pointer.retarget(now, target, 0, false, true);
+                pointer.retarget(now, target, 0, false, true, None);
             }
             if let Some((x, y, frame, alpha)) = pointer.frame(now) {
                 panel.present(x, y, &frame, alpha);
@@ -888,33 +1151,106 @@ fn overlay_loop(
 }
 
 #[test]
-fn glide_motion_arrives_within_the_capped_wait() {
-    // The executor waits capped_glide_ms before clicking; the ghost
-    // must have arrived by then at any distance, or the click fires
-    // while the visible pointer is still travelling.
+fn glide_travel_is_visible_distance_scaled_and_arrives_by_the_wait() {
+    // The old 55ms cap made the ghost teleport: at any non-realtime
+    // request it now fades in at the origin, travels 220-450ms
+    // (distance-scaled, eased), and has arrived by glide_wait_ms
+    // minus the settled dwell.
     let start = Instant::now();
     for (ms, x, y) in [(55, 1900, 1000), (180, 1900, 1000), (55, 120, 90), (30, 800, 600)] {
         let mut p = PointerMotion::default();
-        p.target(start, 0, 0, ms, true);
-        let _ = p.frame(start); // presented at the origin
-        p.target(start, x, y, ms, true);
+        p.target_from(start, x, y, ms, true, Some((0, 0)));
         let m = p.motion.as_ref().unwrap();
+        let travel = m.duration - m.fade_ms;
         assert!(
-            m.duration <= capped_glide_ms(ms) as f32,
-            "ms={ms} duration={} exceeds the waited cap",
-            m.duration
+            (MIN_VISIBLE_GLIDE_MS as f32..=MAX_GLIDE_MS as f32).contains(&travel),
+            "ms={ms} travel={travel} outside the visible band"
         );
-        assert_eq!(m.sample(start + Duration::from_millis(capped_glide_ms(ms))).pos, (x as f32, y as f32));
+        assert_eq!(m.fade_ms, GLIDE_FADE_IN_MS as f32, "fade-in before travel");
+        // Still at the origin, materialising, halfway through the fade.
+        let fading = m.sample(start + Duration::from_millis(GLIDE_FADE_IN_MS / 2));
+        assert_eq!(fading.pos, (0., 0.));
+        assert!(fading.alpha > 0. && fading.alpha < 1.);
+        // Not arrived at the old 55ms cap, arrived by fade+travel.
+        assert_ne!(m.sample(start + Duration::from_millis(55)).pos, (x as f32, y as f32));
+        let dist = (x as f64).hypot(y as f64);
+        let arrived = glide_wait_ms(ms, dist) - GLIDE_DWELL_MS;
+        assert_eq!(
+            m.sample(start + Duration::from_millis(arrived)).pos,
+            (x as f32, y as f32),
+            "ms={ms} must arrive by the waited presentation"
+        );
+        assert_eq!(p.glide_window_ms(), arrived + GLIDE_DWELL_MS);
     }
+    // Longer distance, longer travel; both inside the band.
+    assert!(visible_travel_ms(100.) < visible_travel_ms(600.));
+    assert!(visible_travel_ms(600.) < visible_travel_ms(1800.));
+    assert_eq!(visible_travel_ms(1800.), MAX_GLIDE_MS);
+    assert_eq!(visible_travel_ms(100_000.), MAX_GLIDE_MS);
+    assert!(visible_travel_ms(10.) >= MIN_VISIBLE_GLIDE_MS);
+    assert_eq!(visible_travel_ms(0.), 0, "already there: no fake travel");
+    assert_eq!(visible_travel_ms(f64::NAN), 0);
 }
 
 #[test]
-fn glide_duration_is_capped_at_55ms() {
-    assert_eq!(capped_glide_ms(0), 0);
-    assert_eq!(capped_glide_ms(42), 42);
-    assert_eq!(capped_glide_ms(55), 55);
-    assert_eq!(capped_glide_ms(180), 55);
-    assert_eq!(capped_glide_ms(10_000), 55);
+fn glide_duration_is_floored_visible_and_realtime_stays_zero() {
+    assert_eq!(capped_glide_ms(0), 0, "realtime is instant");
+    assert_eq!(capped_glide_ms(42), MIN_VISIBLE_GLIDE_MS);
+    assert_eq!(capped_glide_ms(55), MIN_VISIBLE_GLIDE_MS);
+    assert_eq!(capped_glide_ms(180), MIN_VISIBLE_GLIDE_MS);
+    assert_eq!(capped_glide_ms(330), 330);
+    assert_eq!(capped_glide_ms(10_000), MAX_GLIDE_MS);
+    assert_eq!(glide_wait_ms(0, 1900.), 0, "realtime waits nothing");
+    assert_eq!(
+        glide_wait_ms(180, 0.),
+        GLIDE_FADE_IN_MS + GLIDE_DWELL_MS,
+        "already at target still fades in and dwells/blinks"
+    );
+}
+
+#[test]
+fn realtime_glide_is_instant_and_already_visible_glide_skips_fade() {
+    let start = Instant::now();
+    let mut p = PointerMotion::default();
+    p.target_from(start, 900, 700, 0, true, Some((0, 0)));
+    let m = p.motion.as_ref().unwrap();
+    assert_eq!(m.sample(start).pos, (900., 700.));
+    assert_eq!(m.sample(start).alpha, 1.);
+    assert_eq!(p.glide_window_ms(), 0, "realtime arms only the short veto");
+    // A redirect while fully visible travels immediately: the fade-in
+    // phase is only for materialising, not a tax on every glide.
+    p.target(start + Duration::from_millis(10), 100, 100, 180, false);
+    let m = p.motion.as_ref().unwrap();
+    assert_eq!(m.fade_ms, 0.);
+    assert!(m.duration >= MIN_VISIBLE_GLIDE_MS as f32);
+}
+
+#[test]
+fn settled_pointer_blinks_while_presenting() {
+    let start = Instant::now();
+    let mut p = PointerMotion::default();
+    p.target_from(start, 1000, 0, 180, false, Some((0, 0)));
+    let arrival = start + Duration::from_millis(p.motion.as_ref().unwrap().duration as u64);
+    // Eyes open on arrival, blinking inside the dwell/presenting
+    // phase, open again after, and periodically while holding.
+    assert_eq!(p.motion.as_ref().unwrap().sample(arrival).blink, 0.);
+    assert!(p.settled(arrival));
+    let blink_at = arrival + Duration::from_millis(250);
+    assert!(p.motion.as_ref().unwrap().sample(blink_at).blink > 0.5);
+    assert!(p.blink_active(blink_at));
+    assert!(!p.settled(blink_at), "mid-blink must keep presenting");
+    let after = arrival + Duration::from_millis(600);
+    assert_eq!(p.motion.as_ref().unwrap().sample(after).blink, 0.);
+    assert!(p.settled(after));
+    assert!(p.next_blink_in(after).unwrap() > Duration::from_secs(1));
+    let next_cycle = arrival + Duration::from_millis(250 + 2800);
+    assert!(p.motion.as_ref().unwrap().sample(next_cycle).blink > 0.5);
+    // The blink is drawn, not just sampled: closed-eye frame differs.
+    let open = pointer_frame(0., (0., 0.), 0.).unwrap();
+    let closed = pointer_frame(0., (0., 0.), 1.).unwrap();
+    assert_ne!(open.data(), closed.data());
+    // No blink while travelling.
+    assert_eq!(p.motion.as_ref().unwrap().sample(start + Duration::from_millis(200)).blink, 0.);
 }
 
 #[test]
@@ -925,8 +1261,10 @@ fn glide_reaches_target_before_pulse_and_holds_without_self_fade() {
         from: (10., 20.),
         to: (-600., 90.),
         duration: 180.,
+        fade_ms: 0.,
         ripple: true,
         tracking: false,
+        realtime: false,
         velocity: (0., 0.),
         initial_alpha: 1.,
     };
@@ -941,7 +1279,7 @@ fn glide_reaches_target_before_pulse_and_holds_without_self_fade() {
 }
 
 /// The hot spot stays at the center of the overlay even during a press or a turn.
-fn pointer_frame(pulse: f32, velocity: (f32, f32)) -> Option<Pixmap> {
+fn pointer_frame(pulse: f32, velocity: (f32, f32), blink: f32) -> Option<Pixmap> {
     let mut frame = Pixmap::new((TIP * 2) as u32, (TIP * 2) as u32)?;
     let (x, y) = (TIP as f32, TIP as f32);
     let mut paint = Paint::default();
@@ -1015,12 +1353,16 @@ fn pointer_frame(pulse: f32, velocity: (f32, f32)) -> Option<Pixmap> {
     )?;
     frame.fill_path(&path, &paint, FillRule::Winding, pose, None);
     paint.set_color_rgba8(9, 18, 40, 250);
+    // Blink: the eyes close toward their centre line while settled/
+    // presenting, so a held pointer reads as alive, not frozen.
+    let blink = blink.clamp(0., 1.);
+    let eye_half = 1.2 * (1. - blink);
     for x in [-7.1, -3.55] {
         let mut eye = PathBuilder::new();
-        eye.move_to(x, 8.4);
-        eye.line_to(x, 10.8);
+        eye.move_to(x, 9.6 - eye_half);
+        eye.line_to(x, 9.6 + eye_half);
         let stroke = Stroke {
-            width: 2.15,
+            width: 2.15 + 0.5 * blink,
             line_cap: tiny_skia::LineCap::Round,
             ..Default::default()
         };
@@ -1105,18 +1447,18 @@ fn capture_suspend_is_refcounted_and_resumes_on_drop() {
 
 #[test]
 fn settled_waits_for_fade_in_so_the_held_frame_is_not_dim() {
-    // First glide from hidden: fade-in runs 65ms but a short hop
-    // arrives in ~16ms. Settling at arrival stopped presenting with
-    // alpha ~0.25, so the held pointer stayed quarter-opacity for
-    // the whole task (the dim/flicker class).
+    // First glide from hidden, already at the target: the fade-in
+    // phase presents it there. Settling before it completes froze
+    // the held pointer at partial alpha for the whole task (the
+    // dim/flicker class).
     let start = Instant::now();
     let mut p = PointerMotion::default();
     p.target(start, 120, 90, 55, false);
     let arrival = start + Duration::from_millis(30);
     let (_, _, _, alpha) = p.frame(arrival).unwrap();
-    assert!(alpha < 1., "still fading in at arrival: {alpha}");
+    assert!(alpha < 1., "still fading in: {alpha}");
     assert!(!p.settled(arrival), "must keep presenting until fade-in completes");
-    let faded = start + Duration::from_millis(80);
+    let faded = start + Duration::from_millis(GLIDE_FADE_IN_MS + 10);
     let (_, _, _, alpha) = p.frame(faded).unwrap();
     assert_eq!(alpha, 1.);
     assert!(p.settled(faded));
@@ -1167,15 +1509,26 @@ fn human_override_triggers_at_40px_inside_the_glide_window_only() {
     assert!(!d.poll(at(20), Some((110, 100)), false, 0));
     assert!(!d.poll(at(56), Some((500, 100)), false, 0));
     assert!(!d.poll(at(10), Some((500, 100)), false, 0), "expired window stays disarmed");
-    // Disabled, zero-duration, and disarmed (Follow/Trace/Hide) never trigger.
+    // Disabled and disarmed (Follow/Trace/Hide) never trigger; zero glide arms.
     let mut off = HumanOverrideDetector::new(false);
     off.arm(t0, 55, Some((0, 0)), 0);
     assert!(!off.poll(at(10), Some((500, 0)), false, 0));
     d.arm(t0, 0, Some((0, 0)), 0);
-    assert!(!d.poll(at(0), Some((500, 0)), false, 0));
+    assert!(d.poll(at(0), Some((500, 0)), false, 0), "zero glide still arms veto");
     d.arm(t0, 55, Some((0, 0)), 0);
     d.disarm();
     assert!(!d.poll(at(10), Some((500, 0)), false, 0));
+    // The veto covers the whole visible presentation (fade-in +
+    // travel + dwell), not just the old 55ms cap: a grab during the
+    // dwell, hundreds of ms in, still cancels before the click.
+    let window = GLIDE_FADE_IN_MS + MAX_GLIDE_MS + GLIDE_DWELL_MS;
+    d.arm(t0, window, Some((0, 0)), 0);
+    assert!(!d.poll(at(300), Some((10, 0)), false, 0));
+    assert!(d.poll(at(window - 10), Some((40, 0)), false, 0), "dwell grab vetoes");
+    // An over-long requested window is bounded to that presentation.
+    d.arm(t0, 10_000, Some((0, 0)), 0);
+    assert!(!d.poll(at(100), Some((10, 0)), false, 0));
+    assert!(!d.poll(at(window + 1), Some((500, 0)), false, 0), "window is capped");
 }
 
 #[test]
@@ -1251,8 +1604,18 @@ fn pointer_independent_glide_never_arms_human_override() {
     }
     assert!(animator.glide_to_mode(100, 100, 55, "target", true, false));
     match rx.try_recv() {
-        Ok(CursorCmd::GlideTo { override_baseline, .. }) => {
+        Ok(CursorCmd::GlideTo { duration_ms, override_baseline, .. }) => {
             assert!(override_baseline.is_some(), "visible glide must arm the detector");
+            assert_eq!(duration_ms, MIN_VISIBLE_GLIDE_MS, "55ms request floored visible");
+        }
+        _ => panic!("expected GlideTo"),
+    }
+    // Realtime stays realtime through the animator.
+    assert!(animator.glide_to_mode(100, 100, 0, "target", true, false));
+    match rx.try_recv() {
+        Ok(CursorCmd::GlideTo { duration_ms, origin, .. }) => {
+            assert_eq!(duration_ms, 0);
+            assert!(origin.is_none(), "realtime has no fade-in origin");
         }
         _ => panic!("expected GlideTo"),
     }

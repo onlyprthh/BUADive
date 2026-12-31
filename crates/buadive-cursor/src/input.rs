@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -38,6 +38,38 @@ static SYNTHETIC_POINTER_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// restore the cursor afterwards: the user has taken their mouse back.
 static STOP_GENERATION: AtomicU64 = AtomicU64::new(0);
 static SYNTHETIC_ESCAPE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Realtime pointer pacing. Realtime reaches this crate only as a
+/// zero-duration ghost glide (`CursorAnimator::glide_to_mode`, which
+/// publishes it here); the real pointer's click/hover/scroll entry
+/// points take no mode parameter. In realtime the pointer teleports
+/// with the minimum hover dwell; otherwise it travels visibly
+/// (distance-scaled, see `overlay::visible_travel_ms`) and dwells
+/// settled before a click. Default is visible.
+static REALTIME_POINTER: AtomicBool = AtomicBool::new(false);
+
+/// Publish realtime vs visible pointer pacing (see `REALTIME_POINTER`).
+pub fn set_realtime_pointer(realtime: bool) {
+    REALTIME_POINTER.store(realtime, Ordering::Release);
+}
+
+pub(crate) fn realtime_pointer() -> bool {
+    REALTIME_POINTER.load(Ordering::Acquire)
+}
+
+/// Run `f` with realtime pointer pacing, restoring the previous mode
+/// after. Pointer-independent taps (macOS/Linux `window_tap`) borrow
+/// the real pointer and put it back: visibly dragging it to the tap
+/// point and teleporting it home would be the worst flicker of all,
+/// so a tap always teleports with the minimum dwell. (Windows touch
+/// never moves the pointer, so it has no tap to wrap.)
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn with_realtime_pointer<T>(f: impl FnOnce() -> T) -> T {
+    let previous = REALTIME_POINTER.swap(true, Ordering::AcqRel);
+    let result = f();
+    REALTIME_POINTER.store(previous, Ordering::Release);
+    result
+}
+
 static CONFIRM_DIALOG_HWND: AtomicIsize = AtomicIsize::new(0);
 /// (depth, saved point, stop generation at entry, batch token). The
 /// token identifies one outermost batch: after an emergency stop
@@ -171,6 +203,139 @@ pub fn ensure_not_confirm_dialog(target_hwnd: isize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Screen rectangle of one of BUA Dive's own windows, in the same
+/// global physical coordinates hardware dispatch uses (negative on
+/// upper/left monitors). `right`/`bottom` are exclusive, matching
+/// Win32 `RECT` and `Rect::contains_point`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnWindowRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl OwnWindowRect {
+    pub fn from_xywh(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { left: x, top: y, right: x.saturating_add(w), bottom: y.saturating_add(h) }
+    }
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        self.left <= x && x < self.right && self.top <= y && y < self.bottom
+    }
+    fn segment_crosses(&self, (x0, y0): (i32, i32), (x1, y1): (i32, i32)) -> bool {
+        if self.contains(x0, y0) || self.contains(x1, y1) {
+            return true;
+        }
+        // Liang-Barsky clip of the segment against the rect: a drag
+        // whose endpoints both miss the notch can still cross it
+        // with the button down.
+        let (dx, dy) = (x1 as f64 - x0 as f64, y1 as f64 - y0 as f64);
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (p, q) in [
+            (-dx, x0 as f64 - self.left as f64),
+            (dx, self.right as f64 - x0 as f64),
+            (-dy, y0 as f64 - self.top as f64),
+            (dy, self.bottom as f64 - y0 as f64),
+        ] {
+            if p == 0.0 {
+                if q < 0.0 { return false; }
+            } else {
+                let t = q / p;
+                if p < 0.0 { t0 = t0.max(t); } else { t1 = t1.min(t); }
+                if t0 > t1 { return false; }
+            }
+        }
+        true
+    }
+}
+
+struct OwnWindow {
+    id: u64,
+    label: String,
+    rect: OwnWindowRect,
+    /// Click-through surfaces (caption/annotation/cursor panels)
+    /// register for completeness but never block: the press passes
+    /// through them to the app underneath. Interactive surfaces
+    /// (notch, confirm card, companion) block.
+    interactive: bool,
+    visible: bool,
+}
+
+/// Registry of BUA Dive's own on-screen windows. The executor's
+/// self-target block only fires when the *snapshot* window is ours;
+/// a coordinate click planned against Chrome whose point sits under
+/// the topmost notch/confirm card passed every check and clicked
+/// our own UI (the self-click loop class). Hardware dispatch now
+/// consults this registry — plus the OS topmost-at-point hit test
+/// in each platform backend — immediately before the press, so a
+/// surface that appeared or moved during the glide is still caught.
+static OWN_WINDOWS: Mutex<Vec<OwnWindow>> = Mutex::new(Vec::new());
+static NEXT_OWN_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Register an own window; returns the id for update/unregister.
+/// Re-registering is not needed on move/resize: call
+/// [`update_own_window_rect`] from the present path.
+pub fn register_own_window(label: &str, rect: OwnWindowRect, interactive: bool) -> u64 {
+    let id = NEXT_OWN_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+    OWN_WINDOWS.lock().push(OwnWindow {
+        id, label: label.to_string(), rect, interactive, visible: true,
+    });
+    id
+}
+
+pub fn update_own_window_rect(id: u64, rect: OwnWindowRect) {
+    if let Some(w) = OWN_WINDOWS.lock().iter_mut().find(|w| w.id == id) {
+        w.rect = rect;
+        w.visible = true;
+    }
+}
+
+pub fn set_own_window_visible(id: u64, visible: bool) {
+    if let Some(w) = OWN_WINDOWS.lock().iter_mut().find(|w| w.id == id) {
+        w.visible = visible;
+    }
+}
+
+pub fn unregister_own_window(id: u64) {
+    OWN_WINDOWS.lock().retain(|w| w.id != id);
+}
+
+/// Label of the interactive own window covering `(x, y)`, if any.
+/// Last registered wins: surfaces register in creation order and the
+/// confirm card (created last, topmost) must outrank the notch.
+pub fn own_window_at(x: i32, y: i32) -> Option<String> {
+    OWN_WINDOWS.lock().iter().rev()
+        .find(|w| w.interactive && w.visible && w.rect.contains(x, y))
+        .map(|w| w.label.clone())
+}
+
+/// Hard block before any hardware press at `(x, y)`: our own
+/// interactive UI is never a coordinate target, whatever window the
+/// planner believed it was aiming at.
+pub fn ensure_point_not_own_window(x: i32, y: i32) -> Result<()> {
+    match own_window_at(x, y) {
+        Some(label) => Err(anyhow!(
+            "self_target: point ({x},{y}) is covered by BUA Dive's own {label};              refusing to click our own window — aim at the target app, or wait for              the overlay to clear"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Drag/draw path variant: the whole segment must miss every
+/// interactive own window, not just its endpoints.
+pub(crate) fn ensure_segment_not_own_window(from: (i32, i32), to: (i32, i32)) -> Result<()> {
+    let hit = OWN_WINDOWS.lock().iter().rev()
+        .find(|w| w.interactive && w.visible && w.rect.segment_crosses(from, to))
+        .map(|w| w.label.clone());
+    match hit {
+        Some(label) => Err(anyhow!(
+            "self_target: drag path ({},{})->({},{}) crosses BUA Dive's own {label};              refusing to drag across our own window",
+            from.0, from.1, to.0, to.1
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Immediately releases EVERY key and mouse button Dive currently holds (<1 ms, never blocked
@@ -317,9 +482,27 @@ fn pointer_snapshot_with(
 /// is dropped by hover-armed controls, a sub-frame press by canvases,
 /// and a zero-gap double-click merges into one; Windows' proven pacing
 /// is the floor everywhere.
-pub(crate) const CLICK_HOVER_DWELL_MS: u64 = 16;
 pub(crate) const CLICK_PRESS_MS: u64 = 28;
 pub(crate) const DOUBLE_CLICK_GAP_MS: u64 = 60;
+/// Minimum hover dwell (realtime): hover-armed controls need a beat
+/// at the target before the press registers.
+pub(crate) const CLICK_HOVER_DWELL_MIN_MS: u64 = 16;
+
+/// Dwell settled at the target before a click fires. Visible mode
+/// dwells through the ghost's blink/presenting phase, so the user
+/// sees where the click will land before it lands; realtime keeps
+/// only the hover-arming minimum.
+pub(crate) fn click_hover_dwell_ms() -> u64 {
+    click_hover_dwell_ms_for(realtime_pointer())
+}
+
+pub(crate) fn click_hover_dwell_ms_for(realtime: bool) -> u64 {
+    if realtime {
+        CLICK_HOVER_DWELL_MIN_MS
+    } else {
+        crate::overlay::GLIDE_DWELL_MS
+    }
+}
 
 /// Remaining double-click gap after press-time revalidation.
 /// Revalidation runs BEFORE the gap sleep and its duration counts
@@ -369,10 +552,14 @@ pub(crate) fn tap_restore_decision(
         _ => TapRestore::Leave,
     }
 }
-/// One visible-glide frame. The physical pointer travels in these
-/// steps instead of teleporting, bounded so a click never waits on
-/// presentation: at most 10 frames (~60ms) across any distance.
-pub(crate) const GLIDE_STEP_MS: u64 = 6;
+/// One visible-glide frame (~72Hz, matching the ghost overlay). The
+/// physical pointer travels in these steps instead of teleporting:
+/// the old 4-10 frames at 6ms crossed the screen in 24-54ms, which
+/// read as a flicker at the target, not as travel. Frame count now
+/// comes from the same distance-scaled duration as the ghost
+/// (`overlay::visible_travel_ms`, ~220-450ms), so the real pointer
+/// and the ghost arrive together.
+pub(crate) const GLIDE_STEP_MS: u64 = 14;
 
 /// Eased intermediate points from `from` to `to` (excluding `from`,
 /// ending exactly at `to`, no duplicates, monotonic progress).
@@ -395,11 +582,12 @@ pub(crate) fn coord_lerp(from: i32, to: i32, t: f64) -> i32 {
     (from as f64 + (to as i64 - from as i64) as f64 * t).round() as i32
 }
 
-/// Glide frames on the stack: at most 11 by construction (10 steps
-/// plus a final exact-landing frame), so every click/hover/drag
-/// glide allocates nothing.
+/// Glide frames on the stack: at most 40 by construction (the
+/// 450ms travel cap at one frame per `GLIDE_STEP_MS`, plus a final
+/// exact-landing frame), so every click/hover/drag glide allocates
+/// nothing.
 pub(crate) struct GlidePath {
-    frames: [(i32, i32); 11],
+    frames: [(i32, i32); 40],
     len: usize,
 }
 
@@ -411,9 +599,15 @@ impl std::ops::Deref for GlidePath {
 }
 
 pub(crate) fn glide_path(from: (i32, i32), to: (i32, i32)) -> GlidePath {
-    let mut out = GlidePath { frames: [(0, 0); 11], len: 0 };
+    glide_path_mode(from, to, realtime_pointer())
+}
+
+/// Eased visible-travel frames, or a single teleport frame in
+/// realtime / when already at the target.
+pub(crate) fn glide_path_mode(from: (i32, i32), to: (i32, i32), realtime: bool) -> GlidePath {
+    let mut out = GlidePath { frames: [(0, 0); 40], len: 0 };
     let push = |out: &mut GlidePath, pt: (i32, i32)| {
-        // steps <= 10 and the final frame is `to`, so this never
+        // steps <= 33 and the final frame is `to`, so this never
         // truncates; the guard keeps a future steps change safe.
         if out.len < out.frames.len() {
             out.frames[out.len] = pt;
@@ -423,11 +617,12 @@ pub(crate) fn glide_path(from: (i32, i32), to: (i32, i32)) -> GlidePath {
     // i64 deltas: extreme multi-monitor coordinates must not overflow.
     let (dx, dy) = (to.0 as i64 - from.0 as i64, to.1 as i64 - from.1 as i64);
     let dist = (dx as f64).hypot(dy as f64);
-    if dist <= 2.0 {
+    if realtime || dist <= 2.0 {
         push(&mut out, to);
         return out;
     }
-    let steps = ((dist / 110.0).ceil() as usize).clamp(4, 10);
+    let travel_ms = crate::overlay::visible_travel_ms(dist);
+    let steps = (travel_ms.div_ceil(GLIDE_STEP_MS) as usize).clamp(1, 39);
     for i in 1..=steps {
         let u = EaseCurve::EaseInOut.eval(i as f64 / steps as f64);
         let pt = if i == steps {
@@ -465,6 +660,65 @@ pub(crate) fn glide_step_sleep_ms(index: usize, len: usize) -> u64 {
     } else {
         0
     }
+}
+
+/// True when the physical pointer sits more than the human-override
+/// threshold off the glide's straight path: the user grabbed their
+/// mouse mid-travel. Distance to the path *segment*, not to the last
+/// synthetic frame: a pointer merely lagging a frame behind the
+/// eased travel is still on the line and must not false-trigger,
+/// however large that frame's step was.
+pub(crate) fn pointer_off_glide_path(
+    from: (i32, i32),
+    to: (i32, i32),
+    actual: (i32, i32),
+) -> bool {
+    let (fx, fy) = (from.0 as f64, from.1 as f64);
+    let (dx, dy) = (to.0 as f64 - fx, to.1 as f64 - fy);
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0. {
+        (((actual.0 as f64 - fx) * dx + (actual.1 as f64 - fy) * dy) / len_sq).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let (px, py) = (fx + dx * t, fy + dy * t);
+    (actual.0 as f64 - px).hypot(actual.1 as f64 - py)
+        > crate::overlay::HUMAN_OVERRIDE_MIN_PX as f64
+}
+
+/// Human-override check between real-pointer glide frames. The
+/// overlay detector cannot see this travel (our synthetic guard
+/// re-baselines it), so the glide itself must yield: aborting here
+/// means the click that follows never fires. Inert where there is
+/// no cheap pointer read (Linux `cursor_pos_fast` is `None`, same
+/// as the overlay detector); an unreadable pointer never blocks.
+pub(crate) fn check_glide_human_override(from: (i32, i32), to: (i32, i32)) -> Result<()> {
+    if let Some(actual) = cursor_pos_fast() {
+        if pointer_off_glide_path(from, to, actual) {
+            return Err(anyhow!(
+                "Cancelled by user: human mouse override during pointer glide"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// After the pre-click dwell: the pointer must still be where the
+/// glide left it. A user who grabbed the mouse during the dwell
+/// vetoes the click; an unreadable pointer (or Linux, where the
+/// fast read is inert) never blocks it.
+pub(crate) fn ensure_pointer_still_at(x: i32, y: i32) -> Result<()> {
+    if let Some(actual) = cursor_pos_fast() {
+        let dx = actual.0 as i64 - x as i64;
+        let dy = actual.1 as i64 - y as i64;
+        let min = crate::overlay::HUMAN_OVERRIDE_MIN_PX;
+        if dx.abs() > min || dy.abs() > min || dx * dx + dy * dy > min * min {
+            return Err(anyhow!(
+                "Cancelled by user: human mouse override before click"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Drag-drop wake-up nudge: move off the drop point so the drop zone
@@ -787,6 +1041,14 @@ pub fn mouse_draw_strokes_tracked(
     smooth: bool,
     cursor: Option<&crate::CursorAnimator>,
 ) -> Result<usize> {
+    for stroke in strokes {
+        for pair in stroke.windows(2) {
+            ensure_segment_not_own_window(pair[0], pair[1])?;
+        }
+        if let Some(&(x, y)) = stroke.first() {
+            ensure_point_not_own_window(x, y)?;
+        }
+    }
     draw_paced(window, strokes, smooth, cursor, false, || false)
 }
 
@@ -1023,6 +1285,38 @@ mod tests {
         assert!(untrack_key(fresh_key));
     }
     #[test]
+    fn own_window_registry_blocks_coordinate_presses_on_our_ui() {
+        // Far-offscreen coords: the registry is process-global and
+        // other tests must never see these rects.
+        let notch = register_own_window(
+            "Dynamic Notch", OwnWindowRect::from_xywh(1_000_000, -500_000, 400, 60), true);
+        let caption = register_own_window(
+            "BUA Dive Answer", OwnWindowRect::from_xywh(1_000_000, -499_000, 800, 120), false);
+        // Interactive surface blocks, edges exclusive right/bottom.
+        assert_eq!(own_window_at(1_000_200, -499_970).as_deref(), Some("Dynamic Notch"));
+        assert!(ensure_point_not_own_window(1_000_200, -499_970)
+            .unwrap_err().to_string().contains("self_target"));
+        assert!(ensure_point_not_own_window(1_000_400, -499_970).is_ok(), "right edge outside");
+        assert!(ensure_point_not_own_window(1_000_200, -499_940).is_ok(), "bottom edge outside");
+        // Click-through caption never blocks the app underneath.
+        assert!(ensure_point_not_own_window(1_000_400, -498_940).is_ok());
+        // Hidden notch does not block; moved notch blocks at new home only.
+        set_own_window_visible(notch, false);
+        assert!(ensure_point_not_own_window(1_000_200, -499_970).is_ok());
+        update_own_window_rect(notch, OwnWindowRect::from_xywh(1_002_000, -500_000, 400, 60));
+        assert!(ensure_point_not_own_window(1_000_200, -499_970).is_ok(), "old home clear");
+        assert!(ensure_point_not_own_window(1_002_200, -499_970).is_err(), "new home blocks");
+        // Drag crossing with both endpoints clear still blocks;
+        // a path missing the rect passes.
+        assert!(ensure_segment_not_own_window((1_001_900, -499_970), (1_002_500, -499_970)).is_err());
+        assert!(ensure_segment_not_own_window((1_001_900, -499_900), (1_002_500, -499_900)).is_ok());
+        // Unregistered surfaces stop blocking.
+        unregister_own_window(notch);
+        unregister_own_window(caption);
+        assert!(ensure_point_not_own_window(1_002_200, -499_970).is_ok());
+    }
+
+    #[test]
     fn cursor_restore_only_while_still_at_synthetic_end() {
         assert!(at_synthetic_end((100, 200), (100, 200)));
         assert!(at_synthetic_end((102, 198), (100, 200)), "within 2px");
@@ -1041,9 +1335,19 @@ mod tests {
 
     #[test]
     fn glide_path_travels_visibly_and_lands_exactly() {
-        assert_eq!(&*glide_path((100, 100), (101, 100)), &[(101, 100)]);
-        let path = glide_path((0, 0), (1600, 900));
-        assert!(path.len() >= 4 && path.len() <= 10, "bounded frames: {}", path.len());
+        assert_eq!(&*glide_path_mode((100, 100), (101, 100), false), &[(101, 100)]);
+        // Realtime teleports in one frame, however far.
+        assert_eq!(&*glide_path_mode((0, 0), (1600, 900), true), &[(1600, 900)]);
+        let path = glide_path_mode((0, 0), (1600, 900), false);
+        // Visible travel: enough eased frames that the paced total
+        // lands in the 220-450ms band (the old 24-54ms was a flicker).
+        let paced_ms = (path.len() as u64 - 1) * GLIDE_STEP_MS;
+        assert!(
+            (crate::overlay::MIN_VISIBLE_GLIDE_MS..=crate::overlay::MAX_GLIDE_MS)
+                .contains(&paced_ms),
+            "paced travel {paced_ms}ms from {} frames",
+            path.len()
+        );
         assert_eq!(path.last().copied(), Some((1600, 900)));
         assert!(path.windows(2).all(|w| w[0] != w[1]), "no duplicate frames");
         assert!(
@@ -1051,17 +1355,22 @@ mod tests {
             "monotonic progress, no backtracking"
         );
         // Negative multi-monitor travel lands exactly too.
-        let path = glide_path((500, 500), (-1200, -800));
+        let path = glide_path_mode((500, 500), (-1200, -800), false);
         assert_eq!(path.last().copied(), Some((-1200, -800)));
         assert!(path.windows(2).all(|w| w[1].0 <= w[0].0 && w[1].1 <= w[0].1));
         // Extreme coordinates must not overflow the delta arithmetic.
-        let path = glide_path((i32::MIN + 5, 0), (i32::MAX - 5, 0));
+        let path = glide_path_mode((i32::MIN + 5, 0), (i32::MAX - 5, 0), false);
         assert_eq!(path.last().copied(), Some((i32::MAX - 5, 0)));
         // Stack-bounded at every distance: no per-click allocation.
         for d in [0, 3, 50, 440, 1100, 4000, 100_000] {
-            let path = glide_path((0, 0), (d, d / 2));
-            assert!(path.len() <= 11 && path.last().copied() == Some((d, d / 2)));
+            let path = glide_path_mode((0, 0), (d, d / 2), false);
+            assert!(path.len() <= 40 && path.last().copied() == Some((d, d / 2)));
         }
+        // Short hop still travels visibly; longer hop takes longer.
+        let short = glide_path_mode((0, 0), (120, 90), false);
+        let long = glide_path_mode((0, 0), (1600, 900), false);
+        assert!(short.len() >= 12, "short hop frames: {}", short.len());
+        assert!(long.len() > short.len());
     }
 
     #[test]
@@ -1113,6 +1422,36 @@ mod tests {
         assert_eq!(glide_step_sleep_ms(0, 4), GLIDE_STEP_MS);
         assert_eq!(glide_step_sleep_ms(2, 4), GLIDE_STEP_MS);
         assert_eq!(glide_step_sleep_ms(3, 4), 0);
+    }
+
+    #[test]
+    fn click_dwell_presents_in_visible_mode_and_is_minimal_in_realtime() {
+        assert_eq!(click_hover_dwell_ms_for(false), crate::overlay::GLIDE_DWELL_MS);
+        assert!(click_hover_dwell_ms_for(false) >= 100, "settled dwell before click");
+        assert_eq!(click_hover_dwell_ms_for(true), CLICK_HOVER_DWELL_MIN_MS);
+    }
+
+    #[test]
+    fn human_grab_off_the_glide_path_vetoes_but_lag_does_not() {
+        let (from, to) = ((0, 0), (1000, 0));
+        // On the path (lagging a frame, or ahead): ours, no veto.
+        assert!(!pointer_off_glide_path(from, to, (0, 0)));
+        assert!(!pointer_off_glide_path(from, to, (120, 0)));
+        assert!(!pointer_off_glide_path(from, to, (1000, 0)));
+        // Within the threshold off-path is jitter/resting hand.
+        assert!(!pointer_off_glide_path(from, to, (500, 40)));
+        // Grabbed and pulled away mid-travel: veto.
+        assert!(pointer_off_glide_path(from, to, (500, 41)));
+        assert!(pointer_off_glide_path(from, to, (500, -200)));
+        // Past either end of the segment counts from the endpoint.
+        assert!(pointer_off_glide_path(from, to, (-100, 0)));
+        assert!(pointer_off_glide_path(from, to, (1100, 0)));
+        // Diagonal path, extreme coordinates: no overflow, no veto on-line.
+        assert!(!pointer_off_glide_path(
+            (i32::MIN + 5, i32::MIN + 5),
+            (i32::MAX - 5, i32::MAX - 5),
+            (0, 0)
+        ));
     }
 
     #[test]

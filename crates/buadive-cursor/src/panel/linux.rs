@@ -16,7 +16,11 @@ pub(crate) fn monitor_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
     let (l, t, w, h) = crate::screenshot::display_at(x, y)?;
     Some((l, t, l + w, t + h))
 }
-pub struct Panel(Mutex<Child>);
+pub struct Panel {
+    child: Mutex<Child>,
+    reg_id: u64,
+    interactive: bool,
+}
 impl Panel {
     pub fn new(_class: &str, title: &str) -> Result<Self> {
         Self::spawn(title, false, |_| {})
@@ -42,17 +46,40 @@ impl Panel {
                 }
             }
         });
-        Ok(Self(Mutex::new(child)))
+        let reg_id = crate::input::register_own_window(
+            title, crate::input::OwnWindowRect::from_xywh(0, 0, 16, 16), interactive);
+        crate::input::set_own_window_visible(reg_id, false);
+        Ok(Self { child: Mutex::new(child), reg_id, interactive })
     }
     pub fn present(&self, x: i32, y: i32, p: &Pixmap, opacity: f32) {
-        if let Some(pipe) = self.0.lock().stdin.as_mut() {
+        // Registry rect mirrors panel.py placement: overlay at
+        // (x, y); interactive notch centred on the primary monitor
+        // whatever x present() was given. Monitor bounds are a
+        // worker call, cached briefly (present runs per frame).
+        let (w, h) = (p.width() as i32, p.height() as i32);
+        let rect = if self.interactive {
+            static PRIMARY: Mutex<Option<(std::time::Instant, (i32, i32, i32, i32))>> =
+                Mutex::new(None);
+            let mut cache = PRIMARY.lock();
+            if cache.as_ref().is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(5)) {
+                *cache = Some((std::time::Instant::now(),
+                    crate::screenshot::display_at(0, 0).unwrap_or((0, 0, w, h))));
+            }
+            let (l, t, sw, _sh) = cache.as_ref().unwrap().1;
+            crate::input::OwnWindowRect::from_xywh(l + (sw - w) / 2, t + y, w, h)
+        } else {
+            crate::input::OwnWindowRect::from_xywh(x, y, w, h)
+        };
+        crate::input::update_own_window_rect(self.reg_id, rect);
+        if let Some(pipe) = self.child.lock().stdin.as_mut() {
             let _ = writeln!(pipe, "{x} {y} {} {} {opacity}", p.width(), p.height())
                 .and_then(|_| pipe.write_all(p.data()));
         }
     }
     pub fn set_visible(&self, visible: bool) {
+        crate::input::set_own_window_visible(self.reg_id, visible);
         if !visible {
-            if let Some(pipe) = self.0.lock().stdin.as_mut() {
+            if let Some(pipe) = self.child.lock().stdin.as_mut() {
                 let _ = writeln!(pipe, "hide");
             }
         }
@@ -61,7 +88,8 @@ impl Panel {
 }
 impl Drop for Panel {
     fn drop(&mut self) {
-        let c = self.0.get_mut();
+        crate::input::unregister_own_window(self.reg_id);
+        let c = self.child.get_mut();
         let _ = c.kill();
         let _ = c.wait();
     }

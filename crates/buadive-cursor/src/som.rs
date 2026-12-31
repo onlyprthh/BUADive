@@ -26,9 +26,12 @@ pub struct SomCandidate {
 
 impl SomCandidate {
     pub fn center(&self) -> (i32, i32) {
+        // Floor division (see buadive_uia::Rect::center): truncating
+        // a negative odd sum puts a 1px candidate's centre on its
+        // exclusive edge, outside the control it labels.
         (
-            ((self.rect.0 as i64 + self.rect.2 as i64) / 2) as i32,
-            ((self.rect.1 as i64 + self.rect.3 as i64) / 2) as i32,
+            (self.rect.0 as i64 + self.rect.2 as i64).div_euclid(2) as i32,
+            (self.rect.1 as i64 + self.rect.3 as i64).div_euclid(2) as i32,
         )
     }
 }
@@ -524,6 +527,18 @@ pub fn format_som_legend(badges: &[SomCandidate]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_center_stays_inside_rect_on_negative_monitors() {
+        let cand = SomCandidate {
+            index: 0,
+            element_id: "e1".into(),
+            name: "Close".into(),
+            role: "btn".into(),
+            rect: (-1, -1, 0, 0),
+        };
+        assert_eq!(cand.center(), (-1, -1));
+    }
 
     #[test]
     fn stamps_numbered_badges_onto_jpeg_and_assigns_sequential_ids() {
