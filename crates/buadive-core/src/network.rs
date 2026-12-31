@@ -199,7 +199,11 @@ pub fn diagnose_provider_error(
         );
     }
 
-    let is_timeout = low.contains("timeout") || low.contains("timed out");
+    // Deadline errors ("turn deadline exceeded", Gemini "did not answer
+    // in time") are timeouts too — missing them mislabelled a slow model
+    // as InvalidModel ("choose a working model").
+    let is_timeout = low.contains("timeout") || low.contains("timed out")
+        || low.contains("deadline exceeded") || low.contains("did not answer in time");
     let is_transport = [
         "network is unreachable",
         "connection refused",

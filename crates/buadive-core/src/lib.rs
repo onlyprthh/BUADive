@@ -10,7 +10,9 @@ pub mod redact;
 pub mod arabic;
 pub mod romanian;
 pub mod russian;
+pub mod segments;
 pub mod steer;
+pub mod supervisor;
 pub mod trace;
 
 pub use app_command::AppCommand;
@@ -26,7 +28,7 @@ pub use network::{
     detect_quota_or_rate_limit, diagnose_provider_error, diagnose_slow_turn, FailureDiagnosis,
     NetworkMonitor, NetworkSnapshot, NetworkStatus,
 };
-pub use steer::{ControlPriority, SteerEvent, SteerSignal, SteerSource, SteeringHub};
+pub use steer::{chat_needs_screen, classify_intent, decide_route, intent_brain_system_prompt, intent_brain_user_prompt, parse_intent_verdict, BrainRoute, ControlPriority, Intent, IntentVerdict, SteerEvent, SteerSignal, SteerSource, SteeringHub};
 pub use trace::{
     fnv1a_64, AttemptOutcome, AttemptSpan, CorrelationIds, ImageSourceKind, ImageTelemetry,
     LatencyStats, RunMetrics, RunTrace, TraceEvent, TraceEventKind, TraceStore, VerificationState,

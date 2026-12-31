@@ -1449,9 +1449,17 @@ pub struct AppConfig {
     pub nvidia_no_think_default_applied: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not", deserialize_with = "de_bool_false")]
     pub visible_pointer_default_applied: bool,
-    /// Write replies on a blank part of the screen instead of in the notch (macOS)
-    #[serde(deserialize_with = "de_bool_false")]
+    /// Write replies on a blank part of the screen instead of in the
+    /// notch, as large outlined text with no background. On by
+    /// default on every platform; the notch drawer is the fallback
+    /// for users who turn this off.
+    #[serde(deserialize_with = "de_bool_true")]
     pub answers_on_screen: bool,
+    /// One-time: the on-screen-answers default was applied to a config
+    /// written while the feature was unreachable (Windows) or off by
+    /// default. Set once so a later manual opt-out sticks.
+    #[serde(skip_serializing_if = "std::ops::Not::not", deserialize_with = "de_bool_false")]
+    pub answers_on_screen_default_applied: bool,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(deserialize_with = "de_bool_true")]
     pub close_to_tray: bool,
@@ -1539,7 +1547,7 @@ impl Default for AppConfig {
             cursor_glide_ms: 180,
             dom_event_steering: true,
             dom_debounce_ms: 85,
-            human_override_enabled: false,
+            human_override_enabled: true,
             streaming_execution: true,
             pointer_independent_mode: default_pointer_protection(),
             controller_observation_mode: false,
@@ -1552,7 +1560,8 @@ impl Default for AppConfig {
             nvidia_default_applied: false,
             nvidia_no_think_default_applied: false,
             visible_pointer_default_applied: false,
-            answers_on_screen: false,
+            answers_on_screen: true,
+            answers_on_screen_default_applied: false,
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -1613,8 +1622,12 @@ impl AppConfig {
         self.provider.supports_cli_isolation() && self.cli_isolation
     }
 
+    /// Whether replies are written on the screen. Every desktop
+    /// platform has the caption surface now; this used to be gated
+    /// to unix, which silently forced the small opaque notch reply
+    /// on Windows no matter what the setting said.
     pub fn shows_answers_on_screen(&self) -> bool {
-        cfg!(unix) && self.answers_on_screen
+        self.answers_on_screen
     }
 
     /// Sends no request to check the model before a local command, and none for a sentence that is
@@ -1878,6 +1891,7 @@ impl AppConfig {
         self.migrate_stranded_nvidia_key();
         self.migrate_nvidia_no_think_default();
         self.migrate_visible_pointer_default();
+        self.migrate_answers_on_screen_default();
         self.repair_legacy_voice_paths();
         self.repair_empty_voice_and_hotkeys();
         self.repair_models_and_efforts();
@@ -1960,6 +1974,20 @@ impl AppConfig {
         }
         self.visible_pointer_default_applied = true;
         self.pointer_independent_mode = false;
+    }
+
+    /// One-time on-screen-answers migration. The feature used to be
+    /// unix-only and off by default, so existing configs persist
+    /// `answers_on_screen: false` even though nobody on Windows could
+    /// ever choose it — a default flip alone would never reach them.
+    /// The first load of such a config turns it on and sets the flag;
+    /// a later deliberate opt-out (flag present) sticks.
+    pub fn migrate_answers_on_screen_default(&mut self) {
+        if self.answers_on_screen_default_applied {
+            return;
+        }
+        self.answers_on_screen_default_applied = true;
+        self.answers_on_screen = true;
     }
 
     /// Account list sanity after a hand edit: unique ids (selection is by
@@ -2904,7 +2932,8 @@ mod tests {
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.floating_notch);
         assert!(!cfg.hide_notch);
-        assert!(!cfg.answers_on_screen);
+        assert!(cfg.answers_on_screen, "on-screen answers are the default");
+        assert!(cfg.shows_answers_on_screen());
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
@@ -3503,6 +3532,32 @@ mod tests {
             serde_json::from_str(r#"{"pointer_independent_mode": false}"#).unwrap();
         cfg.migrate_visible_pointer_default();
         assert!(!cfg.pointer_independent_mode && cfg.visible_pointer_default_applied);
+    }
+
+    #[test]
+    fn answers_on_screen_default_migration_flips_old_false_once() {
+        // Fresh configs default on, with no platform gate.
+        assert!(AppConfig::default().answers_on_screen);
+        assert!(AppConfig::default().shows_answers_on_screen());
+        // Old config: persisted false from when the feature was
+        // unreachable/off by default, migration flag absent.
+        let mut cfg: AppConfig =
+            serde_json::from_str(r#"{"answers_on_screen": false}"#).unwrap();
+        assert!(!cfg.shows_answers_on_screen());
+        cfg.migrate_answers_on_screen_default();
+        assert!(cfg.answers_on_screen, "on-screen answers turned on");
+        assert!(cfg.answers_on_screen_default_applied);
+        // Deliberate opt-out after migration sticks across restarts.
+        cfg.answers_on_screen = false;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert!(
+            saved.contains("\"answers_on_screen_default_applied\":true"),
+            "{saved}"
+        );
+        let mut cfg: AppConfig = serde_json::from_str(&saved).unwrap();
+        cfg.migrate_answers_on_screen_default();
+        assert!(!cfg.answers_on_screen, "manual opt-out after migration sticks");
+        assert!(!cfg.shows_answers_on_screen());
     }
 
     #[test]
