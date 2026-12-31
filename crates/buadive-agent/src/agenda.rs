@@ -323,17 +323,6 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpeechRouteKind {
-    Acknowledgment,
-    Extension,
-    Refinement,
-    Replacement,
-    ExplicitDetour,
-    Hold,
-    Stop,
-}
-
 /// Returns true for standalone courtesy / acknowledgment phrases (`"Thank you."`, `"Thanks!"`,
 /// `"Nice"`, `"Awesome"`, `"Good job"`, `"Perfect"`, `"Appreciate it"`) that must NOT interrupt
 /// an active task (e.g. drawing a house) or get appended to its goal. Dictation commands like
@@ -455,34 +444,6 @@ pub(crate) fn is_same_pending_intent(active_text: &str, incoming_text: &str) -> 
         return false;
     }
     a == b || (b.len() <= 2 && b.iter().all(|w| a.contains(w)))
-}
-
-/// Classifies an incoming user utterance against the active utterance into the D4.2 route kinds.
-#[allow(dead_code)]
-pub(crate) fn classify_route(active: &SteerEvent, ev: &SteerEvent) -> SpeechRouteKind {
-    if ev.signal == buadive_core::SteerSignal::Stop {
-        return SpeechRouteKind::Stop;
-    }
-    if ev.signal == buadive_core::SteerSignal::Hold {
-        return SpeechRouteKind::Hold;
-    }
-    if is_standalone_acknowledgment(&ev.text) {
-        return SpeechRouteKind::Acknowledgment;
-    }
-    match route(active, ev) {
-        Some(Change::Stop) => SpeechRouteKind::Stop,
-        Some(Change::Replace(_) | Change::Discard | Change::DropPrevious | Change::DropOriginal) => {
-            SpeechRouteKind::Replacement
-        }
-        Some(Change::Interrupt(_)) => SpeechRouteKind::ExplicitDetour,
-        Some(Change::Finished) | None => {
-            if ev.extends(active) {
-                SpeechRouteKind::Extension
-            } else {
-                SpeechRouteKind::Refinement
-            }
-        }
-    }
 }
 
 /// True when a task goal involves a destructive or irreversible mutation (e.g. delete/remove)

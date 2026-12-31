@@ -624,7 +624,7 @@ fn clamp_coord(v: i64) -> i32 {
     v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-fn is_trash_label(label: &str) -> bool {
+pub(crate) fn is_trash_label(label: &str) -> bool {
     let d = label.trim().to_ascii_lowercase();
     d.contains("recycle bin") || d == "trash" || d.contains("trash can")
 }
