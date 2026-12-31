@@ -1,22 +1,44 @@
 //! Answers written straight onto the screen, without a panel behind them.
+//!
+//! The surface is the shared click-through overlay (`Panel`:
+//! `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` on Windows, the equivalent
+//! non-activating panel on macOS/Linux), so text never takes a click
+//! or focus. Placement reads the screen back to find a blank area;
+//! the caption's own pixels are excluded from that read (see
+//! `capture_screen`), so it never mistakes itself for page content
+//! and wanders. There is no background or shade at any point:
+//! legibility over busy content comes from the contrasting outline
+//! around each glyph (`draw_outlined` below).
 use crate::placement::{CELL, NOTCH, ScreenMap};
-use crate::panel::{escape_down, main_scale, monitor_at, Panel};
+#[cfg(unix)]
+use crate::panel::main_scale;
+use crate::panel::{escape_down, monitor_at, pump_messages, Panel};
+#[cfg(unix)]
 use crate::screenshot::capture_without;
-use crate::typography::{draw_outlined, inter, measure_text};
+use crate::typography::{draw_text, inter, measure_text};
 use fontdue::Font;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use tiny_skia::Pixmap;
 
 const TITLE: &str = "BUA Dive Answer";
-const SIZE: f32 = 18.;
-const LINE: f32 = 25.;
-/// Column widths to try. Narrow ones fit beside a page.
-const WIDTHS: [f32; 3] = [400., 320., 250.];
+/// Window class for the overlay. Ignored on macOS/Linux, but Windows
+/// `CreateWindowExW` refuses an empty class name, which is one of the
+/// reasons this surface could never appear there.
+const CLASS: &str = "BUADiveAnswerClass";
+/// Medium-large answer text, in points. The notch reply this replaces
+/// is 11.8px inside an opaque drawer; on-screen answers are read at
+/// arm's length over arbitrary content, so they are roughly double.
+const SIZE: f32 = 23.;
+const LINE: f32 = 32.;
+/// Column widths to try. Narrow ones fit beside a page. Wider than
+/// the old 18px columns so a line still holds a readable phrase at
+/// the larger size instead of wrapping every few words.
+const WIDTHS: [f32; 3] = [480., 380., 300.];
 const MAX_LINES: usize = 20;
 /// Lines set aside while the length of an answer is still unknown, if there is space for them.
 const ROOMS: [usize; 2] = [9, 4];
-const EDGE: f32 = 6.;
+const EDGE: f32 = 8.;
 const FADE: f32 = 0.25;
 /// Pause between words.
 const PACE: Duration = Duration::from_millis(40);
@@ -53,21 +75,21 @@ pub fn clear_caption() {
 fn send(message: Message) {
     // Sender slot, not a bare OnceLock: a loop that died (panel
     // creation failure, spawn failure) used to leave a dead sender
-    // stored forever, silently swallowing every later caption.
-    static CAPTION: OnceLock<Mutex<Option<mpsc::Sender<Message>>>> = OnceLock::new();
+    // stored forever, silently swallowing every later caption. The
+    // slot is generation-tagged: two senders racing a dead loop both
+    // fail, and force-replacing unconditionally let the second one
+    // orphan the first one's freshly spawned caption thread (two
+    // panels, one unreachable). Only the sender that still owns the
+    // current generation may replace it.
+    static CAPTION: OnceLock<Mutex<Option<(u64, mpsc::Sender<Message>)>>> = OnceLock::new();
     let slot = CAPTION.get_or_init(|| Mutex::new(None));
-    let sender = |force_new: bool| -> Option<mpsc::Sender<Message>> {
-        let mut slot = slot.lock().unwrap();
-        if !force_new {
-            if let Some(tx) = slot.as_ref() {
-                return Some(tx.clone());
-            }
-        }
+    let spawn_locked = |slot: &mut Option<(u64, mpsc::Sender<Message>)>| {
+        let generation = slot.as_ref().map_or(0, |(g, _)| g + 1);
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new().name("buadive-caption".into()).spawn(move || run(rx)) {
             Ok(_) => {
-                *slot = Some(tx.clone());
-                Some(tx)
+                *slot = Some((generation, tx.clone()));
+                Some((generation, tx))
             }
             Err(e) => {
                 tracing::warn!("Answer text could not start: {e}");
@@ -76,9 +98,27 @@ fn send(message: Message) {
             }
         }
     };
-    if let Some(tx) = sender(false) {
+    let current = {
+        let mut slot = slot.lock().unwrap();
+        match slot.as_ref() {
+            Some((generation, tx)) => Some((*generation, tx.clone())),
+            None => spawn_locked(&mut slot),
+        }
+    };
+    if let Some((generation, tx)) = current {
         if let Err(mpsc::SendError(message)) = tx.send(message) {
-            if let Some(tx) = sender(true) {
+            let replacement = {
+                let mut slot = slot.lock().unwrap();
+                match slot.as_ref() {
+                    // Another sender already replaced the dead loop:
+                    // use theirs instead of orphaning it.
+                    Some((current_generation, tx)) if *current_generation != generation => {
+                        Some(tx.clone())
+                    }
+                    _ => spawn_locked(&mut slot).map(|(_, tx)| tx),
+                }
+            };
+            if let Some(tx) = replacement {
                 let _ = tx.send(message);
             }
         }
@@ -94,7 +134,8 @@ struct Spot {
     y: i32,
     width: f32,
     light: bool,
-    /// Nowhere is blank enough, so the words need shading behind them.
+    /// Nowhere is blank enough; the words sit over content and rely
+    /// on their outline alone (there is never a shade behind them).
     busy: bool,
 }
 
@@ -131,6 +172,17 @@ impl Shown {
     fn update(&mut self, text: String, stay: Option<Duration>) {
         let lines = wrap(&text, inter(true), self.spot.width);
         let changed = !continues(&self.lines, &lines);
+        if changed {
+            // A different answer, not a continuation (chat reply
+            // replaced by the task summary, a corrected draft): the
+            // written-word count and fade clock belong to the old
+            // text. Keeping them drew the new answer instantly at
+            // the old word offset and could start its stay timer
+            // before a word was paced out.
+            self.words = 0;
+            self.wrote = Instant::now();
+            self.since = Instant::now();
+        }
         (self.text, self.lines, self.stay, self.end) = (text, lines, stay, None);
         if self.lines.len() > self.room {
             self.room = (self.lines.len() + 2).min(MAX_LINES);
@@ -189,8 +241,171 @@ impl Shown {
     }
 }
 
+/// Pixels per point on the main display. macOS/Linux report display
+/// geometry in points and scale the pixmap to match; Windows reports
+/// physical pixels, so the caption converts geometry to points here
+/// and back at present time, keeping every placement decision in one
+/// unit system on every platform.
+#[cfg(unix)]
+fn caption_scale() -> f32 {
+    main_scale()
+}
+
+#[cfg(windows)]
+fn caption_scale() -> f32 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTONEAREST) };
+    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    (dpi_x.max(96) as f32 / 96.).clamp(1., 3.)
+}
+
+/// Main display bounds in points: `(left, top, right, bottom)`.
 fn screen() -> (i32, i32, i32, i32) {
-    monitor_at(0, 0).unwrap_or((0, 0, 1280, 720))
+    let (left, top, right, bottom) = monitor_at(0, 0).unwrap_or((0, 0, 1280, 720));
+    #[cfg(windows)]
+    {
+        let scale = caption_scale();
+        let points = |v: i32| (v as f32 / scale).round() as i32;
+        (points(left), points(top), points(right), points(bottom))
+    }
+    #[cfg(unix)]
+    {
+        (left, top, right, bottom)
+    }
+}
+
+/// Shows the pixmap at a spot measured in points.
+fn present(panel: &Panel, spot: Spot, pixmap: &Pixmap, opacity: f32) {
+    #[cfg(unix)]
+    panel.present_scaled(
+        spot.x,
+        spot.y,
+        pixmap,
+        pixmap.width() as f32 / size(spot.width, 1).0,
+        opacity,
+    );
+    #[cfg(windows)]
+    {
+        // The Windows panel presents the pixmap 1:1 in physical
+        // pixels; the pixmap is already rendered at display scale,
+        // so only the origin converts back from points.
+        let scale = caption_scale();
+        panel.present(
+            (spot.x as f32 * scale).round() as i32,
+            (spot.y as f32 * scale).round() as i32,
+            pixmap,
+            opacity,
+        );
+    }
+}
+
+/// Reads the display back at placement resolution, excluding the
+/// caption itself. `own` is the caption's current rectangle in
+/// points relative to the display origin, if it is showing.
+fn capture_screen(
+    origin: (i32, i32),
+    width: i32,
+    height: i32,
+    cols: i32,
+    rows: i32,
+    own: Option<(i32, i32, i32, i32)>,
+) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        // macOS excludes the titled window from the capture itself;
+        // Linux cannot, which is why the periodic recheck (the only
+        // capture taken while the caption is visible) is disabled
+        // there in `run`.
+        let _ = own;
+        capture_without(Some(TITLE), (origin.0, origin.1, width, height), cols, rows).ok()
+    }
+    #[cfg(windows)]
+    {
+        // GDI captures every topmost layered window, and this panel
+        // deliberately stays `WDA_NONE` so answers remain visible in
+        // the user's own recordings. Self-exclusion therefore happens
+        // here instead: capture, then blank the caption's own
+        // rectangle before placement analysis (see `mask_own_text`).
+        let scale = caption_scale();
+        let physical = |v: i32| (v as f32 * scale).round() as i32;
+        let mut bgra = crate::screenshot::capture_scaled_bgra(
+            None,
+            physical(origin.0),
+            physical(origin.1),
+            physical(width),
+            physical(height),
+            cols,
+            rows,
+        )
+        .ok()?;
+        if let Some((x, y, w, h)) = own {
+            mask_own_text(&mut bgra, cols as usize, rows as usize, (x, y, w, h));
+        }
+        Some(bgra)
+    }
+}
+
+/// Blanks the caption's own rectangle (points, display-relative) in a
+/// placement-resolution capture, filling it with the average colour
+/// of its border. The area then reads as blank at roughly the
+/// brightness of what surrounds it, so placement neither flees its
+/// own text nor flips the face colour because of it. The trade-off
+/// is a blind spot exactly the caption's size: content changing
+/// underneath a showing answer is not detected until the next
+/// answer is placed. The outlined text stays readable meanwhile.
+#[cfg_attr(unix, allow(dead_code))] // Windows capture path + tests.
+fn mask_own_text(bgra: &mut [u8], cols: usize, rows: usize, own: (i32, i32, i32, i32)) {
+    if cols == 0 || rows == 0 || bgra.len() < cols * rows * 4 {
+        return;
+    }
+    let cell = |v: i32| (v / CELL).clamp(0, i32::MAX) as usize;
+    let (x0, y0) = (cell(own.0).min(cols), cell(own.1).min(rows));
+    let (x1, y1) = (
+        cell(own.0.saturating_add(own.2)).min(cols),
+        cell(own.1.saturating_add(own.3)).min(rows),
+    );
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    // Border average: the ring just outside the rectangle, so the
+    // fill matches the page around the text, not the text itself.
+    let (mut sum, mut count) = ([0u64; 3], 0u64);
+    let mut sample = |x: usize, y: usize| {
+        let p = &bgra[(y * cols + x) * 4..][..3];
+        for (total, value) in sum.iter_mut().zip(p) {
+            *total += u64::from(*value);
+        }
+        count += 1;
+    };
+    for x in x0.saturating_sub(1)..x1.min(cols - 1) + 1 {
+        if y0 > 0 {
+            sample(x, y0 - 1);
+        }
+        if y1 < rows {
+            sample(x, y1);
+        }
+    }
+    for y in y0..y1 {
+        if x0 > 0 {
+            sample(x0 - 1, y);
+        }
+        if x1 < cols {
+            sample(x1, y);
+        }
+    }
+    let fill = if count == 0 {
+        [0u8; 3]
+    } else {
+        sum.map(|total| (total / count) as u8)
+    };
+    for y in y0..y1 {
+        for x in x0..x1 {
+            bgra[(y * cols + x) * 4..][..3].copy_from_slice(&fill);
+        }
+    }
 }
 
 /// True if `new` only adds words after `old`, so what is already written can stay.
@@ -222,7 +437,7 @@ fn coalesce_burst(first: Message, rest: impl Iterator<Item = Message>) -> (Messa
 }
 
 fn run(rx: mpsc::Receiver<Message>) {
-    let Ok(panel) = Panel::new("", TITLE) else { return };
+    let Ok(panel) = Panel::new(CLASS, TITLE) else { return };
     let mut visible = false;
     let hide = |visible: &mut bool| {
         panel.set_visible(false);
@@ -233,6 +448,10 @@ fn run(rx: mpsc::Receiver<Message>) {
     let mut dismissed = false;
     let mut opacity = 0.;
     loop {
+        // The overlay window lives on this thread; on Windows its
+        // message queue must be drained or the layered window goes
+        // stale/ghosted. No-op on macOS/Linux.
+        pump_messages();
         let busy = shown.as_ref().is_some_and(|s| {
             opacity < 1. || s.words < s.total() || s.end.is_none_or(|end| Instant::now() + Duration::from_millis(300) > end)
         });
@@ -299,7 +518,7 @@ fn run(rx: mpsc::Receiver<Message>) {
         let next = (s.since.elapsed().as_secs_f32() / FADE).min(left / FADE).clamp(0.02, 1.);
         if next != opacity || wrote {
             opacity = next;
-            panel.present_scaled(s.spot.x, s.spot.y, &s.pixmap, s.pixmap.width() as f32 / size(s.spot.width, 1).0, opacity);
+            present(&panel, s.spot, &s.pixmap, opacity);
             if !visible {
                 panel.set_visible(true);
                 visible = true;
@@ -313,9 +532,19 @@ fn run(rx: mpsc::Receiver<Message>) {
 fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
     let (left, top, right, bottom) = screen();
     let (cols, rows) = (((right as i64 - left as i64) / CELL as i64) as i32, ((bottom as i64 - top as i64) / CELL as i64) as i32);
-    let map = capture_without(Some(TITLE), (left, top, (right as i64 - left as i64).clamp(0, i32::MAX as i64) as i32, (bottom as i64 - top as i64).clamp(0, i32::MAX as i64) as i32), cols, rows)
-        .ok()
-        .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
+    let own = current.map(|(s, room)| {
+        let (w, h) = size(s.width, room);
+        (s.x.saturating_sub(left), s.y.saturating_sub(top), w.ceil() as i32, h.ceil() as i32)
+    });
+    let map = capture_screen(
+        (left, top),
+        (right as i64 - left as i64).clamp(0, i32::MAX as i64) as i32,
+        (bottom as i64 - top as i64).clamp(0, i32::MAX as i64) as i32,
+        cols,
+        rows,
+        own,
+    )
+    .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
     let Some(map) = map else {
         // The screen can't be read.
         return current.or_else(|| {
@@ -373,10 +602,12 @@ fn pick(map: &ScreenMap, text: &str, arriving: bool, current: Option<(Spot, usiz
 #[test]
 fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
     let (cols, rows) = (750, 490);
-    // Text covers the page except for 320 points on the right.
+    // Text covers the page except for 360 points on the right: too
+    // narrow for the wide columns at the medium-large answer size,
+    // wide enough for the narrowest plus placement margins.
     let mut bgra = vec![250u8; cols * rows * 4];
     for y in 0..rows {
-        for x in (0..cols - 160).step_by(3) {
+        for x in (0..cols - 180).step_by(3) {
             if y % 9 < 5 { bgra[(y * cols + x) * 4..][..3].fill(30); }
         }
     }
@@ -384,7 +615,7 @@ fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
     let text = "Air molecules scatter short blue wavelengths of sunlight far more than red.";
     for arriving in [false, true] {
         let (spot, room) = pick(&map, text, arriving, None).unwrap();
-        assert!(!spot.busy && spot.light && spot.width == 250. && spot.x >= 1180, "{spot:?}");
+        assert!(!spot.busy && spot.light && spot.width == WIDTHS[2] && spot.x >= 1140, "{spot:?}");
         assert!(room >= wrap(text, inter(true), spot.width).len());
         assert_eq!(pick(&map, text, arriving, Some((spot, room))), Some((spot, room)), "it stays there");
         // From on top of the page it moves into the margin.
@@ -395,15 +626,60 @@ fn a_narrower_column_is_used_when_only_a_margin_is_blank() {
 }
 
 #[test]
-fn only_words_over_other_content_are_shaded() {
+fn words_never_get_a_background_or_shade() {
+    // Busy or blank underneath, the drawing is identical: outlined
+    // glyphs on transparency, nothing painted between or behind them.
     let lines = ["One two".to_string()];
-    let clear = |busy| {
+    let render = |busy| {
         let mut pixmap = blank(400., 1).unwrap();
         draw(&mut pixmap, &lines, 0..2, Spot { x: 0, y: 0, width: 400., light: false, busy });
-        pixmap.pixels().iter().filter(|p| p.alpha() == 0).count() as f32 / pixmap.pixels().len() as f32
+        pixmap
     };
-    let (plain, shaded) = (clear(false), clear(true));
-    assert!(plain > shaded + 0.05 && shaded > 0.5, "{plain} {shaded}");
+    let (plain, over_content) = (render(false), render(true));
+    assert_eq!(plain.data(), over_content.data(), "busy content must not add a shade");
+    let pixels = plain.pixels();
+    let clear = pixels.iter().filter(|p| p.alpha() == 0).count() as f32 / pixels.len() as f32;
+    assert!(clear > 0.8, "only the glyphs and their outline are painted: {clear}");
+    // Light face and dark outline both present, at full strength.
+    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() > 240), "face");
+    assert!(pixels.iter().any(|p| p.alpha() == 255 && p.red() < 30), "outline");
+    // Corners stay fully transparent: no panel, no box.
+    for corner in [0, plain.width() as usize - 1, pixels.len() - plain.width() as usize, pixels.len() - 1] {
+        assert_eq!(pixels[corner].alpha(), 0, "corner {corner}");
+    }
+}
+
+#[test]
+fn answer_text_is_medium_large() {
+    // The whole point of the on-screen answer: far larger than the
+    // 11.8px notch reply, in the 22-24px band, with line spacing
+    // that clears descenders plus the outline.
+    assert!((22. ..=24.).contains(&SIZE), "{SIZE}");
+    assert!(LINE >= SIZE * 1.3, "{LINE} vs {SIZE}");
+    assert!(WIDTHS.iter().all(|w| *w >= SIZE * 12.), "a line holds a phrase: {WIDTHS:?}");
+}
+
+#[test]
+fn own_text_is_masked_out_of_the_placement_capture() {
+    // 100x50 cells of white page with a dark block where the caption
+    // itself is showing; after masking, that block reads as the
+    // surrounding page, so placement sees a blank area there.
+    let (cols, rows) = (100, 50);
+    let mut bgra = vec![250u8; cols * rows * 4];
+    for y in 10..20 {
+        for x in 10..40 {
+            bgra[(y * cols + x) * 4..][..3].fill(10);
+        }
+    }
+    // Caption rect in points: cells are CELL points each.
+    mask_own_text(&mut bgra, cols, rows, (10 * CELL, 10 * CELL, 30 * CELL, 10 * CELL));
+    let map = ScreenMap::new(&bgra, cols, rows).unwrap();
+    let area = map.at(10, 10, 30, 10).unwrap();
+    assert!(area.is_blank(), "own text must not count as content: {area:?}");
+    assert!(map.brightness(area, 30, 10) > 200, "fill matches the light page");
+    // Degenerate inputs are ignored, not panics.
+    mask_own_text(&mut bgra, cols, rows, (-500, -500, 10, 10));
+    mask_own_text(&mut [], 0, 0, (0, 0, 10, 10));
 }
 
 fn size(width: f32, lines: usize) -> (f32, f32) {
@@ -411,18 +687,39 @@ fn size(width: f32, lines: usize) -> (f32, f32) {
 }
 
 fn blank(width: f32, lines: usize) -> Option<Pixmap> {
-    let (scale, (w, h)) = (main_scale(), size(width, lines));
+    let (scale, (w, h)) = (caption_scale(), size(width, lines));
     Pixmap::new((w * scale).ceil() as u32, (h * scale).ceil() as u32)
 }
 
-/// Fills left, top, right and height with a mostly opaque colour.
-fn shade(pixmap: &mut Pixmap, (r, g, b): (u8, u8, u8), [left, top, right, height]: [f32; 4]) {
-    let mut paint = tiny_skia::Paint::default();
-    paint.set_color_rgba8(r, g, b, 218);
-    paint.blend_mode = tiny_skia::BlendMode::Source;
-    if let Some(rect) = tiny_skia::Rect::from_ltrb(left.round(), top.round(), right.round(), (top + height).round()) {
-        pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
+/// Outlined text for any background: the glyph is stamped in the
+/// contrasting edge colour at every offset in a small disc, then the
+/// face is drawn on top. That outline is the only legibility aid —
+/// no background, shade or panel is ever painted behind the words.
+/// The disc radius grows with the font size so the outline stays
+/// proportional at the medium-large answer size. Position and size
+/// are in points; `scale` is pixels per point.
+#[allow(clippy::too_many_arguments)]
+fn draw_outlined(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    text: &str,
+    px: f32,
+    scale: f32,
+    x: f32,
+    baseline: f32,
+    face: (u8, u8, u8),
+    edge: (u8, u8, u8),
+) {
+    let (x, y) = ((x * scale) as i32, (baseline * scale) as i32);
+    let radius = ((px * 0.09) * scale).round().max(1.) as i32;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            if (dx, dy) != (0, 0) && dx * dx + dy * dy <= radius * radius + 1 {
+                draw_text(pixmap, font, text, px * scale, x + dx, y + dy, edge);
+            }
+        }
     }
+    draw_text(pixmap, font, text, px * scale, x, y, face);
 }
 
 /// Draws the words in `range`, counted over all lines. Lines start at the left so that written words stay put.
@@ -436,11 +733,7 @@ fn draw(pixmap: &mut Pixmap, lines: &[String], range: std::ops::Range<usize>, sp
         let mut x = EDGE;
         for word in line.split(' ') {
             if range.contains(&index) {
-                if spot.busy {
-                    let end = x + measure_text(word, SIZE, Some(font)) + EDGE;
-                    shade(pixmap, edge, [if x == EDGE { 0. } else { x }, EDGE + i as f32 * LINE, end, LINE].map(|v| v * scale));
-                }
-                draw_outlined(pixmap, font, word, SIZE, scale, x, EDGE + i as f32 * LINE + 18., face, edge);
+                draw_outlined(pixmap, font, word, SIZE, scale, x, EDGE + i as f32 * LINE + SIZE, face, edge);
             }
             x += measure_text(word, SIZE, Some(font)) + measure_text(" ", SIZE, Some(font));
             index += 1;
@@ -462,19 +755,57 @@ fn an_arriving_answer_adds_words_without_moving_written_ones() {
 }
 
 fn wrap(text: &str, font: Option<&Font>, width: f32) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.replace("**", "").replace('`', "").lines() {
+    // Only MAX_LINES ever render. Stop wrapping once one line past
+    // the cap proves truncation: placement wraps the answer at
+    // three widths (twice while arriving), and wrapping a whole
+    // long reply at each width paid for text that is discarded.
+    // Width is tracked incrementally instead of re-measuring the
+    // growing line per word.
+    let space = measure_text(" ", SIZE, font);
+    let mut lines: Vec<String> = Vec::new();
+    'outer: for paragraph in text.lines() {
         let mut line = String::new();
-        for word in paragraph.split_whitespace() {
+        let mut line_width = 0.0f32;
+        for raw_word in paragraph.split_whitespace() {
+            // Markdown markers strip per word: replacing over the
+            // whole answer copied it twice before wrapping began.
+            let cleaned;
+            let word = if raw_word.contains("**") || raw_word.contains('`') {
+                cleaned = raw_word.replace("**", "").replace('`', "");
+                cleaned.as_str()
+            } else {
+                raw_word
+            };
+            if word.is_empty() {
+                continue;
+            }
             let word = crate::typography::fit(word, SIZE, font, width);
-            let longer = if line.is_empty() { word.clone() } else { format!("{line} {word}") };
-            if measure_text(&longer, SIZE, font) <= width {
-                line = longer;
+            let word_width = measure_text(&word, SIZE, font);
+            let longer_width = if line.is_empty() {
+                word_width
+            } else {
+                line_width + space + word_width
+            };
+            if longer_width <= width {
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(&word);
+                line_width = longer_width;
             } else {
                 lines.push(std::mem::replace(&mut line, word));
+                line_width = word_width;
+                if lines.len() > MAX_LINES {
+                    break 'outer;
+                }
             }
         }
-        if !line.is_empty() { lines.push(line); }
+        if !line.is_empty() {
+            lines.push(line);
+            if lines.len() > MAX_LINES {
+                break;
+            }
+        }
     }
     if lines.len() > MAX_LINES {
         lines.truncate(MAX_LINES);
@@ -501,6 +832,33 @@ fn answers_wrap_within_the_width_and_long_ones_end_with_an_ellipsis() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_the_answer_resets_word_pacing() {
+        let spot = Spot { x: 0, y: 0, width: 400., light: false, busy: false };
+        let now = Instant::now();
+        let mut shown = Shown {
+            text: "first answer here".into(),
+            lines: wrap("first answer here", inter(true), spot.width),
+            stay: None,
+            words: 3,
+            wrote: now,
+            pixmap: blank(spot.width, 4).unwrap(),
+            room: 4,
+            spot,
+            unsettled: false,
+            checked: now,
+            since: now,
+            end: None,
+        };
+        // Continuation keeps the written count.
+        shown.update("first answer here now".into(), None);
+        assert_eq!(shown.words, 3);
+        // A different answer restarts pacing from zero.
+        shown.update("completely different reply".into(), Some(Duration::from_secs(8)));
+        assert_eq!(shown.words, 0);
+        assert!(shown.end.is_none(), "stay starts only once written out");
+    }
 
     #[test]
     fn burst_coalesces_to_last_message_and_keeps_clear_semantics() {

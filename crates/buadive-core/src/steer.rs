@@ -441,6 +441,7 @@ impl SteerEvent {
             && earlier_tokens.iter().zip(&tokens).all(|(a, b)| token_eq(a, b))
     }
 
+    pub fn intent(&self) -> Intent { classify_intent(&self.text) }
     pub fn is_user_intent(&self) -> bool {
         matches!(
             self.source,
@@ -450,6 +451,137 @@ impl SteerEvent {
                 | SteerSource::TextFinal
         )
     }
+}
+
+/// Chat vs job: fail-closed. Only a positive imperative is a Job;
+/// greetings, questions, mentions, fragments are Chat and must never act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent { Chat, Job, Control }
+
+pub fn classify_intent(text: &str) -> Intent {
+    let lower = text.trim().to_ascii_lowercase();
+    let clean: String = lower.chars().map(|c| if c.is_alphanumeric() || c=='\'' { c } else { ' ' }).collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if words.is_empty() { return Intent::Chat; }
+    if matches!(words.as_slice(), ["stop"]|["cancel"]|["pause"]|["resume"]|["wait"]|["hold","on"]|["ruk"]|["ruko"]|["band","karo"]) { return Intent::Control; }
+    // Questions are chat, except polite imperative "can/could/will you <verb>".
+    let polite = matches!(words.first(), Some(&"can"|&"could"|&"will"|&"would")) && words.get(1)==Some(&"you");
+    if lower.contains('?') && !polite { return Intent::Chat; }
+    if matches!(words.first(), Some(&"how"|&"what"|&"why"|&"when"|&"where"|&"who"|&"which"|&"is"|&"are"|&"do"|&"does"|&"did")) && !polite { return Intent::Chat; }
+    if matches!(words.first(), Some(&"hey"|&"hi"|&"hello"|&"yo"|&"bro"|&"brh"|&"thanks"|&"thank"|&"ok"|&"okay"|&"yeah"|&"yes"|&"no"|&"lol"|&"haha")) {
+        // Greeting lead only becomes job if an imperative follows it.
+        let rest = &words[1..];
+        return if rest.first().is_some_and(|w| is_imperative(w)) && rest.len()>=2 { Intent::Job } else { Intent::Chat };
+    }
+    // Reports / past tense / negation statements are chat.
+    if matches!(words.first(), Some(&"i"|&"we"|&"he"|&"she"|&"they"|&"it"|&"this"|&"that")) { return Intent::Chat; }
+    let start = if polite { 2 } else if matches!(words.first(), Some(&"please"|&"pls"|&"kindly")) { 1 } else { 0 };
+    if words.get(start).is_some_and(|w| is_imperative(w)) && words.len() > start+1 { return Intent::Job; }
+    // Hindi/Hinglish verb-final: "<target> kholo/band karo/click karo..."
+    if words.last().is_some_and(|w| matches!(*w,"kholo"|"khol"|"chalao"|"bhejo"|"likho"|"dabao"|"karo"|"kar")) && words.len()>=2 { return Intent::Job; }
+    Intent::Chat
+}
+/// Triple-brain routing. Brain 1 (intent): a fast LLM turn classifies the
+/// utterance into exactly one lane and returns structured JSON. Brain 2
+/// (chat): plain-text reply, no tools. Brain 3 (planner): desktop agent.
+/// No greeting/keyword hardcode decides the lane; the heuristic
+/// `classify_intent` is only the fail-safe when brain 1 is unreachable,
+/// times out, or returns unparseable output, and it is fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrainRoute { Chat, Task, Steer, Control, Unclear }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IntentVerdict {
+    pub route: BrainRoute,
+    pub needs_screen: bool,
+    pub confidence: f32,
+}
+
+/// System prompt for brain 1. Small label set, mutually exclusive,
+/// examples per lane, structured output only (router pattern).
+pub fn intent_brain_system_prompt() -> &'static str {
+    "You are the intent router of a desktop assistant. Classify the user message into exactly one route. Reply with ONLY one JSON object, no prose: {\"route\":\"chat|task|steer|control|unclear\",\"needs_screen\":true|false,\"confidence\":0.0-1.0}\n\
+chat: conversation, greeting, question, opinion, joke, report, or anything that only needs a reply and must not touch the computer. Examples: 'hi', 'hey brh kya haal hai', 'how can you open youtube?', 'youtube is not opening', 'ye screen pe kya hai?' (needs_screen true).\n\
+task: the user wants an action performed on the computer now, in any language. Examples: 'open youtube', 'youtube kholo', 'close this tab', 'can you send that mail', 'compare these two offers on screen' (needs_screen true).\n\
+steer: a correction, addition, or answer that modifies a task already in progress (only when context says a task is pending). Examples: 'no wait, the other tab', 'usme mera naam likh do', 'yes send it'.\n\
+control: stop, pause, resume, or cancel the assistant itself. Examples: 'stop', 'ruk jao', 'resume'.\n\
+unclear: fragment or ambiguous; acting would be a guess. Examples: 'hey beh whar', 'youtube', 'that one'.\n\
+needs_screen is true only when answering or acting requires seeing the current screen. confidence is your honest probability. When unsure between chat and task, choose unclear with low confidence; never guess task."
+}
+
+pub fn intent_brain_user_prompt(text: &str, has_pending_task: bool, last_goal: Option<&str>) -> String {
+    let mut p = format!("task_pending: {}\n", has_pending_task);
+    if let Some(g) = last_goal.filter(|g| !g.trim().is_empty()) {
+        p.push_str(&format!("last_goal: {}\n", g.trim()));
+    }
+    p.push_str(&format!("message: {}", text.trim()));
+    p
+}
+
+/// Parse brain-1 output. Accepts the JSON object anywhere in the reply
+/// (models sometimes wrap it); a bare route token is also accepted.
+/// Anything else is None -> caller falls back fail-closed.
+pub fn parse_intent_verdict(raw: &str) -> Option<IntentVerdict> {
+    let route_of = |s: &str| match s.trim().to_ascii_lowercase().as_str() {
+        "chat" => Some(BrainRoute::Chat),
+        "task" | "job" => Some(BrainRoute::Task),
+        "steer" => Some(BrainRoute::Steer),
+        "control" => Some(BrainRoute::Control),
+        "unclear" => Some(BrainRoute::Unclear),
+        _ => None,
+    };
+    if let (Some(a), Some(b)) = (raw.find('{'), raw.rfind('}')) {
+        if b > a {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw[a..=b]) {
+                if let Some(route) = v.get("route").and_then(|r| r.as_str()).and_then(route_of) {
+                    let confidence = v.get("confidence").and_then(|c| c.as_f64())
+                        .map(|c| (c as f32).clamp(0.0, 1.0)).unwrap_or(0.5);
+                    let needs_screen = v.get("needs_screen").and_then(|n| n.as_bool()).unwrap_or(false);
+                    return Some(IntentVerdict { route, needs_screen, confidence });
+                }
+            }
+        }
+    }
+    route_of(raw).map(|route| IntentVerdict { route, needs_screen: false, confidence: 0.5 })
+}
+
+/// Policy over brain-1 output (separate from classification): confidence
+/// threshold, unclear -> clarification via chat lane, steer/control only
+/// mean something against a pending task. Acting lanes (Task/Steer)
+/// require confidence; everything doubtful degrades to Chat, never to
+/// the planner. None (brain unreachable) -> heuristic fallback, also
+/// fail-closed: only a positive imperative becomes Task.
+pub fn decide_route(verdict: Option<IntentVerdict>, fallback: Intent, has_pending_task: bool) -> BrainRoute {
+    const ACT_MIN_CONFIDENCE: f32 = 0.6;
+    match verdict {
+        None => match fallback {
+            Intent::Job => BrainRoute::Task,
+            Intent::Control if has_pending_task => BrainRoute::Control,
+            _ => BrainRoute::Chat,
+        },
+        Some(v) => match v.route {
+            BrainRoute::Chat | BrainRoute::Unclear => BrainRoute::Chat,
+            BrainRoute::Task if v.confidence >= ACT_MIN_CONFIDENCE => BrainRoute::Task,
+            BrainRoute::Task => BrainRoute::Chat,
+            BrainRoute::Steer if has_pending_task && v.confidence >= ACT_MIN_CONFIDENCE => BrainRoute::Steer,
+            BrainRoute::Steer if !has_pending_task && v.confidence >= 0.85 => BrainRoute::Task,
+            BrainRoute::Steer => BrainRoute::Chat,
+            BrainRoute::Control if has_pending_task => BrainRoute::Control,
+            BrainRoute::Control => BrainRoute::Chat,
+        },
+    }
+}
+
+/// Chat that refers to the screen still needs perception; everything else
+/// takes the fast text-only reply path (no snapshot/DOM/tools/thinking).
+pub fn chat_needs_screen(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    ["screen","screenshot","dekho","dikh","ye kya","yeh kya","is page","this page","on my screen","window me","tab me","upar wala","neeche wala"]
+        .iter().any(|k| lower.contains(k))
+}
+
+fn is_imperative(w: &str) -> bool {
+    matches!(w,"open"|"launch"|"start"|"close"|"click"|"tap"|"press"|"type"|"write"|"send"|"search"|"find"|"go"|"scroll"|"play"|"pause"|"stop"|"switch"|"show"|"download"|"install"|"delete"|"remove"|"create"|"make"|"set"|"change"|"move"|"drag"|"select"|"copy"|"paste"|"save"|"check"|"tell"|"explain"|"read"|"summarize"|"translate"|"book"|"buy"|"order"|"call"|"message"|"reply"|"fill"|"submit"|"upload"|"refresh"|"reload"|"zoom"|"mute"|"unmute"|"lock"|"unlock"|"restart"|"shutdown"|"kholo"|"chalao"|"compare"|"analyse"|"analyze"|"review"|"calculate"|"convert"|"draft"|"prepare"|"plan"|"organise"|"organize"|"sort"|"filter"|"extract"|"fetch"|"get"|"add"|"edit"|"update"|"rename"|"merge"|"print"|"scan"|"record"|"capture"|"summarise"|"fix"|"solve"|"list"|"count"|"measure"|"test"|"verify"|"validate"|"format"|"clean"|"arrange"|"schedule"|"remind"|"note")
 }
 
 /// Coordinates real-time mid-flight steers and instant emergency abort across UI, Voice, UIA, and Agent.
@@ -814,4 +946,41 @@ fn hub_signals_have_safe_defaults_and_are_shared_across_clones() {
     assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(999));
     hub.send(SteerEvent::voice_final("open mail", 2));
     assert_eq!(rx.try_recv().unwrap().queued_epoch, Some(hub.cancel_epoch()));
+}
+
+#[test]
+fn chat_never_classifies_as_job() {
+    for t in ["hey beh whar","hey","hi","what are you doing","how can you open youtube?","youtube is not opening","I told him to open YouTube","bro this is funny","YouTube.","what is your name","hey what is"] {
+        assert_eq!(classify_intent(t), Intent::Chat, "{t}");
+    }
+    for t in ["compare the two offers","analyse this data","fix this error","open youtube","can you open youtube","youtube kholo","click Issues","scroll down","close the tab","hey open youtube","please send it"] {
+        assert_eq!(classify_intent(t), Intent::Job, "{t}");
+    }
+    assert_eq!(classify_intent("stop"), Intent::Control);
+    // Brain-1 verdict parsing + policy: no hardcode lane decision.
+    let v = parse_intent_verdict(r#"{"route":"task","needs_screen":false,"confidence":0.92}"#).unwrap();
+    assert_eq!(decide_route(Some(v), Intent::Chat, false), BrainRoute::Task);
+    let v = parse_intent_verdict("blah {\"route\":\"chat\",\"needs_screen\":true,\"confidence\":0.9}").unwrap();
+    assert!(v.needs_screen);
+    assert_eq!(decide_route(Some(v), Intent::Job, false), BrainRoute::Chat);
+    // Low-confidence task and unclear never act.
+    let v = parse_intent_verdict(r#"{"route":"task","confidence":0.4}"#).unwrap();
+    assert_eq!(decide_route(Some(v), Intent::Job, false), BrainRoute::Chat);
+    let v = parse_intent_verdict(r#"{"route":"unclear","confidence":0.3}"#).unwrap();
+    assert_eq!(decide_route(Some(v), Intent::Job, false), BrainRoute::Chat);
+    // Steer/control need a pending task.
+    let v = parse_intent_verdict(r#"{"route":"steer","confidence":0.9}"#).unwrap();
+    assert_eq!(decide_route(Some(v), Intent::Chat, true), BrainRoute::Steer);
+    assert_eq!(decide_route(Some(v), Intent::Chat, false), BrainRoute::Task);
+    let v = parse_intent_verdict(r#"{"route":"control","confidence":0.95}"#).unwrap();
+    assert_eq!(decide_route(Some(v), Intent::Chat, false), BrainRoute::Chat);
+    assert_eq!(decide_route(Some(v), Intent::Chat, true), BrainRoute::Control);
+    // Brain unreachable: fail-closed heuristic fallback.
+    assert_eq!(decide_route(None, Intent::Chat, false), BrainRoute::Chat);
+    assert_eq!(decide_route(None, Intent::Job, false), BrainRoute::Task);
+    assert_eq!(decide_route(None, Intent::Control, false), BrainRoute::Chat);
+    assert!(parse_intent_verdict("I think this is a task maybe").is_none());
+    assert_eq!(parse_intent_verdict("CHAT").unwrap().route, BrainRoute::Chat);
+    assert!(chat_needs_screen("screen pe kya hai?"));
+    assert!(!chat_needs_screen("what is your name"));
 }

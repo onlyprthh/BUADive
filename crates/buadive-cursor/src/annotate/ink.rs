@@ -22,7 +22,9 @@ impl Ink {
         }
         let mut sequence = Vec::new();
         for item in items {
-            let ms = glide_ms.min(crate::overlay::MAX_GLIDE_MS);
+            // Visible approach travel (floored/capped like a glide);
+            // realtime (0) approaches instantly.
+            let ms = crate::overlay::capped_glide_ms(glide_ms);
             let Some(mut stroke) = Self::new(item, start, ms) else {
                 return Vec::new();
             };
@@ -106,7 +108,7 @@ impl Ink {
             Duration::from_millis((155. + *lengths.last()? * 0.64).clamp(210., 540.) as u64);
         Some(Self {
             start,
-            approach: Duration::from_millis(glide_ms.min(crate::overlay::MAX_GLIDE_MS)),
+            approach: Duration::from_millis(crate::overlay::capped_glide_ms(glide_ms)),
             duration,
             points: points.into(),
             lengths: lengths.into(),
@@ -170,6 +172,10 @@ fn pen_and_ink_agree_across_uneven_intervals() {
         width: None,
     };
     let ink = Ink::new(&item, now, 160).unwrap();
+    // Approach travel is visible (floored), not the old <=55ms hop;
+    // realtime approaches instantly.
+    assert_eq!(ink.approach, Duration::from_millis(crate::overlay::MIN_VISIBLE_GLIDE_MS));
+    assert_eq!(Ink::new(&item, now, 0).unwrap().approach, Duration::ZERO);
     assert_eq!(ink.sample(ink.progress(now)).1, (-50, 20));
     let mid = now + ink.approach + ink.duration / 2;
     assert_eq!(ink.sample(ink.progress(mid)).1, (0, 20));
