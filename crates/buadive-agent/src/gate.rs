@@ -138,6 +138,8 @@ pub struct ExecutionGate {
     /// a second close escaped through those paths.
     close_dispatched: HashSet<String>,
     stats: GateStats,
+    chat_only: bool,
+    allow_self: bool,
 }
 
 impl ExecutionGate {
@@ -145,6 +147,8 @@ impl ExecutionGate {
         Self::default()
     }
 
+    pub fn set_chat_only(&mut self, v: bool) { self.chat_only = v; }
+    pub fn set_allow_self(&mut self, v: bool) { self.allow_self = v; }
     pub fn plan_revision(&self) -> u64 {
         self.plan_revision
     }
@@ -320,6 +324,16 @@ impl ExecutionGate {
     /// barrier, or burn its one consequential attempt — it never ran.
     /// Call `commit` only at the moment of actual dispatch.
     pub fn check(&mut self, req: &DispatchCheck<'_>) -> GateVerdict {
+        // 0. Chat never acts; own UI is never a target. Capability
+        // separation at the single dispatch gate, not prompt pleading.
+        if is_mutating_tool(req.tool) {
+            if self.chat_only {
+                return GateVerdict::HoldUncertainDelivery { reason: "Chat intent: conversation only, no desktop action.".into() };
+            }
+            if !self.allow_self && [req.bound_window, req.current_window].into_iter().flatten().any(is_self_binding) {
+                return GateVerdict::HoldUncertainDelivery { reason: "Self-target blocked: BUA Dive's own window is never clickable.".into() };
+            }
+        }
         // 1. Cancel-generation fencing (highest priority — late responses from old generations CANNOT act)
         if req.action_cancel_generation != req.current_cancel_generation {
             self.stats.stale_rejected += 1;
@@ -1577,4 +1591,29 @@ mod tests {
             canonical_action_hash("hotkey", &json!({"keys": "esc"})),
         );
     }
+    #[test]
+    fn chat_and_self_target_never_dispatch() {
+        let args = json!({"name":"Action"});
+        let bound = WindowBinding{hwnd:1,process_name:"buadive.exe".into(),title:"BUA Dive".into()};
+        fn mk<'a>(args: &'a Value, bound: Option<&'a WindowBinding>) -> DispatchCheck<'a> { DispatchCheck {
+            key: ActionKey{run_id:"r".into(),plan_revision:1,seq:1},
+            action_cancel_generation:0,current_cancel_generation:0,action_dom_generation:0,
+            provider_ready:true,local_dispatch:false,tool:"click",args,
+            bound_window:bound,current_window:bound,consequential_authorized:true,
+        } }
+        let mut g = ExecutionGate::new(); g.set_chat_only(true);
+        assert_ne!(g.check(&mk(&args,None)), GateVerdict::Allow, "chat click blocked");
+        let mut g = ExecutionGate::new();
+        assert_ne!(g.check(&mk(&args,Some(&bound))), GateVerdict::Allow, "self click blocked");
+    }
+}
+
+pub fn is_mutating_tool(tool: &str) -> bool {
+    !matches!(tool, "inspect" | "screenshot" | "observe" | "wait" | "done" | "ask" | "answer")
+}
+fn is_self_binding(w: &WindowBinding) -> bool {
+    let proc = w.process_name.trim().to_ascii_lowercase();
+    if matches!(proc.as_str(), "buadive.exe" | "buadive" | "bua dive") { return true; }
+    let t = w.title.trim().to_ascii_lowercase();
+    matches!(t.as_str(), "bua dive" | "bua dive answer" | "bua dive — confirm" | "bua dive - confirm" | "buadive" | "buadive cursor" | "buadive dynamic notch" | "buadive annotations" | "buadive screen annotations" | "buadive dive lens")
 }

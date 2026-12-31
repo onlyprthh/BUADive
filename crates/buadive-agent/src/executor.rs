@@ -1,4 +1,5 @@
 use anyhow::{anyhow, Result};
+use buadive_core::supervisor::{ActuatorLease, ActuatorPool, CancelFlag, TaskId};
 use buadive_core::{AppCommand, AppConfig, MemoryStore, SteeringHub};
 use buadive_cursor::{
     apply_set_of_mark, candidates_to_number_annotations, capture_cv_region, capture_screenshot,
@@ -135,6 +136,75 @@ impl ShotTransform {
     }
 }
 
+/// Wave-2 actuator gate: when set (segment task sub-runs), every
+/// actuating tool step first takes the supervisor's single
+/// mouse/keyboard lease, so parallel tasks plan/observe concurrently
+/// but never drive the pointer/keyboard at the same time.
+#[derive(Clone)]
+pub(crate) struct ActuatorGate {
+    pool: ActuatorPool,
+    task: TaskId,
+    cancel: CancelFlag,
+}
+
+impl ActuatorGate {
+    /// Take the lease, giving up on either cancel channel. `None`
+    /// means cancelled while waiting — never actuate.
+    async fn acquire(&self, cancel_hub: Option<&SteeringHub>) -> Option<ActuatorLease> {
+        let acquire = self.pool.acquire(self.task, &self.cancel);
+        if let Some(hub) = cancel_hub {
+            tokio::select! {
+                biased;
+                _ = hub.cancelled() => None,
+                lease = acquire => lease,
+            }
+        } else {
+            acquire.await
+        }
+    }
+}
+
+/// Only tools that touch no shared desktop state skip the actuator
+/// lease; anything unlisted is treated as actuating (fail-safe
+/// serialisation). The lease-free set is deliberately narrow:
+/// - `wait`/`watch_dom` sleep/poll — holding the lease for their
+///   duration would block every sibling task; their polling
+///   snapshots are observe-only (non-binding) and the one binding
+///   snapshot at the end takes the lease briefly (see
+///   `binding_snapshot`).
+/// - `list_apps`/`list_files`/`read_file`/`memory_read`/
+///   `memory_search` read files/catalogues, not the desktop.
+/// - `list_windows` reads window metadata through the serial UIA
+///   worker and binds nothing.
+///
+/// Desktop observation is NOT lease-free, however read-only it
+/// looks: `inspect`'s refresh and every capture's post-step
+/// snapshot replace the shared `eN` element bindings, so a parallel
+/// task observing mid-step could rebind the very id a sibling is
+/// about to click; `screenshot` captures torn mid-glide/mid-typing
+/// frames a sibling then plans against; `snippet`
+/// copies to the clipboard by default and focuses its `window`
+/// target. `clipboard_read` likewise serialises: reading it while
+/// a sibling's clipboard_write/paste sequence holds the lease
+/// would observe (and could leak into its prompt) content meant
+/// for the other task's target.
+pub(crate) fn tool_actuates(tool: &str) -> bool {
+    !matches!(
+        tool,
+        "wait" | "watch_dom" | "list_apps" | "list_files" | "list_windows"
+            | "memory_read" | "memory_search" | "read_file"
+    )
+}
+
+/// Lease decision for one tool call. Arguments no longer exempt
+/// capture tools: the earlier exemption read `copy_to_clipboard`
+/// as opt-in while `snippet` defaults it on, and ignored the
+/// focus/binding writes a "plain" capture performs — every
+/// form of `screenshot`/`snippet`/`inspect` serialises.
+pub(crate) fn tool_actuates_args(tool: &str, _args: &Value) -> bool {
+    tool_actuates(tool)
+}
+
 #[derive(Clone)]
 pub struct ToolExecutor {
     pub uia: UiaEngine,
@@ -144,6 +214,7 @@ pub struct ToolExecutor {
     pub uia_signal: Option<UiaChangeSignal>,
     pub numbers: Arc<crate::numbers::NumberOverlayStore>,
     pub(crate) last_shot: Arc<parking_lot::Mutex<Option<ShotTransform>>>,
+    pub(crate) actuator: Option<ActuatorGate>,
 }
 
 /// Linux only moves the overlay for an action with an actual screen target.
@@ -342,7 +413,48 @@ impl ToolExecutor {
             uia_signal: None,
             numbers: Arc::new(crate::numbers::NumberOverlayStore::new()),
             last_shot: Arc::new(parking_lot::Mutex::new(None)),
+            actuator: None,
         }
+    }
+
+    /// Fork for one parallel segment task: actuator gate plus
+    /// per-task observation state. `last_shot` (image-pixel ->
+    /// screen transform) and `numbers` (badge -> control) were
+    /// shared Arcs across sub-runs, so one task's screenshot/show-
+    /// numbers silently re-pointed another task's next click {ix,iy}
+    /// or click_number at the wrong control. The lease serialises
+    /// the capture itself, but the transform/badge mapping is read
+    /// on a later step after the lease was released, so the state
+    /// itself must be per-task.
+    pub(crate) fn with_actuator(mut self, pool: ActuatorPool, task: TaskId, cancel: CancelFlag) -> Self {
+        self.actuator = Some(ActuatorGate { pool, task, cancel });
+        self.last_shot = Arc::new(parking_lot::Mutex::new(None));
+        self.numbers = Arc::new(crate::numbers::NumberOverlayStore::new());
+        self
+    }
+
+    /// Foreground snapshot that replaces the shared `eN` bindings.
+    /// Under the actuator gate it is taken only while holding the
+    /// lease — briefly acquiring it when the calling step is a
+    /// lease-free tool (`wait`/`watch_dom` refresh) — so binding
+    /// ids can never swap under a sibling task mid-step. `None`
+    /// when cancelled while waiting for the lease or the walk
+    /// fails; callers already treat a missing refresh as no new
+    /// snapshot.
+    async fn binding_snapshot(
+        &self,
+        max_nodes: usize,
+        lease_held: bool,
+        cancel_hub: Option<&SteeringHub>,
+    ) -> Option<UiSnapshot> {
+        let _temp_lease = if lease_held {
+            None
+        } else if let Some(gate) = &self.actuator {
+            Some(gate.acquire(cancel_hub).await?)
+        } else {
+            None
+        };
+        self.uia.snapshot_foreground(max_nodes).await.ok()
     }
 
     pub fn with_uia_signal(mut self, signal: UiaChangeSignal) -> Self {
@@ -399,6 +511,23 @@ impl ToolExecutor {
             check_cancel()
         };
         check_cancel()?;
+        // Actuator lease for the whole step (glide + action + settle):
+        // parallel segment tasks serialise here, planning does not.
+        let _actuator_lease: Option<ActuatorLease> = match &self.actuator {
+            Some(gate) if tool_actuates_args(tool, args) => {
+                let lease = gate.acquire(cancel_hub.as_ref()).await;
+                Some(lease.ok_or_else(|| anyhow!("Cancelled by user"))?)
+            }
+            _ => None,
+        };
+        check_cancel()?;
+        // Self-target hard block: own UI is never clickable/typable.
+        // Launch tools stay allowed so a job typed in the companion
+        // can still open its target app.
+        if matches!(tool, "click"|"click_number"|"toggle"|"select"|"expand"|"type_text"|"scroll"|"drag"|"drag_drop"|"hotkey"|"key"|"press")
+            && last_snap.is_some_and(|snap| buadive_uia::is_self_window(&snap.window)) {
+            anyhow::bail!("self_target: BUA Dive's own window is never a target; focus the target app first");
+        }
         let started = Instant::now();
         let cursor = self.cursor.as_ref().filter(|_| cfg.animate_cursor);
         let cursor = {
@@ -1048,6 +1177,19 @@ impl ToolExecutor {
                         matched_node = last_snap.and_then(|s| s.find_node(Some(&cand.element_id), None));
                     }
                 }
+                // Duplicate control refusal: a name shared by several
+                // live controls (tab X vs window X) must not be
+                // resolved by coordinates, image pixels, or visual
+                // grounding riding along in the same step — identical
+                // labels are indistinguishable in pixels too, and a
+                // guessed point is exactly the wrong-X failure. Only
+                // an exact id/badge identity (matched above) resolves
+                // it.
+                if matched_node.is_none() {
+                    if let Some(err) = duplicate_name_refusal(last_snap, name) {
+                        return Err(anyhow!(err));
+                    }
+                }
                 // An identity target with geometry wins over any point
                 // in the same step: the point never lands, and consent
                 // judged the identity control by its label.
@@ -1295,6 +1437,13 @@ impl ToolExecutor {
                                         aborted_by_user = true;
                                         output = "Aborted by user override.".into();
                                     } else {
+                                        // UIA-first: the live element under
+                                        // the point must still be this
+                                        // control, not an overlay that
+                                        // appeared during activation.
+                                        let expected = node_at_live_center(node, live_center);
+                                        validate_click_point(&self.uia, window, Some(&expected), cx, cy, name, unjudged_point).await?;
+                                        check_cancel()?;
                                         let touched = click_fallback_dispatch(
                                             independent,
                                             window,
@@ -1319,6 +1468,13 @@ impl ToolExecutor {
                                 aborted_by_user = true;
                                 output = "Aborted by user override.".into();
                             } else {
+                                // Verified identity is not topmost
+                                // identity: an overlay covering the
+                                // centre would take the hardware
+                                // click. ElementFromPoint decides.
+                                let expected = node_at_live_center(node, live_center);
+                                validate_click_point(&self.uia, window, Some(&expected), cx, cy, name, unjudged_point).await?;
+                                check_cancel()?;
                                 click_fallback_dispatch(
                                     independent,
                                     window,
@@ -1334,7 +1490,10 @@ impl ToolExecutor {
                     } else if let Some((cx, cy)) = explicit_xy {
                         // Unverified incidental node (coordinate/visual
                         // click): act on the explicit point only, never
-                        // invoke the unverified element.
+                        // invoke the unverified element. The live
+                        // element under the point must not positively
+                        // be a different/protected/disabled control.
+                        validate_click_point(&self.uia, window, Some(node), cx, cy, name, unjudged_point).await?;
                         check_cancel()?;
                         let touched = click_fallback_dispatch(
                             independent,
@@ -1369,6 +1528,8 @@ impl ToolExecutor {
                     #[cfg(not(any(target_os = "linux", windows)))]
                     let touch = false;
                     if touch {
+                        validate_click_point(&self.uia, window, None, cx, cy, name, unjudged_point).await?;
+                        check_cancel()?;
                         #[cfg(target_os = "linux")]
                         {
                             let target = &last_snap.ok_or_else(|| anyhow!("No window for independent tap"))?.window;
@@ -1389,20 +1550,18 @@ impl ToolExecutor {
                         // dropping a minus sign `y=+1085` when active window is on an upper monitor
                         // at `y=-2171..-61`, which would otherwise click the desktop and select files!).
                         if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
-                            let margin = 120;
-                            let dropped_y_sign = win.bottom < 0 && cy > 0;
-                            let dropped_x_sign = win.right < 0 && cx > 0;
-                            let way_outside = cx < win.left - margin
-                                || cx > win.right + margin
-                                || cy < win.top - margin
-                                || cy > win.bottom + margin;
-                            if dropped_y_sign || dropped_x_sign || way_outside {
+                            if point_way_outside_window(win, cx, cy) {
                                 return Err(anyhow!(
                                     "Blocked off-window click at ({cx},{cy}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!) and stay inside WIN bounds!",
                                     win.left, win.top, win.right, win.bottom
                                 ));
                             }
                         }
+                        // UIA-first grounding: a live protected,
+                        // disabled, or unjudged consequential control
+                        // under the point refuses the coordinate
+                        // click, however fresh the snapshot looked.
+                        validate_click_point(&self.uia, window, None, cx, cy, name, unjudged_point).await?;
                         check_cancel()?;
                         click_fallback_dispatch(
                             independent, window, cx, cy, right, double, "coordinate click",
@@ -1499,6 +1658,12 @@ impl ToolExecutor {
                                 {
                                     aborted_by_user = true;
                                 } else {
+                                    // Verified identity is not topmost
+                                    // identity: an overlay over the
+                                    // field centre would take the
+                                    // click and the typed text.
+                                    let expected = node_at_live_center(node, (cx, cy));
+                                    validate_click_point(&self.uia, window, Some(&expected), cx, cy, name, false).await?;
                                     check_cancel()?;
                                     mouse_click(window, cx, cy, false, false).map_err(|e| {
                                         anyhow!("Could not click the typing target \"{}\" at ({cx},{cy}): {e}. Not typing.", node.name)
@@ -1620,6 +1785,9 @@ impl ToolExecutor {
                                     aborted_by_user = true;
                                     output = "Aborted by user override.".into();
                                 } else {
+                                let expected = node_at_live_center(node, live_center);
+                                validate_click_point(&self.uia, window, Some(&expected), cx, cy, name, false).await?;
+                                check_cancel()?;
                                 let touched = click_fallback_dispatch(
                                     independent, window, cx, cy, false, false, "toggle fallback",
                                 )?;
@@ -1685,6 +1853,9 @@ impl ToolExecutor {
                                 aborted_by_user = true;
                                 output = "Aborted by user override.".into();
                             } else {
+                            let expected = node_at_live_center(node, live_center);
+                            validate_click_point(&self.uia, window, Some(&expected), cx, cy, name, false).await?;
+                            check_cancel()?;
                             let touched = click_fallback_dispatch(
                                 independent, window, cx, cy, false, false, "select fallback",
                             )?;
@@ -1750,6 +1921,9 @@ impl ToolExecutor {
                                 aborted_by_user = true;
                                 output = "Aborted by user override.".into();
                             } else {
+                            let expected = node_at_live_center(node, live_center);
+                            validate_click_point(&self.uia, window, Some(&expected), cx, cy, name, false).await?;
+                            check_cancel()?;
                             let touched = click_fallback_dispatch(
                                 independent, window, cx, cy, false, false, "expand fallback",
                             )?;
@@ -1986,6 +2160,26 @@ impl ToolExecutor {
                         .unwrap_or_default(),
                     relative: req.relative,
                 };
+                // The press point is an actuation like a click: a
+                // sign-dropped source presses a desktop icon and
+                // drags it, and a protected/disabled control under
+                // the source swallows the press while the drag is
+                // reported as done. Canvas/viewport sources have no
+                // element at the point — no evidence, no refusal.
+                // The release point is not validated: dragging a
+                // slider/window/selection legitimately ends over
+                // disabled or unrelated controls.
+                if req.explicit_from {
+                    if let Some(win) = last_snap.map(|s| s.window.rect).filter(|r| !r.is_empty()) {
+                        anyhow::ensure!(
+                            !point_way_outside_window(win, req.fx, req.fy),
+                            "Blocked off-window drag source at ({},{}): active window is [{},{}..{},{}] — check coordinate signs (upper/left monitors use negative coords!)",
+                            req.fx, req.fy, win.left, win.top, win.right, win.bottom
+                        );
+                    }
+                }
+                validate_click_point(&self.uia, window, None, req.fx, req.fy, None, false).await?;
+                check_cancel()?;
                 cue(Some((req.fx, req.fy)), &format!("{} drag", req.button.label()), false)?;
                 let res = mouse_drag_cancellable(window, req.fx, req.fy, req.tx, req.ty, &opts, cursor, || {
                     step_aborted()
@@ -2055,18 +2249,26 @@ impl ToolExecutor {
                 // Support dragging ONE OR MULTIPLE files/items natively without copy/paste!
                 let mut src_points: Vec<(i32, i32)> = Vec::new();
                 let mut src_labels: Vec<String> = Vec::new();
+                // Expected live identity per source point (id/name
+                // sources), validated at the press point before
+                // anything is selected: snapshot geometry alone
+                // ctrl-clicked whatever overlay/reordered row now
+                // covers the source centre.
+                let mut src_expected: Vec<Option<UiNode>> = Vec::new();
                 // Every requested source must resolve BEFORE anything is
                 // selected or dragged: silently dropping unresolved ids
                 // dragged a subset and reported full success, and a
                 // duplicated source ctrl-clicks the same file twice,
                 // toggling it back OUT of the multi-selection.
                 let mut unresolved: Vec<String> = Vec::new();
-                let push_src = |pt: (i32, i32), label: String,
+                let push_src = |pt: (i32, i32), label: String, expected: Option<UiNode>,
                                     points: &mut Vec<(i32, i32)>,
-                                    labels: &mut Vec<String>| {
+                                    labels: &mut Vec<String>,
+                                    expecteds: &mut Vec<Option<UiNode>>| {
                     if !points.contains(&pt) {
                         points.push(pt);
                         labels.push(label);
+                        expecteds.push(expected);
                     }
                 };
                 if let Some(arr) = args.get("from_ids").and_then(|v| v.as_array()) {
@@ -2077,7 +2279,7 @@ impl ToolExecutor {
                         }) {
                             Some((_, n)) => {
                                 let (pt, label) = (n.center(), short_label(&n.name, 14));
-                                push_src(pt, label, &mut src_points, &mut src_labels);
+                                push_src(pt, label, Some(n.clone()), &mut src_points, &mut src_labels, &mut src_expected);
                             }
                             None => unresolved.push(format!("id {}", v.as_str().unwrap_or("?"))),
                         }
@@ -2091,7 +2293,7 @@ impl ToolExecutor {
                         }) {
                             Some((_, n)) => {
                                 let (pt, label) = (n.center(), short_label(&n.name, 14));
-                                push_src(pt, label, &mut src_points, &mut src_labels);
+                                push_src(pt, label, Some(n.clone()), &mut src_points, &mut src_labels, &mut src_expected);
                             }
                             None => unresolved.push(format!("name {}", v.as_str().unwrap_or("?"))),
                         }
@@ -2110,7 +2312,7 @@ impl ToolExecutor {
                             }
                         });
                         match pt {
-                            Some(pt) => push_src(pt, format!("({},{})", pt.0, pt.1), &mut src_points, &mut src_labels),
+                            Some(pt) => push_src(pt, format!("({},{})", pt.0, pt.1), None, &mut src_points, &mut src_labels, &mut src_expected),
                             None => unresolved.push(format!("point {v}")),
                         }
                     }
@@ -2124,10 +2326,19 @@ impl ToolExecutor {
                     let from_id = args.get("from_id").or_else(|| args.get("id")).and_then(|v| v.as_str());
                     let from_name = args.get("from_name").or_else(|| args.get("name")).and_then(|v| v.as_str());
                     let from_node = last_snap.and_then(|s| s.find_node(from_id, from_name));
+                    // A named source that no longer resolves must
+                    // not silently become a coordinate press on a
+                    // different file.
+                    anyhow::ensure!(
+                        from_node.is_some() || (from_id.is_none() && from_name.is_none()),
+                        "drag_drop source not found in the observed window (id={from_id:?}, name={from_name:?}); nothing was dragged. Re-inspect and retry with current ids."
+                    );
                     let (fx, fy) = if let Some(n) = from_node {
                         src_labels.push(short_label(&n.name, 16));
+                        src_expected.push(Some(n.clone()));
                         n.center()
                     } else {
+                        src_expected.push(None);
                         let x = coord(args.get("from_x").and_then(|v| v.as_i64()).ok_or_else(|| {
                             anyhow!("drag_drop requires from_id/from_ids/from_name/from_names or from_x/from_y")
                         })?)?;
@@ -2194,6 +2405,14 @@ impl ToolExecutor {
                 let to_id = args.get("to_id").and_then(|v| v.as_str());
                 let to_name = args.get("to_name").and_then(|v| v.as_str());
                 let to_node = last_snap.and_then(|s| s.find_node(to_id, to_name));
+                // A named destination that no longer resolves must
+                // not silently become a drop at raw coordinates or
+                // the destination window's centre — the file lands
+                // somewhere the step never named.
+                anyhow::ensure!(
+                    to_node.is_some() || (to_id.is_none() && to_name.is_none()),
+                    "drag_drop destination not found in the observed window (id={to_id:?}, name={to_name:?}); nothing was dragged. Re-inspect and retry with current ids."
+                );
                 let (tx, ty) = if let (Some(x), Some(y)) = (
                     args.get("to_x").and_then(|v| v.as_i64()),
                     args.get("to_y").and_then(|v| v.as_i64()),
@@ -2223,6 +2442,35 @@ impl ToolExecutor {
                     .or_else(|| to_node.map(|n| short_label(&n.name, 16)))
                     .unwrap_or_else(|| format!("({tx},{ty})"));
                 summary = format!("Dropping {} -> {}", src_label, dst_label);
+                // Every source press (ctrl-clicks included) and
+                // the drop point are validated live before
+                // anything is selected: an overlay or reordered
+                // row over a source centre selects/drags the
+                // wrong file, and a consequential control that
+                // only appears live at the destination (consent
+                // judged the snapshot) must not receive the drop.
+                // A named destination validates by identity; a
+                // coordinate destination is unjudged unless
+                // consent already asked about the trash node
+                // under that point.
+                {
+                    let mut points: Vec<(isize, Option<UiNode>, i32, i32, bool)> = src_points
+                        .iter()
+                        .zip(src_expected.iter())
+                        .map(|(&(x, y), expected)| (window, expected.clone(), x, y, false))
+                        .collect();
+                    let dest_expected = if args.get("to_x").is_some() && args.get("to_y").is_some() {
+                        None
+                    } else {
+                        to_node.cloned()
+                    };
+                    let dest_unjudged = dest_expected.is_none()
+                        && default_dst_xy.is_none()
+                        && !drop_dest_consent_judged(last_snap, tx, ty);
+                    points.push((dst_hwnd.unwrap_or(window), dest_expected, tx, ty, dest_unjudged));
+                    validate_press_points(&self.uia, points).await?;
+                    check_cancel()?;
+                }
                 cue(Some((fx, fy)), "Dragging to destination", false)?;
                 // Same cleanup contract as drag/hold_key: a failed
                 // drag-drop may leave the button (and Ctrl, for
@@ -2963,6 +3211,16 @@ impl ToolExecutor {
                                 aborted_by_user = true;
                                 output = "Aborted by user override.".into();
                             } else {
+                                let expected = UiNode {
+                                    role: cand.role.clone(),
+                                    name: cand.name.clone(),
+                                    rect: expected_rect,
+                                    is_enabled: true,
+                                    ..Default::default()
+                                };
+                                let expected = node_at_live_center(&expected, (cx, cy));
+                                validate_click_point(&self.uia, target_hwnd, Some(&expected), cx, cy, Some(&cand.name), false).await?;
+                                check_cancel()?;
                                 click_fallback_dispatch(
                                     independent, target_hwnd, cx, cy, false, false, "click_number",
                                 )?;
@@ -2985,6 +3243,16 @@ impl ToolExecutor {
                                         aborted_by_user = true;
                                         output = "Aborted by user override.".into();
                                     } else {
+                                        let expected = UiNode {
+                                            role: cand.role.clone(),
+                                            name: cand.name.clone(),
+                                            rect: expected_rect,
+                                            is_enabled: true,
+                                            ..Default::default()
+                                        };
+                                        let expected = node_at_live_center(&expected, (cx, cy));
+                                        validate_click_point(&self.uia, target_hwnd, Some(&expected), cx, cy, Some(&cand.name), false).await?;
+                                        check_cancel()?;
                                         let touched = click_fallback_dispatch(
                                             independent, target_hwnd, cx, cy, false, false, "click_number",
                                         )?;
@@ -3345,7 +3613,17 @@ impl ToolExecutor {
                     break;
                 }
                 uia_full_snapshots += 1;
-                if let Ok(snap) = self.uia.snapshot_foreground(90).await {
+                // Polling snapshots must not rebind `eN` ids while a
+                // sibling task actuates: under the actuator gate
+                // they are observe-only (`obs_` ids, no bindings);
+                // one binding snapshot under the lease follows the
+                // watch. Single-run (no gate) keeps binding polls.
+                let polled = if self.actuator.is_some() {
+                    self.uia.observe_foreground(90).await
+                } else {
+                    self.uia.snapshot_foreground(90).await
+                };
+                if let Ok(snap) = polled {
                     if let Some(hit) = eval_dom_watch_predicate(&spec, &snap, last_snap) {
                         triggered_msg = Some(hit);
                         dom_watch_hit = true;
@@ -3387,6 +3665,19 @@ impl ToolExecutor {
                     }
                 } else {
                     tokio::time::sleep(sleep_dur).await;
+                }
+            }
+            // The planner acts on the returned snapshot's ids, so
+            // under the gate the observe-only poll result is
+            // replaced by one binding snapshot taken under the
+            // lease — never by rebinding ids mid-watch.
+            if self.actuator.is_some() && !aborted_by_user && latest.is_some() {
+                uia_full_snapshots += 1;
+                if let Some(bound) = self
+                    .binding_snapshot(90, _actuator_lease.is_some(), cancel_hub.as_ref())
+                    .await
+                {
+                    latest = Some(bound);
                 }
             }
             let elapsed_ms = started.elapsed().as_millis();
@@ -3466,7 +3757,11 @@ impl ToolExecutor {
                 last_snap.cloned()
             } else {
                 uia_full_snapshots += 1;
-                self.uia.snapshot_foreground(90).await.ok()
+                // Lease-free tools reaching this refresh (`wait`)
+                // bind ids only under a briefly-held lease, so the
+                // snapshot cannot rebind a sibling's click target.
+                self.binding_snapshot(90, _actuator_lease.is_some(), cancel_hub.as_ref())
+                    .await
             };
             // Browser navigation and sorting can briefly expose the old results.
             // Recheck locally only when needed (CV already settled normal clicks & waits!).
@@ -3584,7 +3879,9 @@ impl ToolExecutor {
                 if !pending { break; }
                 tokio::time::sleep(Duration::from_millis(65)).await;
                 uia_full_snapshots += 1;
-                fresh = self.uia.snapshot_foreground(90).await.ok();
+                fresh = self
+                    .binding_snapshot(90, _actuator_lease.is_some(), cancel_hub.as_ref())
+                    .await;
                 // A newly captured snapshot replaces the reused one:
                 // it may clear the barrier and prove postconditions.
                 snapshot_reused = false;
@@ -4244,20 +4541,27 @@ async fn glide_and_await(
     let Some(animator) = cursor else {
         return Ok(true);
     };
+    // Distance from the real pointer now, so the wait covers the
+    // overlay's actual fade-in + distance-scaled travel + dwell
+    // (overlay::glide_wait_ms), not just the requested duration.
+    let distance_px = buadive_cursor::cursor_pos().map_or(0.0, |(x, y)| {
+        ((cx - x) as f64).hypot((cy - y) as f64)
+    });
     if !animator.glide_to_mode(cx, cy, glide_ms, label, true, independent) {
         return Ok(false);
     }
     if independent || glide_ms == 0 {
         return Ok(true);
     }
+    let wait_ms = buadive_cursor::overlay::glide_wait_ms(glide_ms, distance_px);
     if let Some(hub) = cancel_hub {
         tokio::select! {
             biased;
             _ = hub.cancelled() => return Err(anyhow!("Cancelled by user")),
-            _ = tokio::time::sleep(Duration::from_millis(glide_ms)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
         }
     } else {
-        tokio::time::sleep(Duration::from_millis(glide_ms)).await;
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
     Ok(true)
 }
@@ -4445,7 +4749,7 @@ pub(crate) fn close_x_is_active_tab(
         n.role == "tab"
             && n.state
                 .as_deref()
-                .is_some_and(|st| st.to_ascii_lowercase().contains("selected"))
+                .is_some_and(|st| crate::verify::state_has(st, "selected"))
             && n.rect.contains_point(cx, cy)
     }) {
         return true;
@@ -4618,6 +4922,134 @@ fn unjudged_point_refused(
     !identity_resolved && unjudged_consequential(step_name, node_name)
 }
 
+/// Duplicate-control refusal for a click step whose name resolved to
+/// no single control: coordinates, image pixels, and visual
+/// grounding in the same step do not disambiguate identical labels.
+/// `None` when the name is absent, unique, or unobserved.
+fn duplicate_name_refusal(snap: Option<&UiSnapshot>, name: Option<&str>) -> Option<String> {
+    let name = name.map(str::trim).filter(|n| !n.is_empty())?;
+    snap?.ambiguous_name_error(name).map(|err| {
+        format!(
+            "{err} Coordinates and visual grounding do not resolve duplicate controls; click the exact id."
+        )
+    })
+}
+
+/// The expected control re-centred on its live-verified centre, so
+/// point-identity containment compares against where the control
+/// is now, not where the snapshot saw it.
+fn node_at_live_center(node: &UiNode, live_center: (i32, i32)) -> UiNode {
+    let mut expected = node.clone();
+    let (w, h) = (node.rect.width(), node.rect.height());
+    expected.rect = buadive_uia::Rect {
+        left: live_center.0.saturating_sub(w / 2),
+        top: live_center.1.saturating_sub(h / 2),
+        right: live_center.0.saturating_sub(w / 2).saturating_add(w),
+        bottom: live_center.1.saturating_sub(h / 2).saturating_add(h),
+    };
+    expected
+}
+
+/// UIA-first grounding validation immediately before a hardware or
+/// touch dispatch at `(x, y)`. The live element under the point
+/// (`ElementFromPoint` and equivalents) must not positively be a
+/// different, protected, or disabled control than the step intends;
+/// for an unjudged image/visual point it must also not be a
+/// consequential control consent never saw — checked live, not
+/// only against the possibly stale snapshot.
+///
+/// A probe error refuses an identity click (its claim needs proof)
+/// but not a pure coordinate click, which was never UIA-judged and
+/// may target a canvas the tree cannot see into.
+async fn validate_click_point(
+    uia: &UiaEngine,
+    window: isize,
+    expected: Option<&UiNode>,
+    x: i32,
+    y: i32,
+    step_name: Option<&str>,
+    unjudged_point: bool,
+) -> Result<()> {
+    let at_point = match uia.element_at_point(window, x, y).await {
+        Ok(at_point) => at_point,
+        Err(e) if expected.is_some() => {
+            return Err(anyhow!(
+                "Could not verify the control under ({x},{y}) before clicking ({e}); refresh controls and retry."
+            ));
+        }
+        Err(_) => return Ok(()),
+    };
+    if let buadive_uia::PointValidation::Refused { reason } =
+        buadive_uia::validate_point_identity(expected, at_point.as_ref(), x, y)
+    {
+        return Err(anyhow!(reason));
+    }
+    if unjudged_point && expected.is_none() {
+        if let Some(at) = &at_point {
+            if unjudged_point_refused(step_name, &at.name, false) {
+                return Err(anyhow!(
+                    "Refusing to click '{}' from image/visual coordinates: consent cannot judge that point. Click it by exact id or name so approval can ask first.",
+                    at.name.trim()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Multi-monitor sign-drop guard shared by coordinate press points
+/// (click, drag source): a point far outside the observed window —
+/// or with the sign dropped on a negative-coordinate monitor —
+/// presses the desktop/another app while reporting the target.
+fn point_way_outside_window(win: buadive_uia::Rect, x: i32, y: i32) -> bool {
+    let margin = 120;
+    (win.bottom < 0 && y > 0)
+        || (win.right < 0 && x > 0)
+        || x < win.left - margin
+        || x > win.right + margin
+        || y < win.top - margin
+        || y > win.bottom + margin
+}
+
+/// Whether consent already judged a coordinate drop destination:
+/// a Trash/Recycle Bin node containing the point in the observed
+/// snapshot is exactly what the consent gate asks about, so the
+/// live unjudged-consequential refusal must not re-refuse the
+/// approved drop. A consequential control that only appears live
+/// (overlay, stale snapshot) was never judged and still refuses.
+fn drop_dest_consent_judged(snap: Option<&UiSnapshot>, x: i32, y: i32) -> bool {
+    snap.is_some_and(|s| {
+        s.nodes.iter().any(|n| {
+            n.rect.contains_point(x, y) && crate::consent::is_trash_label(&n.name)
+        })
+    })
+}
+
+/// Validate several press/drop points concurrently: the probes
+/// queue back-to-back on the single UIA worker instead of each
+/// paying a serial round trip while other tasks' commands
+/// interleave between source and destination checks. First
+/// refusal wins; nothing has been pressed yet either way.
+async fn validate_press_points(
+    uia: &UiaEngine,
+    points: Vec<(isize, Option<UiNode>, i32, i32, bool)>,
+) -> Result<()> {
+    let mut set = tokio::task::JoinSet::new();
+    for (window, expected, x, y, unjudged) in points {
+        let uia = uia.clone();
+        set.spawn(async move {
+            validate_click_point(&uia, window, expected.as_ref(), x, y, None, unjudged).await
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(result) => result?,
+            Err(e) => return Err(anyhow!("point validation task failed: {e}")),
+        }
+    }
+    Ok(())
+}
+
 /// A rescued control must still be where the planner saw it: a
 /// same-named control that moved across the window (list reorder) is a
 /// different row's control, not a rebuilt handle for this one.
@@ -4688,6 +5120,10 @@ struct ParsedDragRequest {
     steps: Option<i32>,
     relative: bool,
     is_3d: bool,
+    /// Source came from planner coordinates (sign-drop guard
+    /// applies); a viewport/window-centre default is inside by
+    /// construction.
+    explicit_from: bool,
 }
 
 /// Planner coordinates are untrusted i64s: truncating with `as i32`
@@ -4796,6 +5232,7 @@ fn parse_drag_request(args: &Value, last_snap: Option<&UiSnapshot>) -> Result<Pa
         steps,
         relative,
         is_3d,
+        explicit_from: explicit_from.is_some(),
     })
 }
 
@@ -6056,6 +6493,28 @@ mod tests {
     }
 
     #[test]
+    fn actuator_fork_isolates_observation_state_per_task() {
+        // Parallel segment tasks must not share the screenshot
+        // transform or badge store: one task's observation would
+        // re-point the other's next image-pixel/badge click.
+        let Ok(uia) = buadive_uia::UiaEngine::start() else { return };
+        let base = super::ToolExecutor::new(uia, None, buadive_cursor::AppCatalog::new_indexed());
+        let supervisor = buadive_core::supervisor::Supervisor::new();
+        let fork = |id: u64| {
+            base.clone().with_actuator(
+                supervisor.actuator(),
+                buadive_core::supervisor::TaskId(id),
+                buadive_core::supervisor::CancelFlag::new(),
+            )
+        };
+        let (a, b) = (fork(1), fork(2));
+        assert!(!std::sync::Arc::ptr_eq(&a.last_shot, &b.last_shot));
+        assert!(!std::sync::Arc::ptr_eq(&a.numbers, &b.numbers));
+        assert!(!std::sync::Arc::ptr_eq(&a.last_shot, &base.last_shot));
+        assert!(!std::sync::Arc::ptr_eq(&a.numbers, &base.numbers));
+    }
+
+    #[test]
     fn adversarial_model_sizes_are_capped_or_refused_whole() {
         // Read sizes clamp instead of pulling a whole file/clipboard
         // into the prompt.
@@ -6211,6 +6670,39 @@ mod tests {
         assert!(!gizmo.relative);
         assert_eq!(gizmo.hold_ms, Some(36));
         assert_eq!(gizmo.step_ms, Some(8));
+    }
+
+    #[test]
+    fn drag_press_point_guards_match_click() {
+        // Sign-dropped source on a negative-coordinate monitor.
+        let win = Rect { left: -1920, top: -1080, right: 0, bottom: -40 };
+        assert!(point_way_outside_window(win, 500, 500));
+        assert!(point_way_outside_window(win, -500, 500));
+        assert!(!point_way_outside_window(win, -500, -500));
+        // Margin: just outside the window edge is still a press
+        // on its chrome/shadow, far outside is another surface.
+        let win = Rect { left: 100, top: 100, right: 900, bottom: 700 };
+        assert!(!point_way_outside_window(win, 950, 400));
+        assert!(point_way_outside_window(win, 1500, 400));
+        // Explicit vs defaulted drag source.
+        let explicit = parse_drag_request(
+            &serde_json::json!({"from_x": 10, "from_y": 10, "to_x": 90, "to_y": 90}),
+            None,
+        ).unwrap();
+        assert!(explicit.explicit_from);
+        // Consent-judged trash destination: only when the
+        // observed snapshot had the trash node under the point.
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(UiNode {
+            name: "Recycle Bin".into(),
+            role: "item".into(),
+            rect: Rect { left: 1400, top: 700, right: 1480, bottom: 780 },
+            is_enabled: true,
+            ..Default::default()
+        });
+        assert!(drop_dest_consent_judged(Some(&snap), 1440, 740));
+        assert!(!drop_dest_consent_judged(Some(&snap), 100, 100));
+        assert!(!drop_dest_consent_judged(None, 1440, 740));
     }
 
     #[test]
@@ -6477,6 +6969,42 @@ mod tests {
         };
         assert!(rescue_near(&node(100, 100), &node(120, 110)));
         assert!(!rescue_near(&node(100, 100), &node(100, 900)), "another row's Delete");
+    }
+
+    #[test]
+    fn duplicate_names_refuse_coordinate_resolution_and_live_centre_recentres() {
+        let btn = |id: &str, name: &str, x: i32| UiNode {
+            id: id.into(),
+            role: "btn".into(),
+            name: name.into(),
+            rect: buadive_uia::Rect { left: x, top: 0, right: x + 40, bottom: 24 },
+            actions: vec![buadive_uia::UiAction::Invoke],
+            is_enabled: true,
+            ..Default::default()
+        };
+        // Tab X vs window X: coordinates/visual in the same step do
+        // not resolve the duplicate; only an exact id does (that
+        // path never reaches this refusal).
+        let snap = UiSnapshot {
+            nodes: vec![btn("e1", "Close", 100), btn("e2", "Close", 900), btn("e3", "Save", 500)],
+            ..Default::default()
+        };
+        let err = duplicate_name_refusal(Some(&snap), Some("close")).expect("duplicates refuse");
+        assert!(err.contains("dup 1/2") && err.contains("exact id"), "{err}");
+        assert!(duplicate_name_refusal(Some(&snap), Some("Save")).is_none(), "unique name");
+        assert!(duplicate_name_refusal(Some(&snap), Some("Missing")).is_none());
+        assert!(duplicate_name_refusal(Some(&snap), None).is_none());
+        assert!(duplicate_name_refusal(None, Some("Close")).is_none(), "unobserved");
+        // Co-located twins are one click point, not a duplicate.
+        let snap = UiSnapshot {
+            nodes: vec![btn("e1", "Close", 900), btn("e2", "Close", 902)],
+            ..Default::default()
+        };
+        assert!(duplicate_name_refusal(Some(&snap), Some("Close")).is_none());
+        // Expected identity re-centres on the live centre, size kept.
+        let moved = node_at_live_center(&btn("e3", "Save", 500), (700, 112));
+        assert_eq!(moved.center(), (700, 112));
+        assert_eq!((moved.rect.width(), moved.rect.height()), (40, 24));
     }
 
     #[test]
