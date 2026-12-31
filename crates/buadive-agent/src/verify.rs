@@ -224,13 +224,17 @@ pub fn verify_analytics_metric_present(
     let range_selected = snap.nodes.iter().any(|n| {
         let nl = n.name.trim().to_ascii_lowercase();
         let vl = n.value.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-        let combo_value = n.role == "combo" && (vl == range_q || nl == range_q);
+        // A combo whose value names a different range is not proof
+        // because its label happens to name this one; the name only
+        // counts when the combo exposes no value at all (some UIA
+        // trees put the current selection in the name).
+        let combo_value = n.role == "combo"
+            && (vl == range_q || (n.value.is_none() && nl == range_q));
         let marked = matches!(n.role.as_str(), "btn" | "tab" | "item" | "chk" | "rad")
             && (nl == range_q || vl == range_q)
-            && n.state.as_deref().is_some_and(|s| {
-                let sl = s.to_ascii_lowercase();
-                sl.contains("selected") || sl.contains("checked")
-            });
+            && n.state
+                .as_deref()
+                .is_some_and(|s| state_has(s, "selected") || state_has(s, "checked"));
         combo_value || marked
     });
     if !range_selected {
@@ -243,7 +247,7 @@ pub fn verify_analytics_metric_present(
         let combined = format!("{} {}", n.name, n.value.as_deref().unwrap_or(""));
         let low = combined.to_ascii_lowercase();
         let has_digit = combined.chars().any(|c| c.is_ascii_digit());
-        if has_digit && low.contains(&metric_q) {
+        if has_digit && contains_bounded(&low, &metric_q) {
             Some(combined.trim().to_string())
         } else {
             None
@@ -519,7 +523,7 @@ pub fn verify_youtube_popular(snap: &UiSnapshot, channel_hint: &str) -> Verifica
         (name == "popular" || name.starts_with("popular "))
             && n.state
                 .as_deref()
-                .is_some_and(|st| st.contains("selected") || st.contains("checked"))
+                .is_some_and(|st| state_has(st, "selected") || state_has(st, "checked"))
     });
 
     if channel_present && popular_selected {
@@ -647,9 +651,9 @@ pub fn verify_field_value(
             node.name, val, want
         ));
     }
-    if contains_bounded(&node.name, want) {
-        return VerificationCheck::verified(format!("Verified control text contains '{}'.", want));
-    }
+    // No value readback: the control's name is its label or
+    // placeholder ("Type a message"), never proof the expected
+    // text was typed into it.
     VerificationCheck::uncertain(format!(
         "Control '{}' does not expose ValuePattern readback; inspect region if confirmation is required.",
         node.name
@@ -1087,6 +1091,17 @@ fn repeat_vision_crops_only_small_changes_in_the_same_window() {
     assert!(!can_crop_recheck(&serde_json::json!({}), "Take a screenshot"));
 }
 
+/// True only when `token` is a whole comma-separated state token.
+/// Substring matching is a false-proof class here: the UIA trees
+/// emit "unchecked" for an off toggle, which contains "checked",
+/// and "unselected" contains "selected" — an off chip read as
+/// selected would verify an action that never took effect.
+pub(crate) fn state_has(state: &str, token: &str) -> bool {
+    state
+        .split(',')
+        .any(|raw| raw.trim().eq_ignore_ascii_case(token))
+}
+
 pub(crate) fn checked_value(state: &str) -> Option<bool> {
     let mut explicit = None;
     let mut selected = None;
@@ -1122,6 +1137,61 @@ pub(crate) fn checked_value(state: &str) -> Option<bool> {
         }
     }
     explicit.or(selected)
+}
+
+#[test]
+fn off_states_and_labels_never_verify() {
+    use buadive_uia::{Rect, UiNode};
+    let rect = Rect { left: 0, top: 0, right: 200, bottom: 40 };
+    let mk = |role: &str, name: &str, state: Option<&str>, value: Option<&str>| UiNode {
+        role: role.into(),
+        name: name.into(),
+        state: state.map(str::to_string),
+        value: value.map(str::to_string),
+        rect,
+        is_enabled: true,
+        ..Default::default()
+    };
+    // An OFF Popular chip ("unchecked" contains "checked") is not
+    // a selected Popular tab.
+    let mut yt = UiSnapshot::default();
+    yt.window.title = "Niko Omilana - YouTube".into();
+    yt.nodes.push(mk("btn", "Popular", Some("unchecked"), None));
+    assert_ne!(verify_youtube_popular(&yt, "Niko Omilana").state, VerificationState::Verified);
+    yt.nodes[0].state = Some("unselected".into());
+    assert_ne!(verify_youtube_popular(&yt, "Niko Omilana").state, VerificationState::Verified);
+    yt.nodes[0].state = Some("disabled, selected".into());
+    assert_eq!(verify_youtube_popular(&yt, "Niko Omilana").state, VerificationState::Verified);
+
+    // Analytics: an unchecked range checkbox, a combo labelled with
+    // the range but valued with another, and a metric label that
+    // only appears inside a longer word prove nothing.
+    let mut snap = UiSnapshot::default();
+    snap.nodes.push(mk("chk", "Lifetime", Some("unchecked"), None));
+    snap.nodes.push(mk("text", "Views 12,345", None, None));
+    assert_ne!(verify_analytics_metric_present(&snap, "Lifetime", "Views").state, VerificationState::Verified);
+    snap.nodes[0] = mk("combo", "Lifetime", None, Some("Last 28 days"));
+    assert_ne!(verify_analytics_metric_present(&snap, "Lifetime", "Views").state, VerificationState::Verified);
+    snap.nodes[0] = mk("combo", "Range", None, Some("Lifetime"));
+    snap.nodes[1] = mk("text", "Previews 3", None, None);
+    assert_ne!(verify_analytics_metric_present(&snap, "Lifetime", "Views").state, VerificationState::Verified);
+    snap.nodes[1] = mk("text", "Views 12,345", None, None);
+    assert_eq!(verify_analytics_metric_present(&snap, "Lifetime", "Views").state, VerificationState::Verified);
+
+    // A field's label/placeholder is not its typed value.
+    let mut snap = UiSnapshot::default();
+    let mut field = mk("edit", "Type a message", None, None);
+    field.id = "e1".into();
+    snap.nodes.push(field);
+    assert_ne!(verify_field_value(&snap, Some("e1"), None, "message").state, VerificationState::Verified);
+    snap.nodes[0].value = Some("message".into());
+    assert_eq!(verify_field_value(&snap, Some("e1"), None, "message").state, VerificationState::Verified);
+
+    assert!(state_has("disabled, checked", "checked"));
+    assert!(!state_has("unchecked", "checked"));
+    assert!(!state_has("unselected", "selected"));
+    // A NaN pixel delta is no delta.
+    assert_ne!(verify_canvas_geometry_delta(0, f32::NAN).state, VerificationState::Verified);
 }
 
 #[test]

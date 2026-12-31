@@ -94,10 +94,15 @@ async fn helium_plans_and_the_selected_model_finishes() {
         ("200 OK", text.to_string())
     })
     .await;
-    assert_eq!(asked(&cfg, &seen, None, &[COMPLEX]).await, ["gemini-helium", "gemini-3.5-flash-lite"]);
+    // The segmenter (selected model) runs first; its unparseable reply
+    // here delegates fail-closed to the heuristic route without paying
+    // a second router call, then Helium plans and the selected model
+    // finishes.
+    assert_eq!(asked(&cfg, &seen, None, &[COMPLEX]).await, ["gemini-3.5-flash-lite", "gemini-helium", "gemini-3.5-flash-lite"]);
     let seen = seen.lock().await;
-    assert!(seen[0].1.contains("[PLAN AHEAD]"), "{}", seen[0].1);
-    assert!(seen[1].1.contains("[PLAN FROM A STRONGER MODEL]: Next, read the second offer."), "{}", seen[1].1);
+    assert!(seen[0].1.contains("task_pending: false"), "{}", seen[0].1);
+    assert!(seen[1].1.contains("[PLAN AHEAD]"), "{}", seen[1].1);
+    assert!(seen[2].1.contains("[PLAN FROM A STRONGER MODEL]: Next, read the second offer."), "{}", seen[2].1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -17,7 +17,7 @@ use buadive_providers::{
     discovery::fallback_models, probe_all_providers, test_byok_connection, ModelInfo, ProviderStatus,
 };
 use buadive_voice::{
-    list_input_devices, IncrementalWordSteerer, SteerDecision, VoiceEngine, VoiceUiState,
+    list_input_devices, IncrementalWordSteerer, VoiceEngine, VoiceUiState,
 };
 #[cfg(target_os = "linux")]
 mod jev;
@@ -64,12 +64,6 @@ static ICON_BOLT: Icon = Icon {
     name: "dive-bolt",
     view: 16.,
     body: r#"<path d="M9.3 1.7 3.6 9.1h4.1L6.7 14.3l5.7-7.4H8.3l1.0-5.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" stroke-linecap="round" fill="none"/>"#,
-};
-#[allow(dead_code)]
-static ICON_TESTS: Icon = Icon {
-    name: "buadive-tests",
-    view: 16.0,
-    body: r#"<path d="M5.5 3H10.5M6.5 3V6.5L3.4 11.6C2.9 12.4 3.5 13.4 4.4 13.4H11.6C12.5 13.4 13.1 12.4 12.6 11.6L9.5 6.5V3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 static ICON_MIC: Icon = Icon {
     name: "buadive-mic",
@@ -441,7 +435,7 @@ impl CompanionState {
             active_lens_label: None,
             speech_model: SpeechModel::from_path(&cfg.voice.stt_model_path),
             speech_installed: SpeechModel::from_path(&cfg.voice.stt_model_path).installed_path().is_some(),
-            live_word_steer: true,
+            live_word_steer: false,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(stride),
             details: false,
@@ -599,7 +593,7 @@ impl CompanionState {
             active_lens_label: None,
             speech_model: SpeechModel::Cohere2Nano,
             speech_installed: true,
-            live_word_steer: true,
+            live_word_steer: false,
             text_session: buadive_voice::next_session(),
             text_steerer: IncrementalWordSteerer::new(3),
             details: false,
@@ -897,18 +891,11 @@ impl CompanionState {
     }
 
     fn handle_goal_changed(&mut self) {
+        // Submit-only: typing is a draft. Nothing dispatches until
+        // explicit Enter/Run in submit_goal — no live-typing auto-submit.
         if self.goal_edit.text.trim().is_empty() {
             self.text_steerer.reset();
             self.text_session = buadive_voice::next_session();
-            return;
-        }
-        if !self.live_word_steer { return; }
-        if let SteerDecision::EmitPartial { full, delta, word_count, .. } =
-            self.text_steerer.on_partial(&self.goal_edit.text, true)
-        {
-            if let Some(deps) = &self.deps {
-                deps.hub.send(SteerEvent::text_partial(full, delta, word_count).in_session(self.text_session));
-            }
         }
     }
 
@@ -923,10 +910,11 @@ impl CompanionState {
             self.goal_edit = TextEdit::new("");
             return;
         }
-        if let SteerDecision::Finalize { full, word_count, .. } = self.text_steerer.on_final(raw) {
-            if let Some(deps) = &self.deps {
-                deps.hub.send(SteerEvent::text_final(full, word_count).in_session(self.text_session));
-            }
+        // Explicit send always sends exactly one final, even if a
+        // partial with identical text was somehow emitted before.
+        let _ = self.text_steerer.on_final(raw);
+        if let Some(deps) = &self.deps {
+            deps.hub.send(SteerEvent::text_final(raw.to_string(), raw.split_whitespace().count()).in_session(self.text_session));
         }
         self.tab = ActiveTab::Timeline;
         self.text_session = buadive_voice::next_session();
@@ -946,7 +934,7 @@ impl CompanionState {
 
     fn connect_provider(&mut self, kind: ProviderKind, installed: bool, logout: bool) {
         let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
-        if self.connecting.is_some() || deps.harness.status().running { return; }
+        if self.connecting.is_some() || deps.harness.is_running() { return; }
         if logout && self.signout_confirm.as_ref() != Some(&kind) {
             self.signout_confirm = Some(kind.clone());
             self.connection_note = Some(if self.cfg_snapshot.account(&kind).is_none() {
@@ -1022,7 +1010,7 @@ impl CompanionState {
     fn restart_for_update(&mut self) {
         if !crate::updates::ready() { return; }
         if let (Some(deps), Some(app)) = (&self.deps, &self.app_handle) {
-            if deps.harness.status().running || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() || self.onejev_installing.is_some() || self.reflex_installing.is_some() || self.ultra_fast_installing.is_some() {
+            if deps.harness.is_running() || deps.voice.is_listening() || self.test_running || self.connecting.is_some() || self.installing.is_some() || self.onejev_installing.is_some() || self.reflex_installing.is_some() || self.ultra_fast_installing.is_some() {
                 // Same busy set the settings card disables on,
                 // and say so in place instead of silently
                 // swallowing the click.
@@ -1333,7 +1321,7 @@ impl CompanionState {
         }
         if let Some(ref deps) = self.deps {
             let listening = deps.voice.toggle_listening();
-            if cfg!(target_os = "linux") && listening && !deps.harness.status().running {
+            if cfg!(target_os = "linux") && listening && !deps.harness.is_running() {
                 deps.hub.send(SteerEvent::prepare_session(""));
             }
             crate::notch::wake();
@@ -2132,8 +2120,8 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                 // window with no tray to return from stays put).
                 let hide_handle = ready_handle.clone();
                 let hide_pending = Arc::clone(&background_hide_pending);
-                // Settled, not ready-only: on_tray_ready drops
-                // its callback when the add fails, which left
+                // Settled, not ready-only: a ready-only waiter
+                // drops its callback when the add fails, which left
                 // the pending flag set forever and the pulse
                 // loop sampling engagement (a UI update) every
                 // 120 ms for the life of the process. Settling
@@ -2186,7 +2174,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                     if outdated.await.unwrap_or(true) { continue; }
                     let kind = ProviderKind::Antigravity;
                     let cfg = auth_deps.config.read().clone();
-                    if cfg.provider != kind || auth_deps.harness.status().running { continue; }
+                    if cfg.provider != kind || auth_deps.harness.is_running() { continue; }
                     let id = cfg.account_id(&kind);
                     let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false, None).await;
                     if fresh.signed_in.is_none() { continue; }
@@ -2273,7 +2261,7 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
                             }
                         });
                     }
-                    let running = pulse_deps.harness.status().running;
+                    let running = pulse_deps.harness.is_running();
                     let listening = pulse_deps.voice.is_listening();
                     let open_req = pulse_deps
                         .open_companion_signal
@@ -3075,7 +3063,7 @@ mod tests {
 
     #[test]
     fn failed_tray_add_clears_the_pending_background_hide() {
-        // on_tray_ready drops its callback when the add fails, so
+        // A ready-only waiter drops its callback when the add fails, so
         // the pending flag stayed set forever and the pulse loop
         // sampled engagement (a UI update) every 120 ms for the
         // life of the process. Settling must consume the flag
